@@ -18,6 +18,7 @@ from ..access import is_admin
 from .. import detect
 from ..config import DB_PATH
 from ..jobs import JobStore
+from ..job_progress import watch
 from ..server_inventory import (approval_details, approve_inventory, configured_vault,
                                 enqueue_inventory, register_target)
 from ..ssh import SSHUnavailable, Target
@@ -178,10 +179,52 @@ def node_view(node_id, *, revoke=False):
             rows.append([btn("Продолжить", f"srv:job:{pending[0]}", icon="play")])
         else:
             rows.append([btn("Проверить связь", f"srv:check:{node_id}", style="primary", icon="refresh")])
+            if store.conn.execute("SELECT 1 FROM bot_egress_plans WHERE node_id=? AND checked_at IS NOT NULL", (node_id,)).fetchone():
+                rows.append([btn("Выбрать канал A / B", f"srv:channels:{node_id}", icon="edit")])
         rows += [[btn("Технические подробности", f"srv:tech:{node_id}", icon="edit")],
                  [btn("Серверы", "srv", icon="back")]]
         return text, kb(*rows)
     return _store_action(view)
+
+
+def channels_view(node_id):
+    def view(store):
+        node_id_checked = str(uuid.UUID(node_id))
+        if not store.conn.execute("SELECT 1 FROM nodes WHERE id=? AND kind='foreign'", (node_id_checked,)).fetchone():
+            raise ValueError("unknown node")
+        text = _connection_summary(store, node_id_checked)
+        text += ("<p>Выбери канал связи России с Германией. Списки сервисов и постоянный EXIT сохраняются. "
+                 "После подтверждения проверим выбранный путь перед изменением маршрута. "
+                 "При переключении текущие соединения могут прерваться.</p>")
+        endpoints = dict(store.conn.execute("SELECT role,address FROM node_endpoints WHERE node_id=?", (node_id_checked,)).fetchall())
+        rows = [[btn(f"Через {label} · {endpoints[role]}", f"srv:channel:{node_id_checked}:{suffix}")]
+                for role, label, suffix in (("link_a", "A", "a"), ("link_b", "B", "b")) if role in endpoints]
+        rows.append([btn("Назад", f"srv:node:{node_id_checked}", icon="back")])
+        return text, kb(*rows)
+    return _store_action(view)
+
+
+@router.callback_query(F.data.startswith("srv:channels:"))
+@router.callback_query(F.data.startswith("srv:channel:"))
+@private_admin
+async def cb_channel(cb):
+    try:
+        values = cb.data.split(":")
+        node_id = str(uuid.UUID(values[2]))
+        if values[1] == "channels":
+            result = await asyncio.to_thread(channels_view, node_id)
+        else:
+            if len(values) != 4 or values[3] not in ("a", "b"):
+                raise ValueError("invalid channel")
+            job_id = await asyncio.to_thread(_store_action, lambda store: enqueue_egress(
+                store, node_id, request_id=str(uuid.uuid4()), active="link_" + values[3]))
+            result = await asyncio.to_thread(job_view, job_id)
+        await show(cb, *result)
+        if values[1] == "channel":
+            watch(cb.message, job_id, job_view)
+    except (ValueError, KeyError, IndexError, SecretUnavailable):
+        return await cb.answer("Каналы ещё не готовы или параметры изменились. Обнови состояние сервера.", show_alert=True)
+    await cb.answer()
 
 
 def _agent_target(store, node_id):
@@ -265,6 +308,7 @@ async def cb_check(cb):
         node_id = str(uuid.UUID(cb.data.split(":")[2]))
         job_id = await asyncio.to_thread(_store_action, lambda store: enqueue_check(store, node_id, request_id=str(uuid.uuid4())))
         await show(cb, *(await asyncio.to_thread(job_view, job_id)))
+        watch(cb.message, job_id, job_view)
     except (ValueError, KeyError, IndexError, SecretUnavailable):
         return await cb.answer("Первичная настройка соединения ещё не завершена. Открой настройки сервера.", show_alert=True)
     await cb.answer()
@@ -313,6 +357,7 @@ def _step_title(step):
     return {"pending": "Ожидаем запуска", "verify_host_key": "Проверь отпечаток SSH-сервера",
             "approve_setup": "Подтверди план настройки", "approve_links": "Подтверди настройку соединения",
             "approve_bot_egress": "Подтверди зарубежный выход", "check_connection": "Проверяем оба канала и выходной адрес",
+            "check_selected_link": "Проверяем выбранный канал перед переключением",
             "verify_service_links": "Проверяем основное и резервное соединения",
             "verify_bot_egress": "Проверяем фактический выходной адрес",
             "verify_node_agent": "Проверяем обмен состоянием серверов",
@@ -320,6 +365,7 @@ def _step_title(step):
 
 
 ERROR_NAMES = {
+    "selected_link_unavailable": "Выбранный канал не прошёл проверку обмена. Активный канал не изменён. Проверь связь и повтори попытку.",
     "egress_setup_failed": "Не удалось настроить выход бота. Проверь версии исполнителей, конфликты firewall и наличие EXIT. Прямой обход не включается.",
     "verification_failed": "Фактический выход через EXIT не подтверждён. Готовность не заявлена.",
     "link_setup_failed": "Не удалось подготовить AWG-каналы. Проверь конфликты портов, интерфейсов и версию исполнителей. Чужие ресурсы не удаляются.",
@@ -351,9 +397,12 @@ def job_view(job_id):
         rows = []
         if job["state"] == "waiting" and job["step"] == "approve_bot_egress":
             details = egress_preview(store, job["id"])
-            text += (f"<p>Telegram Bot API через {esc(details['active'].upper())}, выход <code>{esc(details['endpoints']['exit']['address'])}</code>.</p>"
-                     "<p>Установить отдельный маршрут бота и запрет прямого выхода через РФ? После настройки проверяется фактический EXIT. Пользовательские списки этим шагом ещё не применяются.</p>")
-            rows.append([btn("Настроить выход бота", f"srv:egrok:{job['id']}:{details['confirmation']}", icon="install")])
+            label = details['active'].upper().replace('_', '-')
+            text += (f"<p>Канал связи: <b>{label}</b> · <code>{esc(details['endpoints'][details['active']]['address'])}</code>. "
+                     f"Постоянный выход: <code>{esc(details['endpoints']['exit']['address'])}</code>.</p>"
+                     "<p>Выбранный канал будет проверен перед изменением маршрута. Через него пойдут назначения германского списка и связь бота с Telegram. "
+                     "Остальные назначения продолжат выходить через РФ. Списки не изменятся. Текущие соединения могут прерваться.</p>")
+            rows.append([btn(f"Подтвердить {label}", f"srv:egrok:{job['id']}:{details['confirmation']}", icon="install")])
         elif job["state"] == "waiting" and job["step"] == "approve_links":
             details = links_preview(store, job["id"])
             text += "<p>План: два отдельных AWG-канала с разными служебными ключами. После установки проверяется реальный обмен по каждому.</p>"
@@ -399,7 +448,7 @@ def job_view(job_id):
         if job["state"] == "succeeded" and job["operation"] == "configure_links":
             text += "<p>По обоим AWG-интерфейсам подтверждён реальный обмен. Пользовательский выход через EXIT этим шагом ещё не проверяется.</p>"
         if job["state"] == "succeeded" and job["operation"] == "apply_routes":
-            text += "<p>Маршрут бота настроен; внешний адрес проверен из РФ и совпал с EXIT. Запуск polling с этим маршрутом требует compose.egress overlay.</p>"
+            text += "<p>Выбранный канал применён. Внешний адрес проверен из РФ и совпал с постоянным EXIT. Списки маршрутизации сохранены.</p>"
         checked = store.conn.execute("SELECT 1 FROM link_check_results WHERE job_id=?", (job["id"],)).fetchone()
         if checked:
             text += _connection_summary(store, job["node_id"])
@@ -456,6 +505,7 @@ async def cb_egress(cb):
         await show(cb, *(await asyncio.to_thread(job_view, job_id)))
     except (ValueError, KeyError, IndexError, SecretUnavailable):
         return await cb.answer("План изменился или оба AWG-канала ещё не настроены. Обнови карточку.", show_alert=True)
+    watch(cb.message, job_id, job_view)
     await cb.answer()
 
 
@@ -650,6 +700,7 @@ async def server_input(message, state: FSMContext, bot: Bot):
 async def cb_job(cb):
     try:
         await show(cb, *(await asyncio.to_thread(job_view, cb.data[8:])))
+        watch(cb.message, cb.data[8:], job_view)
     except ValueError:
         await show(cb, "<p>Операция не найдена или подтверждение истекло.</p>", kb([btn("Серверы", "srv", icon="back")]))
     await cb.answer()

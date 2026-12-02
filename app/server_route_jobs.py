@@ -35,17 +35,27 @@ def inventory_dispatch(vault_factory=configured_vault):
         plan = store.conn.execute("SELECT services FROM server_route_refresh_plans WHERE id=?", (identifier,)).fetchone()
         if not plan:
             return legacy(store, job)
-        for service in json.loads(plan[0]):
-            for kind, url in routes.SERVICES.get(service, {}).get("sources", []):
-                if kind != "cidr":
-                    continue
-                store.checkpoint(job["id"], job["lease_token"], step="refresh_route_sources", progress=50)
-                try:
-                    raw = fetch_ips(url)
-                except Exception:
-                    server_routes.record_source(store.conn, service, url, error="fetch_failed")
-                else:
-                    server_routes.record_source(store.conn, service, url, raw=raw)
+        sources = [(service, url) for service in json.loads(plan[0])
+                   for kind, url in routes.SERVICES.get(service, {}).get("sources", []) if kind == "cidr"]
+        succeeded = failed = 0
+        def checkpoint():
+            store.checkpoint(job["id"], job["lease_token"], step="refresh_route_sources",
+                             progress=5 + int(90 * (succeeded + failed) / max(1, len(sources))))
+            with store._write():
+                store._owned(job["id"], job["lease_token"], store.clock())
+                store.conn.execute("INSERT OR REPLACE INTO server_route_refresh_results VALUES (?,?,?,?)",
+                                   (job["id"], len(sources), succeeded, failed))
+        checkpoint()
+        for service, url in sources:
+            try:
+                raw = fetch_ips(url)
+            except Exception:
+                success = server_routes.record_source(store.conn, service, url, error="fetch_failed")
+            else:
+                success = server_routes.record_source(store.conn, service, url, raw=raw)
+            succeeded += int(success)
+            failed += int(not success)
+            checkpoint()
     return handle
 
 

@@ -54,6 +54,9 @@ def deployment(tmp_path, monkeypatch):
             assert request["fence"] > 10
             assert request["payload"]["exit"] == "8.8.8.8"
             return {"state": "configured_unverified"}
+        if operation == "probe_link":
+            proof['probed_role'] = request['payload']['role']
+            return {"healthy": proof.get("link_healthy", True)}
         if operation == "probe_bot_egress":
             assert logical == "local"
             return proof
@@ -96,6 +99,29 @@ def test_changed_endpoint_invalidates_egress_approval(deployment):
     with pytest.raises(ValueError):
         egress.approve_egress(store, job, preview["confirmation"])
     assert not any(operation == "configure_bot_egress" for _, operation in calls)
+
+
+@pytest.mark.parametrize("active", ["link_a", "link_b"])
+@pytest.mark.parametrize("healthy", [True, False])
+def test_manual_channel_selection_checks_path_before_mutation(deployment, active, healthy):
+    store, node, vault, calls, proof = deployment
+    proof["link_healthy"] = healthy
+    job = egress.enqueue_egress(store, node, request_id=str(uuid.uuid4()), active=active)
+    handlers = {"apply_routes": egress.egress_handler(lambda: vault)}
+    run_once(store, handlers)
+    preview = egress.preview_details(store, job)
+    assert preview["active"] == active
+    assert preview["endpoints"]["exit"]["address"] == "8.8.8.8"
+    egress.approve_egress(store, job, preview["confirmation"])
+    run_once(store, handlers)
+    operations = [operation for _, operation in calls]
+    assert proof['probed_role'] == active
+    assert store.get(job)["state"] == ("succeeded" if healthy else "failed")
+    if healthy:
+        assert operations.index("probe_link") < operations.index("configure_bot_egress")
+    else:
+        assert store.get(job)["error_code"] == "selected_link_unavailable"
+        assert "configure_bot_egress" not in operations
 
 
 @pytest.mark.parametrize("reserve_healthy", [True, False])
@@ -148,3 +174,23 @@ def test_user_policy_queue_applies_only_reviewed_snapshot(deployment, monkeypatc
     assert run_once(store, {"apply_routes": server_route_jobs.routes_dispatch(lambda: vault)})
     assert store.get(job)["state"] == "succeeded"
     assert store.conn.execute("SELECT current_version FROM server_route_settings").fetchone()[0] == identifier
+
+
+def test_refresh_reports_partial_failure_and_retains_last_good_source(deployment, monkeypatch):
+    from app import routes, route_sources, server_route_jobs, server_routes
+    store, _, _, _, _ = deployment
+    monkeypatch.setattr(routes, 'SERVICES', {'fixture': {'sources': [('cidr', 'https://good.example/ip'), ('cidr', 'https://bad.example/ip')]}})
+    server_routes.record_source(store.conn, 'fixture', 'https://bad.example/ip', raw=b'1.1.1.1')
+    def fetch(url):
+        if 'bad.example' in url:
+            raise TimeoutError()
+        return b'8.8.8.8'
+    monkeypatch.setattr(route_sources, 'fetch_ips', fetch)
+    job = server_route_jobs.enqueue_refresh(store, ['fixture'], request_id=str(uuid.uuid4()))
+    assert run_once(store, {'inventory': server_route_jobs.inventory_dispatch()})
+    assert store.get(job)['state'] == 'succeeded'
+    summary = store.conn.execute('SELECT total,succeeded,failed FROM server_route_refresh_results WHERE job_id=?', (job,)).fetchone()
+    assert tuple(summary) == (2, 1, 1)
+    retained = store.conn.execute("SELECT networks,error_code FROM server_route_sources WHERE url='https://bad.example/ip'").fetchone()
+    assert json.loads(retained[0]) == ['1.1.1.1/32']
+    assert retained[1] == 'fetch_failed'
