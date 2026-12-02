@@ -537,13 +537,14 @@ class Node:
             self.runner.run(["iptables", "-w", "5", "-D", "OUTPUT", "-m", "mark", "--mark", str(BOT_MARK), "-m", "comment", "--comment", "amnezia-control-egress-fallback", "-j", "DROP"], optional=True)
             write_private(self.path(STATE + "/bot-egress-ready.json"), canonical({"boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(), "mark": BOT_MARK, "guarded": True}))
         else:
+            self._transport_source_routes(links, payload, public)
             self.runner.run(["sysctl", "-w", "net.ipv4.ip_forward=1"])
             nat, forward, tagging = [], [], []
             for role, link in links.items():
                 # The userspace tunnel can otherwise reply from the main IP,
                 # causing peer roaming from LINK-B to LINK-A. Only marked outer
                 # UDP is bound here; decrypted traffic has a different mark.
-                nat.append(f"-m mark --mark {link['mark']} -p udp --sport {link['port']} -o {public} -j SNAT --to-source {payload[role]}")
+                nat.append(f"-m mark --mark {link['mark']} -p udp --sport {link['port']} -o {public} -j SNAT --to-source {payload[role]}:{link['port']}")
                 tagging.append(f"-i {link['name']} -s {link['ru']}/32 -j MARK --set-mark 44150")
                 nat.append(f"-m mark --mark 44150 -s {link['ru']}/32 -o {public} -j SNAT --to-source {payload['exit']}")
                 forward += [f"-i {link['name']} -s {link['ru']}/32 -o {public} -j ACCEPT",
@@ -557,6 +558,37 @@ class Node:
             self._iptables_rule("filter", "FORWARD", ["-j", "AC_DE_FWD"])
             for link in links.values():
                 self.runner.run(["iptables", "-w", "5", "-D", "FORWARD", "-i", link["name"], "-m", "comment", "--comment", "amnezia-control-egress-fallback", "-j", "DROP"], optional=True)
+
+    def _transport_source_routes(self, links, payload, public):
+        routes = json.loads(self.runner.run(["ip", "-j", "route", "show", "default"]))
+        routes = sorted((route for route in routes if route.get("dev") == public), key=lambda route: route.get("metric", 0))
+        if not routes:
+            raise NodeError("unsupported_public_route")
+        gateway = routes[0].get("gateway")
+        if gateway is not None:
+            gateway = str(ipaddress.IPv4Address(gateway))
+        rules = json.loads(self.runner.run(["ip", "-j", "rule", "show"]))
+        tables = json.loads(self.runner.run(["ip", "-j", "route", "show", "table", "all"]))
+        ownership = self.path(STATE + "/transport-routing.json")
+        for index, role in enumerate(("link_a", "link_b"), 1):
+            mark, priority = links[role]["mark"], 1040 + index
+            previous = [rule for rule in rules if rule.get("priority") == priority]
+            if not ownership.exists() and (previous or any(str(route.get("table")) == str(mark) for route in tables)):
+                raise NodeError("foreign_transport_policy")
+            if any(str(rule.get("table")) != str(mark) or int(str(rule.get("fwmark", "0")), 0) != mark for rule in previous):
+                raise NodeError("foreign_transport_policy")
+        write_private(ownership, canonical({role: payload[role] for role in ("link_a", "link_b")}))
+        for index, role in enumerate(("link_a", "link_b"), 1):
+            mark, priority = links[role]["mark"], 1040 + index
+            route = ["ip", "route", "replace", "default"]
+            if gateway:
+                route += ["via", gateway]
+            route += ["dev", public, "src", payload[role]]
+            if routes[0].get("flags") and "onlink" in routes[0]["flags"]:
+                route += ["onlink"]
+            self.runner.run(route + ["table", str(mark)])
+            if not any(rule.get("priority") == priority for rule in rules):
+                self.runner.run(["ip", "rule", "add", "priority", str(priority), "fwmark", str(mark), "lookup", str(mark)])
 
     def configure_bot_egress(self, node_id, payload):
         mode, _, _ = self._egress_context(node_id, payload)
