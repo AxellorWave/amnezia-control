@@ -249,6 +249,11 @@ async def _perform_setup(store, job, vault_factory, rpc=remote_call):
 
 def setup_handler(vault_factory=configured_vault):
     def handle(store, job):
+        from .node_agent_setup import migrate as migrate_agent, agent_handler
+        migrate_agent(store.conn)
+        plan_id = json.loads(job["parameters"]).get("plan_ref")
+        if store.conn.execute("SELECT 1 FROM node_agent_plans WHERE id=?", (plan_id,)).fetchone():
+            return agent_handler(vault_factory)(store, job)
         try:
             asyncio.run(_perform_setup(store, job, vault_factory))
         except HostKeyChanged:

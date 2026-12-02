@@ -11,7 +11,7 @@ from cryptography.fernet import Fernet, InvalidToken
 
 
 MAX_RECORD = 256 * 1024
-PURPOSES = frozenset({"ssh_bootstrap", "ssh_service"})
+PURPOSES = frozenset({"ssh_bootstrap", "ssh_service", "tls_authority", "agent_identity", "awg_links"})
 
 
 class SecretUnavailable(RuntimeError):
@@ -94,12 +94,19 @@ class SecretVault:
     def put(self, node_id, purpose, credentials, *, ttl=3600):
         if purpose not in PURPOSES or not isinstance(node_id, str) or not node_id:
             raise ValueError("credential owner and purpose are required")
-        if not isinstance(credentials, dict) or set(credentials) - {
-                "password", "private_key", "passphrase", "sudo_password"}:
+        fields = {"password", "private_key", "passphrase", "sudo_password"}
+        required = set()
+        if purpose == "tls_authority":
+            fields = required = {"private_key", "certificate"}
+        elif purpose == "agent_identity":
+            fields = required = {"private_key", "certificate", "ca_certificate", "key_password"}
+        elif purpose == "awg_links":
+            fields = required = {"link_a_ru", "link_a_foreign", "link_b_ru", "link_b_foreign"}
+        if not isinstance(credentials, dict) or set(credentials) - fields or required - set(credentials):
             raise ValueError("unsupported credential fields")
         if not all(isinstance(value, str) for value in credentials.values()):
             raise ValueError("credentials must be text")
-        if bool(credentials.get("password")) == bool(credentials.get("private_key")):
+        if purpose.startswith("ssh_") and bool(credentials.get("password")) == bool(credentials.get("private_key")):
             raise ValueError("provide either password or private key")
         if credentials.get("passphrase") and not credentials.get("private_key"):
             raise ValueError("passphrase requires a private key")

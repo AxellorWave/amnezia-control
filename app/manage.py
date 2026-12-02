@@ -11,6 +11,8 @@ from .server_inventory import (approval_details, approve_inventory, configured_v
                                 enqueue_inventory)
 from .vault import SecretUnavailable, SecretVault, _read_private, create_key
 from .node_setup import enqueue_setup, preview_details, approve_setup
+from .node_pki import initialize_controller
+from .node_agent_setup import enqueue_agent, revoke_agent, migrate as migrate_agent
 
 
 def main():
@@ -35,6 +37,13 @@ def main():
     apply_plan = commands.add_parser("approve-setup")
     apply_plan.add_argument("job_id")
     apply_plan.add_argument("--plan-hash", required=True)
+    controller = commands.add_parser("init-controller", help="initialize the private node CA and encrypted server TLS bundle")
+    controller.add_argument("--hostname", required=True)
+    agent = commands.add_parser("agent", help="enroll or rotate a node reporting identity")
+    agent.add_argument("node_id")
+    agent.add_argument("--controller-url", required=True)
+    revoke = commands.add_parser("revoke-agent")
+    revoke.add_argument("node_id")
     args = parser.parse_args()
     try:
         if args.command == "init-vault":
@@ -54,7 +63,18 @@ def main():
             parser.error("initialize the bot database first")
         store = JobStore(path)
         try:
-            if args.command == "inventory":
+            if args.command == "init-controller":
+                initialize_controller(store.conn, configured_vault(), args.hostname,
+                                      os.environ["SERVER_TLS_DIR"], os.environ["SERVER_TLS_PASSWORD_FILE"])
+                print("Controller TLS initialized. Preserve the external vault, master key, TLS bundle and separate TLS password.")
+            elif args.command == "agent":
+                print(enqueue_agent(store, configured_vault(), str(uuid.UUID(args.node_id)), args.controller_url,
+                                    request_id=str(uuid.uuid4())))
+            elif args.command == "revoke-agent":
+                migrate_agent(store.conn)
+                revoke_agent(store.conn, str(uuid.UUID(args.node_id)))
+                print("Node reporting credentials revoked.")
+            elif args.command == "inventory":
                 node_id = str(uuid.UUID(args.node_id))
                 if args.password:
                     if args.ask_passphrase:
