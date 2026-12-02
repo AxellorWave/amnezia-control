@@ -8,6 +8,7 @@ import threading
 from .jobs import JobStore, run_once
 from .server_inventory import cleanup_credentials, configured_vault, inventory_handler
 from .vault import SecretUnavailable
+from .node_setup import migrate as migrate_setup, setup_handler
 
 
 def main():
@@ -22,7 +23,8 @@ def main():
     for signum in (signal.SIGTERM, signal.SIGINT):
         signal.signal(signum, lambda *_: stop.set())
     store = JobStore(path)
-    handlers = {"inventory": inventory_handler()}
+    migrate_setup(store.conn)
+    handlers = {"inventory": inventory_handler(), "bootstrap": setup_handler(), "adopt": setup_handler()}
     try:
         while not stop.is_set():
             processed = run_once(store, handlers)

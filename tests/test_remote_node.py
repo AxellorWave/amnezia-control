@@ -12,7 +12,7 @@ import time
 
 import pytest
 
-from app.remote_node import Node, NodeError, canonical, digest, validate_config
+from app.remote_node import Node, NodeError, canonical, digest, validate_config, IMAGE, start_command
 from app.tunnels import create_pair
 
 
@@ -109,6 +109,11 @@ def test_configure_and_adopt_preserve_keys_and_foreign_containers(node):
     assert not any(call[:2] == ["docker", "rm"] for call in runner.calls)
     runner.existing["Config"]["Labels"] = {"amnezia-control.node": node_id, "amnezia-control.role": "link_a",
                                            "amnezia-control.config": digest(config.encode())}
+    settings = validate_config(config, "foreign")
+    runner.existing["Config"].update(Image=IMAGE, Entrypoint=["/bin/bash"], Cmd=["-ec", start_command("ac-link-a", settings["address"])])
+    runner.existing["HostConfig"] = {"NetworkMode": "host"}
+    runner.existing["Mounts"] = [{"Source": str(executor.state / "links/ac-link-a.conf"),
+                                  "Destination": "/etc/awg/ac-link-a.conf", "RW": False}]
     previous_runs = sum(call[:2] == ["docker", "run"] for call in runner.calls)
     executor.execute(request(node_id, "adopt_awg", {"role": "link_a", "config": config}, fence=4))
     assert sum(call[:2] == ["docker", "run"] for call in runner.calls) == previous_runs

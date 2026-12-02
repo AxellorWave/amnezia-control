@@ -64,10 +64,11 @@ def register_target(store, node_id, target):
 
 def approval_details(store, job_id):
     job = store.get(job_id)
-    if not job or job["operation"] != "inventory" or job["state"] != "waiting":
+    if not job or job["operation"] not in ("inventory", "bootstrap", "adopt") or job["state"] != "waiting" or job["step"] == "approve_setup":
         raise ValueError("inventory is not awaiting host-key confirmation")
     plan_id = json.loads(job["parameters"]).get("plan_ref")
-    plan = store.conn.execute("SELECT * FROM ssh_inventory_plans WHERE id=?", (plan_id,)).fetchone()
+    table = "ssh_inventory_plans" if job["operation"] == "inventory" else "node_setup_plans"
+    plan = store.conn.execute(f"SELECT * FROM {table} WHERE id=?", (plan_id,)).fetchone()
     host = HostTrust(store.conn, clock=store.clock).get(job["node_id"])
     if (not plan or plan["node_id"] != job["node_id"] or not host
             or host["revision"] != plan["target_revision"] or not host["candidate_key"]
@@ -224,7 +225,7 @@ def cleanup_credentials(store, vault):
             WHERE state IN ('queued', 'running', 'waiting')""")
     }
     for row in store.conn.execute("""SELECT node_id, parameters FROM server_jobs
-        WHERE operation='inventory' AND state IN ('succeeded', 'failed', 'cancelled')"""):
+        WHERE operation IN ('inventory', 'bootstrap', 'adopt') AND state IN ('succeeded', 'failed', 'cancelled')"""):
         reference = json.loads(row["parameters"]).get("credential_ref")
         if reference and reference not in active_references:
             # Confirm ownership before deleting: another node's reference is never trusted.

@@ -18,7 +18,7 @@ from app.vault import SecretVault, create_key
 def test_all_server_callbacks_reject_nonadmin_and_group_context():
     async def scenario():
         callbacks = (handler.cb_servers, handler.cb_add, handler.cb_auth, handler.cb_job,
-                     handler.cb_approve, handler.cb_cancel_job)
+                     handler.cb_approve, handler.cb_cancel_job, handler.cb_mode, handler.cb_apply_setup)
         for user_id, chat_id, chat_type in ((2, 2, "private"), (1, -100, "group"), (1, 3, "private")):
             for callback in callbacks:
                 cb = SimpleNamespace(from_user=SimpleNamespace(id=user_id),
