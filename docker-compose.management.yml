@@ -1,0 +1,40 @@
+# Optional management services. Prepare the private host directories before use.
+services:
+  bot:
+    environment:
+      SERVER_VAULT_DIR: /vault/credentials
+      SERVER_VAULT_KEY_FILE: /vault/key/master.key
+    volumes:
+      - type: bind
+        source: ${SERVER_VAULT_HOST_DIR:-/var/lib/amnezia-control/credentials}
+        target: /vault/credentials
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${SERVER_VAULT_HOST_KEY_DIR:-/etc/amnezia-control}
+        target: /vault/key
+        read_only: true
+        bind:
+          create_host_path: false
+  worker:
+    build: .
+    restart: unless-stopped
+    command: [python, -u, -m, app.worker]
+    env_file: .env
+    environment:
+      DB_PATH: /data/bot.db
+      SERVER_VAULT_DIR: /vault/credentials
+      SERVER_VAULT_KEY_FILE: /vault/key/master.key
+    volumes:
+      - ./data:/data
+      - type: bind
+        source: ${SERVER_VAULT_HOST_DIR:-/var/lib/amnezia-control/credentials}
+        target: /vault/credentials
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${SERVER_VAULT_HOST_KEY_DIR:-/etc/amnezia-control}
+        target: /vault/key
+        read_only: true
+        bind:
+          create_host_path: false

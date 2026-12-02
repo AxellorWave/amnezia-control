@@ -4,8 +4,11 @@ import ipaddress
 import json
 import re
 import uuid
+import hashlib
+import hmac
 
 from .jobs import LeaseLost
+from .inventory import Inventory
 from .ssh import (HostKeyChanged, HostTrust, SSHUnavailable, Target, connect,
                   discover_host_key, inspect, migrate)
 from .vault import SecretUnavailable, SecretVault
@@ -43,6 +46,53 @@ def enqueue_inventory(store, node_id, credential_ref, *, request_id):
                               (plan_id, node_id, host["revision"], store.clock()))
     return store.enqueue(node_id, "inventory", request_id=request_id,
                          parameters={"credential_ref": credential_ref, "plan_ref": plan_id})
+
+
+def register_target(store, node_id, target):
+    """Repeated onboarding of the same host reuses its node and host-key history."""
+    with store._write():
+        old = store.conn.execute("SELECT node_id, username FROM ssh_hosts WHERE address=? AND port=?",
+                                 (target.address, target.port)).fetchone()
+        if old:
+            if old["username"] != target.username:
+                raise ValueError("this SSH target is registered with a different username")
+            return old["node_id"]
+        Inventory(store.conn).add_foreign_node("Германия", node_id=node_id)
+        HostTrust(store.conn).configure(node_id, target)
+        return node_id
+
+
+def approval_details(store, job_id):
+    job = store.get(job_id)
+    if not job or job["operation"] != "inventory" or job["state"] != "waiting":
+        raise ValueError("inventory is not awaiting host-key confirmation")
+    plan_id = json.loads(job["parameters"]).get("plan_ref")
+    plan = store.conn.execute("SELECT * FROM ssh_inventory_plans WHERE id=?", (plan_id,)).fetchone()
+    host = HostTrust(store.conn, clock=store.clock).get(job["node_id"])
+    if (not plan or plan["node_id"] != job["node_id"] or not host
+            or host["revision"] != plan["target_revision"] or not host["candidate_key"]
+            or host["candidate_until"] <= store.clock()):
+        raise ValueError("host-key candidate expired or SSH target changed")
+    import asyncssh
+    key = asyncssh.import_public_key(host["candidate_key"])
+    return {"address": host["address"], "port": host["port"], "username": host["username"],
+            "revision": host["revision"], "fingerprint": key.get_fingerprint("sha256"),
+            "confirmation": hashlib.sha256(host["candidate_key"].encode()).hexdigest()[:16]}
+
+
+def approve_inventory(store, job_id, confirmation):
+    """Internal API: callers must authorize the administrator before calling."""
+    with store._write():
+        details = approval_details(store, job_id)
+        if not hmac.compare_digest(details["confirmation"], confirmation):
+            raise ValueError("displayed host key no longer matches the candidate")
+        job = store.get(job_id)
+        HostTrust(store.conn, clock=store.clock).approve(
+            job["node_id"], details["fingerprint"], expected_revision=details["revision"])
+        timestamp = store.clock()
+        store.conn.execute("""UPDATE server_jobs SET state='queued', available_at=?, updated_at=?
+            WHERE id=?""", (timestamp, timestamp, job_id))
+        store._event(job_id, "resumed", timestamp)
 
 
 def _text(value, maximum=200):

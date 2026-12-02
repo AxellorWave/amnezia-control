@@ -1,0 +1,320 @@
+"""Private administrator SSH onboarding. Installation follows inventory separately."""
+import asyncio
+import functools
+import io
+import ipaddress
+import json
+import uuid
+
+from aiogram import Bot, F, Router
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+
+from ..access import is_admin
+from ..config import DB_PATH
+from ..jobs import JobStore
+from ..server_inventory import (approval_details, approve_inventory, configured_vault,
+                                enqueue_inventory, register_target)
+from ..ssh import SSHUnavailable, Target
+from ..ui import btn, esc, kb, show
+from ..vault import SecretUnavailable
+
+
+router = Router()
+MAX_KEY_SIZE = 64 * 1024
+
+
+class AddServer(StatesGroup):
+    address = State()
+    port = State()
+    username = State()
+    authentication = State()
+    password = State()
+    key = State()
+    passphrase = State()
+
+
+def private_admin(handler):
+    @functools.wraps(handler)
+    async def wrapped(cb, *args, **kwargs):
+        if (not cb.from_user or not is_admin(cb.from_user.id) or not cb.message
+                or cb.message.chat.type != "private"
+                or cb.message.chat.id != cb.from_user.id):
+            return await cb.answer("Доступно только администратору в личном диалоге", show_alert=True)
+        return await handler(cb, *args, **kwargs)
+    return wrapped
+
+
+def _message_allowed(message):
+    return (message.from_user and is_admin(message.from_user.id)
+            and message.chat.type == "private" and message.chat.id == message.from_user.id)
+
+
+def _store_action(action):
+    store = JobStore(DB_PATH)
+    try:
+        return action(store)
+    finally:
+        store.close()
+
+
+async def _discard(state):
+    data = await state.get_data()
+    if data.get("credential_ref"):
+        try:
+            await asyncio.to_thread(configured_vault().delete, data["credential_ref"])
+        except SecretUnavailable:
+            pass
+    await state.clear()
+
+
+def servers_view():
+    def view(store):
+        lines, rows = [], []
+        for node in store.conn.execute("SELECT id, name, kind FROM nodes ORDER BY is_local DESC, created_at"):
+            kind = {"legacy": "текущий локальный", "ingress": "российский вход", "foreign": "зарубежный"}[node["kind"]]
+            lines.append(f"<p><b>{esc(node['name'])}</b> — {kind}<br/><code>{esc(node['id'])}</code></p>")
+        jobs = store.conn.execute("SELECT id, state FROM server_jobs ORDER BY created_at DESC LIMIT 10").fetchall()
+        if jobs:
+            lines.append("<p>Последние 10 операций:</p>")
+            rows.extend([btn(f"Операция {job['id'][:8]} · {STATE_NAMES[job['state']]}",
+                             f"srv:job:{job['id']}", icon="history")] for job in jobs)
+        rows.append([btn("Добавить зарубежный сервер", "srv:add", icon="add")])
+        rows.append([btn("Админка", "adm", icon="back")])
+        return "<h3>Серверы</h3>" + "".join(lines), kb(*rows)
+    return _store_action(view)
+
+
+STATE_NAMES = {"queued": "в очереди", "running": "выполняется", "waiting": "ждёт подтверждения",
+               "succeeded": "готово", "failed": "ошибка", "cancelled": "отменена"}
+ERROR_NAMES = {
+    "host_key_changed": "Host key изменился. Проверь сервер через независимый канал.",
+    "credential_unavailable": "Учётные данные отсутствуют или истёк срок их хранения. Запусти мастер заново.",
+    "ssh_unavailable": "Не удалось подключиться или выполнить проверку по SSH. Проверь доступ и права.",
+    "validation_failed": "Параметры изменились или ответ сервера некорректен. Запусти новую проверку.",
+    "lease_expired": "Исполнитель остановился или потерял владение задачей.",
+}
+
+
+def job_view(job_id):
+    def view(store):
+        job = store.get(str(uuid.UUID(job_id)))
+        if not job:
+            raise ValueError("unknown operation")
+        text = (f"<h3>Проверка сервера</h3><p>{STATE_NAMES[job['state']]} · {job['progress']}%</p>"
+                f"<p>Попытка {job['attempts']}. Шаг: <code>{esc(job['step'])}</code></p>")
+        rows = []
+        if job["state"] == "waiting":
+            details = approval_details(store, job["id"])
+            text += (f"<p>SSH: <code>{esc(details['username'])}@{esc(details['address'])}:{details['port']}</code></p>"
+                     f"<p>Fingerprint: <code>{esc(details['fingerprint'])}</code></p>"
+                     "<p>Сравни его с fingerprint в консоли провайдера. Подтверждай только после проверки. "
+                     "Пароль или ключ для авторизации ещё не отправлены.</p>")
+            rows.append([btn("Fingerprint проверен", f"srv:ok:{job['id']}:{details['confirmation']}", icon="lock")])
+        if job["state"] in ("queued", "waiting"):
+            rows.append([btn("Отменить операцию", f"srv:stop:{job['id']}", icon="no")])
+        if job["state"] == "queued":
+            text += "<p>Задачу выполняет отдельная служба. Если статус не меняется, проверь запуск worker на VPS.</p>"
+        if job["error_code"]:
+            text += f"<p>{esc(ERROR_NAMES.get(job['error_code'], 'Операция завершилась ошибкой; изменения не подтверждены.'))}</p>"
+        report_row = store.conn.execute("SELECT data FROM node_inventory_reports WHERE job_id=?", (job["id"],)).fetchone()
+        if report_row:
+            report = json.loads(report_row[0])
+            os_name = report["os"].get("PRETTY_NAME", report["os"].get("ID", "не определена"))
+            text += (f"<p>ОС: {esc(os_name)}. UID: {esc(str(report['uid']))}. "
+                     f"Docker: {'доступен' if report['docker_available'] else 'не подтверждён'}.</p>"
+                     f"<p>Контейнеров: {len(report['containers'])}. "
+                     f"Публичные IPv4: {esc(', '.join(report['public_ipv4']) or 'не обнаружены')}.</p>"
+                     "<p>Это отчёт инвентаризации. ПО не устанавливалось, сеть не менялась. "
+                     "Firewall провайдера требует отдельной проверки.</p>")
+        rows.extend([[btn("Обновить", f"srv:job:{job['id']}", icon="refresh")],
+                     [btn("Серверы", "srv", icon="back")]])
+        return text, kb(*rows)
+    return _store_action(view)
+
+
+@router.callback_query(F.data.in_({"srv", "srv:cancel"}))
+@private_admin
+async def cb_servers(cb, state: FSMContext):
+    await _discard(state)
+    await show(cb, *(await asyncio.to_thread(servers_view)))
+    await cb.answer()
+
+
+@router.callback_query(F.data == "srv:add")
+@private_admin
+async def cb_add(cb, state: FSMContext):
+    await _discard(state)
+    try:
+        await asyncio.to_thread(configured_vault)
+    except SecretUnavailable:
+        await cb.answer()
+        return await show(cb, "<p>Сначала настрой защищённое хранилище SSH на российском VPS. "
+                         "Инструкция: docs/server-onboarding.md.</p>", kb([btn("Серверы", "srv", icon="back")]))
+    await state.update_data(node_id=str(uuid.uuid4()), request_id=str(uuid.uuid4()))
+    await state.set_state(AddServer.address)
+    await show(cb, "<h3>Добавить зарубежный сервер</h3><p>Пришли публичный IPv4 сервера.</p>",
+               kb([btn("Отмена", "srv:cancel", icon="no")]))
+    await cb.answer()
+
+
+@router.callback_query(F.data.in_({"srv:password", "srv:key", "srv:no-passphrase"}))
+@private_admin
+async def cb_auth(cb, state: FSMContext):
+    current = await state.get_state()
+    if cb.data == "srv:no-passphrase":
+        if current != AddServer.passphrase.state:
+            return await cb.answer("Этот шаг уже устарел", show_alert=True)
+        return await _queue(cb, state)
+    if current != AddServer.authentication.state:
+        return await cb.answer("Этот шаг уже устарел", show_alert=True)
+    password = cb.data == "srv:password"
+    await state.set_state(AddServer.password if password else AddServer.key)
+    await show(cb, "<p>Пришли пароль.</p>" if password else "<p>Прикрепи приватный SSH-ключ файлом до 64 КиБ.</p>",
+               kb([btn("Отмена", "srv:cancel", icon="no")]))
+    await cb.answer()
+
+
+async def _queue(target, state):
+    data = await state.get_data()
+    try:
+        job_id = await asyncio.to_thread(_store_action, lambda store: enqueue_inventory(
+            store, data["node_id"], data["credential_ref"], request_id=data["request_id"]))
+    except Exception:
+        return await show(target, "<p>Не удалось создать задачу. Отмени мастер и начни заново.</p>",
+                          kb([btn("Отмена", "srv:cancel", icon="no")]))
+    await state.clear()  # The worker now owns cleanup of the credential reference.
+    await show(target, *(await asyncio.to_thread(job_view, job_id)))
+    if hasattr(target, "data"):
+        await target.answer()
+
+
+class _KeyBuffer(io.BytesIO):
+    def write(self, data):
+        if self.tell() + len(data) > MAX_KEY_SIZE:
+            raise ValueError("key file too large")
+        return super().write(data)
+
+
+async def _delete_message(message):
+    try:
+        await message.delete()
+    except Exception:
+        pass  # Telegram deletion is best-effort and does not guarantee erasure.
+
+
+@router.message(AddServer.address)
+@router.message(AddServer.port)
+@router.message(AddServer.username)
+@router.message(AddServer.password)
+@router.message(AddServer.key)
+@router.message(AddServer.passphrase)
+@router.message(AddServer.authentication)
+async def server_input(message, state: FSMContext, bot: Bot):
+    if not _message_allowed(message):
+        return await state.clear()
+    current = await state.get_state()
+    data = await state.get_data()
+    text = message.text
+    if text in ("/cancel", "/start", "/menu", "/admin"):
+        await _discard(state)
+        return await show(message, *(await asyncio.to_thread(servers_view)))
+    try:
+        if current == AddServer.address.state:
+            address = ipaddress.ip_address((text or "").strip())
+            if address.version != 4 or not address.is_global or address.is_multicast:
+                raise ValueError()
+            await state.update_data(address=str(address))
+            await state.set_state(AddServer.port)
+            return await show(message, "<p>Пришли SSH-порт, обычно 22.</p>")
+        if current == AddServer.port.state:
+            port = int(text or "")
+            if not 1 <= port <= 65535:
+                raise ValueError()
+            await state.update_data(port=port)
+            await state.set_state(AddServer.username)
+            return await show(message, "<p>Пришли имя SSH-пользователя, например root. Это отдельное поле от IP.</p>")
+        if current == AddServer.username.state:
+            target = Target(data["address"], data["port"], (text or "").strip())
+            node_id = await asyncio.to_thread(_store_action, lambda store: register_target(store, data["node_id"], target))
+            await state.update_data(node_id=node_id)
+            await state.set_state(AddServer.authentication)
+            return await show(message, "<p>Выбери способ SSH-доступа.</p>"
+                              "<p>Личный диалог с ботом не имеет сквозного шифрования. "
+                              "Попробую удалить сообщение с секретом, но это не гарантирует удаления всех копий. "
+                              "Для ввода непосредственно на VPS используй инструкцию docs/server-onboarding.md.</p>"
+                              f"<p>ID сервера: <code>{esc(node_id)}</code>.</p>",
+                              kb([btn("Пароль", "srv:password", icon="key"),
+                                  btn("Файл ключа", "srv:key", icon="file")],
+                                 [btn("Отмена", "srv:cancel", icon="no")]))
+        if current == AddServer.authentication.state:
+            return await show(message, "<p>Выбери пароль или файл ключа кнопкой.</p>")
+        await _delete_message(message)
+        vault = await asyncio.to_thread(configured_vault)
+        if current == AddServer.password.state:
+            if not text or len(text) > 4096:
+                raise ValueError()
+            reference = await asyncio.to_thread(vault.put, data["node_id"], "ssh_bootstrap", {"password": text})
+            await state.update_data(credential_ref=reference)
+            return await _queue(message, state)
+        if current == AddServer.key.state:
+            document = message.document
+            if not document or (document.file_size and document.file_size > MAX_KEY_SIZE):
+                raise ValueError()
+            stream = _KeyBuffer()
+            await bot.download(document, destination=stream)
+            private_key = stream.getvalue().decode("utf-8")
+            reference = await asyncio.to_thread(vault.put, data["node_id"], "ssh_bootstrap", {"private_key": private_key})
+            await state.update_data(credential_ref=reference)
+            await state.set_state(AddServer.passphrase)
+            return await show(message, "<p>Пришли passphrase ключа или нажми «Без passphrase».</p>",
+                              kb([btn("Без passphrase", "srv:no-passphrase", icon="key")],
+                                 [btn("Отмена", "srv:cancel", icon="no")]))
+        if current == AddServer.passphrase.state:
+            if not text or len(text) > 4096:
+                raise ValueError()
+            credentials = await asyncio.to_thread(vault.get, data["credential_ref"],
+                                                  node_id=data["node_id"], purpose="ssh_bootstrap")
+            credentials["passphrase"] = text
+            reference = await asyncio.to_thread(vault.put, data["node_id"], "ssh_bootstrap", credentials)
+            old_reference = data["credential_ref"]
+            await state.update_data(credential_ref=reference)
+            await asyncio.to_thread(vault.delete, old_reference)
+            return await _queue(message, state)
+    except Exception:
+        await show(message, "<p>Не удалось принять данные. Проверь формат, размер файла и доступность хранилища. "
+                   "Секрет повторно в ответе не показывается.</p>", kb([btn("Отмена", "srv:cancel", icon="no")]))
+
+
+@router.callback_query(F.data.startswith("srv:job:"))
+@private_admin
+async def cb_job(cb):
+    try:
+        await show(cb, *(await asyncio.to_thread(job_view, cb.data[8:])))
+    except ValueError:
+        await show(cb, "<p>Операция не найдена или подтверждение истекло.</p>", kb([btn("Серверы", "srv", icon="back")]))
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("srv:ok:"))
+@private_admin
+async def cb_approve(cb):
+    try:
+        job_id, confirmation = cb.data[7:].split(":", 1)
+        await asyncio.to_thread(_store_action, lambda store: approve_inventory(store, job_id, confirmation))
+        await show(cb, *(await asyncio.to_thread(job_view, job_id)))
+    except (ValueError, SSHUnavailable):
+        return await cb.answer("Подтверждение устарело или ключ изменился", show_alert=True)
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("srv:stop:"))
+@private_admin
+async def cb_cancel_job(cb):
+    try:
+        job_id = str(uuid.UUID(cb.data[9:]))
+        await asyncio.to_thread(_store_action, lambda store: store.cancel(job_id))
+        await show(cb, *(await asyncio.to_thread(job_view, job_id)))
+    except ValueError:
+        return await cb.answer("Операция уже запущена или завершена", show_alert=True)
+    await cb.answer()

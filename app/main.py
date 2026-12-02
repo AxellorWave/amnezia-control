@@ -12,7 +12,7 @@ from .config import ADMIN_IDS, BOT_TOKEN
 from .db import touch_bot
 from .handlers import (admin, backup_admin, broadcast, incident, protocols_admin, subscription,
                        uninstall, user)
-from .handlers import routes as routes_h, routes_admin
+from .handlers import routes as routes_h, routes_admin, servers_admin
 from .protocols import awg, hysteria
 from .protocols.awg import server_info
 from .traffic import traffic_loop
@@ -51,6 +51,7 @@ async def main():
     dp = Dispatcher()
     dp.update.outer_middleware(touch_middleware)
     dp.update.outer_middleware(health.incident_middleware)
+    dp.include_router(servers_admin.router)
     dp.include_router(user.router)
     dp.include_router(subscription.router)
     dp.include_router(admin.router)

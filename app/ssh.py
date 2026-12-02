@@ -50,7 +50,7 @@ def migrate(conn):
         conn.execute("""CREATE TABLE IF NOT EXISTS ssh_migrations (
             version INTEGER PRIMARY KEY, applied_at REAL NOT NULL)""")
         versions = {row[0] for row in conn.execute("SELECT version FROM ssh_migrations")}
-        if versions - {1, 2}:
+        if versions - {1, 2, 3}:
             raise RuntimeError("SSH schema is newer than this application")
         if 1 not in versions:
             conn.execute("""CREATE TABLE ssh_hosts (
@@ -68,6 +68,9 @@ def migrate(conn):
                 node_id TEXT NOT NULL REFERENCES nodes(id),
                 data TEXT NOT NULL, created_at REAL NOT NULL)""")
             conn.execute("INSERT INTO ssh_migrations VALUES (2, ?)", (time.time(),))
+        if 3 not in versions:
+            conn.execute("CREATE UNIQUE INDEX one_ssh_target ON ssh_hosts(address, port)")
+            conn.execute("INSERT INTO ssh_migrations VALUES (3, ?)", (time.time(),))
 
 
 def public_key_text(key):
