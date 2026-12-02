@@ -68,7 +68,16 @@ def test_guarded_egress_and_distinct_transport_sources(tmp_path):
         for name, suffix in ((ru, 2), (de, 1)):
             docker("exec", name, "ip", "-6", "address", "add", f"fd42:2::{suffix}/64", "dev", "ac-link-a", "nodad")
         docker("exec", de, "ip", "-6", "route", "add", "fd42:1::/64", "via", "fd42:2::2")
-        assert docker("exec", client, "ping", "-6", "-c", "1", "-W", "2", "fd42:2::1", check=False).returncode == 0
+        # Both freshly activated veth hops may still be initializing IPv6
+        # neighbors/link-local addresses on a fast runner. Require a working
+        # baseline within a bounded window before testing policy denial.
+        baseline = docker("exec", client, "ping", "-6", "-c", "5", "-w", "10", "fd42:2::1", check=False)
+        if baseline.returncode:
+            diagnostics = {name: {"addresses": docker("exec", name, "ip", "-6", "address"),
+                                  "routes": docker("exec", name, "ip", "-6", "route"),
+                                  "neighbors": docker("exec", name, "ip", "-6", "neighbor")}
+                           for name in (client, ru, de)}
+            pytest.fail(f"IPv6 baseline unavailable: {baseline.stdout} {baseline.stderr}; {diagnostics}")
         for address in (policy["exit"], policy["link_a"], policy["link_b"]):
             docker("exec", de, "ip", "address", "add", address + "/32", "dev", "eth0")
         for name in (ru, de):
