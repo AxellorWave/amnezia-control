@@ -19,7 +19,7 @@ DNS1 = os.getenv("DNS1", "1.1.1.1")
 DNS2 = os.getenv("DNS2", "1.0.0.1")
 MTU = os.getenv("MTU", "1280")
 KEEPALIVE = os.getenv("KEEPALIVE", "")          # пусто = как в приложении (25-35 для AWG 2)
-MAX_DEVICES = int(os.getenv("MAX_DEVICES", "5"))
+MAX_DEVICES = int(os.getenv("MAX_DEVICES", "10"))
 DB_PATH = os.getenv("DB_PATH", "bot.db")
 DATA_DIR = os.path.dirname(os.path.abspath(DB_PATH))
 # локальная база стран по IP (DB-IP Lite, CC BY 4.0, https://db-ip.com) — бот скачивает сам
