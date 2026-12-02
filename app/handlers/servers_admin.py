@@ -22,6 +22,7 @@ from ..ui import btn, esc, kb, show
 from ..vault import SecretUnavailable
 from ..node_setup import enqueue_setup, preview_details, approve_setup, SetupError
 from ..node_agent_setup import enqueue_agent, revoke_agent, migrate as migrate_agent
+from ..link_setup import enqueue_links, approve_links, preview_details as links_preview
 
 
 router = Router()
@@ -118,6 +119,14 @@ def node_view(node_id, *, revoke=False):
         name, url, ready, confirmation = _agent_target(store, node_id)
         text = f"<h3>{esc(name)}</h3><p>Исходящая служебная связь Германия → РФ.</p>"
         rows = []
+        endpoints = store.conn.execute("SELECT role,address,state FROM node_endpoints WHERE node_id=? ORDER BY role", (node_id,)).fetchall()
+        for endpoint in endpoints:
+            role = {"exit": "EXIT (защищён)", "link_a": "LINK-A", "link_b": "LINK-B"}[endpoint["role"]]
+            status = {"candidate": "назначен, выход ещё не проверен", "ready": "готов", "failed": "не прошёл проверку"}[endpoint["state"]]
+            text += f"<p>{role}: <code>{esc(endpoint['address'])}</code> — {status}.</p>"
+        local_service = store.conn.execute("SELECT state FROM node_services WHERE node_id='local'").fetchone()
+        if ready and local_service and local_service[0] == "ready" and len(endpoints) == 3:
+            rows.append([btn("Подготовить AWG-каналы", f"srv:links:{node_id}", icon="link")])
         if revoke:
             text += "<p>Отозвать все служебные TLS-сертификаты этого узла? Отчёты будут отклоняться до нового подключения агента.</p>"
             rows.append([btn("Отозвать сертификаты", f"srv:revoke:{node_id}:{confirmation}", icon="revoke")])
@@ -182,6 +191,8 @@ async def cb_agent(cb):
 STATE_NAMES = {"queued": "в очереди", "running": "выполняется", "waiting": "ждёт подтверждения",
                "succeeded": "готово", "failed": "ошибка", "cancelled": "отменена"}
 ERROR_NAMES = {
+    "link_setup_failed": "Не удалось подготовить AWG-каналы. Проверь конфликты портов, интерфейсов и версию исполнителей. Чужие ресурсы не удаляются.",
+    "link_verification_failed": "Реальный обмен по одному из служебных AWG-каналов не подтверждён. Проверь UDP-порты и firewall провайдера; готовность выхода не заявлена.",
     "node_update_required": "Версия исполнителя узла требует обновления через SSH-мастер и новый предпросмотр плана.",
     "agent_connection_unverified": "Исходящая TLS-связь агента не подтверждена. Проверь адрес контроллера, сертификаты и доступность TCP-порта управления (по умолчанию 18443).",
     "unsupported_platform": "Платформа не поддерживается установщиком. Нужен Debian 12+ или Ubuntu 22+ на amd64.",
@@ -206,7 +217,15 @@ def job_view(job_id):
         text = (f"<h3>{'Проверка сервера' if job['operation']=='inventory' else 'Подготовка сервера'}</h3><p>{STATE_NAMES[job['state']]} · {job['progress']}%</p>"
                 f"<p>Попытка {job['attempts']}. Шаг: <code>{esc(job['step'])}</code></p>")
         rows = []
-        if job["state"] == "waiting" and job["step"] == "approve_setup":
+        if job["state"] == "waiting" and job["step"] == "approve_links":
+            details = links_preview(store, job["id"])
+            text += "<p>План: два отдельных AWG-канала с разными служебными ключами. После установки проверяется реальный обмен по каждому.</p>"
+            for role in ("link_a", "link_b"):
+                settings = details["parameters"][role]
+                text += f"<p>{role.upper()}: <code>{esc(details['endpoints'][role]['address'])}:{settings['port']}/UDP</code>, сеть {esc(settings['subnet'])}.</p>"
+            text += "<p>Ключи пользователей сохраняются. Политика выхода и SNAT на EXIT требуют следующего шага; этот план ещё не переводит пользовательский трафик.</p>"
+            rows.append([btn("Создать каналы", f"srv:lnkok:{job['id']}:{details['confirmation']}", icon="install")])
+        elif job["state"] == "waiting" and job["step"] == "approve_setup":
             details = preview_details(store, job["id"])
             packages = ', '.join(details['missing_packages']) or 'уже установлены'
             text += (f"<p>ОС: {esc(details['os'].get('ID','?'))} {esc(details['os'].get('VERSION_ID','?'))}. "
@@ -240,6 +259,8 @@ def job_view(job_id):
                 text += "<p>Агент подтвердил исходящую защищённую связь с российским контроллером.</p>"
             else:
                 text += "<p>Управляемый исполнитель установлен, служебный SSH-доступ проверен отдельным подключением.</p>"
+        if job["state"] == "succeeded" and job["operation"] == "configure_links":
+            text += "<p>По обоим AWG-интерфейсам подтверждён реальный обмен. Пользовательский выход через EXIT этим шагом ещё не проверяется.</p>"
         report_row = store.conn.execute("SELECT data FROM node_inventory_reports WHERE job_id=?", (job["id"],)).fetchone()
         if report_row:
             report = json.loads(report_row[0])
@@ -255,6 +276,25 @@ def job_view(job_id):
                      [btn("Серверы", "srv", icon="back")]])
         return text, kb(*rows)
     return _store_action(view)
+
+
+@router.callback_query(F.data.startswith("srv:links:"))
+@router.callback_query(F.data.startswith("srv:lnkok:"))
+@private_admin
+async def cb_links(cb):
+    try:
+        values = cb.data.split(":")
+        if values[1] == "links":
+            node_id = str(uuid.UUID(values[2]))
+            job_id = await asyncio.to_thread(_store_action, lambda store: enqueue_links(
+                store, configured_vault(), node_id, request_id=str(uuid.uuid4())))
+        else:
+            job_id = str(uuid.UUID(values[2]))
+            await asyncio.to_thread(_store_action, lambda store: approve_links(store, job_id, values[3]))
+        await show(cb, *(await asyncio.to_thread(job_view, job_id)))
+    except (ValueError, KeyError, IndexError, SecretUnavailable):
+        return await cb.answer("Параметры изменились или исполнители не готовы. Обнови карточку и проверь подготовку РФ и Германии.", show_alert=True)
+    await cb.answer()
 
 
 @router.callback_query(F.data.in_({"srv", "srv:cancel"}))

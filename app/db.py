@@ -124,6 +124,8 @@ def _initialize(db):
     migrate_reports(db)
     from .node_agent_setup import migrate as migrate_agent
     migrate_agent(db)
+    from .link_setup import migrate as migrate_links
+    migrate_links(db)
     db.commit()
 
 

@@ -54,6 +54,8 @@ def register_target(store, node_id, target):
         old = store.conn.execute("SELECT node_id, username FROM ssh_hosts WHERE address=? AND port=?",
                                  (target.address, target.port)).fetchone()
         if old:
+            if old["node_id"] == "local":
+                raise ValueError("this SSH target is the controller host")
             if old["username"] != target.username:
                 raise ValueError("this SSH target is registered with a different username")
             return old["node_id"]

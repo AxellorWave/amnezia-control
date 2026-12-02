@@ -30,6 +30,8 @@ class FakeRunner:
             return json.dumps([self.existing]) if self.existing else None
         if argv[:3] == ["ip", "link", "show"]:
             return None
+        if argv[0] == "ss":
+            return ""
         if argv[:2] == ["docker", "exec"]:
             return self.public + "\n"
         return "ok"
@@ -56,6 +58,31 @@ def bootstrap(node):
     req = request(node_id, "bootstrap", {"public_key": key, "machine": "machine", "install_packages": False})
     node.execute(req)
     return node_id, req
+
+
+def test_local_executor_keeps_ingress_identity_and_ru_peer_configuration(node):
+    executor, runner = node
+    key = "ssh-ed25519 " + base64.b64encode(b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20" + os.urandom(32)).decode()
+    executor.execute(request("local", "bootstrap", {"public_key": key, "machine": "machine", "install_packages": False}))
+    pair = create_pair("8.8.8.8")
+    result = executor.execute(request("local", "configure_awg", {"role": "link_a", "config": pair["ru"]}, fence=2))
+    assert result["state"] == "configured_unverified"
+    assert (executor.state / "links/ac-link-a.conf").read_text() == pair["ru"]
+    assert executor.execute(request("local", "status", {}, fence=3))["node_id"] == "local"
+    with pytest.raises(NodeError, match="node_identity_mismatch"):
+        executor.execute(request(str(uuid.uuid4()), "status", {}, fence=4))
+
+
+def test_occupied_service_port_is_not_replaced(node):
+    executor, runner = node
+    node_id, _ = bootstrap(executor)
+    original = runner.run
+    def occupied(argv, **kwargs):
+        return "0.0.0.0:51821" if argv[0] == "ss" else original(argv, **kwargs)
+    runner.run = occupied
+    with pytest.raises(NodeError, match="service_port_conflict"):
+        executor.execute(request(node_id, "configure_awg", {"role": "link_a", "config": create_pair("8.8.8.8")["foreign"]}, fence=2))
+    assert not any(call[:2] in (["docker", "pull"], ["docker", "run"], ["docker", "rm"]) for call in runner.calls)
 
 
 def test_bootstrap_is_idempotent_and_forced_command_only(node):
