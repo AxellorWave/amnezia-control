@@ -1,4 +1,5 @@
-aiogram>=3.32
+aiogram>=3.34,<4
+aiohttp>=3.14,<4
 qrcode[pil]
 cryptography
 python-dotenv
