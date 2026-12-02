@@ -7,17 +7,21 @@ amnezia-xray-archive), версия формата, происхождение �
 """
 import asyncio
 import hashlib
+import gzip
 import io
 import json
 import logging
 import os
 import posixpath
+import re
 import shutil
 import sqlite3
 import tarfile
 import tempfile
 import time
+import zlib
 from datetime import datetime
+from contextlib import contextmanager
 
 from . import detect, docker_util
 from .config import ADMIN_IDS, BACKUP_EVERY_DAYS, BACKUP_KEEP, DATA_DIR
@@ -37,6 +41,8 @@ TG_DOWNLOAD_LIMIT = 20 * 1024 * 1024        # бот может скачать �
 TG_UPLOAD_LIMIT = 50 * 1024 * 1024          # и отправить до 50 МБ
 MAX_MEMBERS = 5000
 MAX_TOTAL = 300 * 1024 * 1024
+MAX_MANIFEST = 2 * 1024 * 1024
+MAX_STREAM_BYTES = MAX_TOTAL + MAX_MEMBERS * 2048 + MAX_MANIFEST
 # переменные окружения бота для полной копии (если .env внутри контейнера не виден)
 ENV_KEYS = ("BOT_TOKEN", "ADMIN_IDS", "VPN_HOST", "SERVER_NAME", "CONTAINER", "CONF_DIR", "IFACE",
             "WG_BIN", "WG_QUICK_BIN", "DNS1", "DNS2", "MTU", "KEEPALIVE", "MAX_DEVICES",
@@ -61,8 +67,10 @@ def build_archive(path: str, kind: str, files: dict[str, bytes], meta: dict | No
         raise BackupError(f"неизвестный тип копии: {kind}")
     meta = dict(meta or {})
     for rel in files:
-        if not _safe_name(rel):
+        if not _safe_name(rel) or rel == "manifest.json" or rel.startswith("manifest.json/"):
             raise BackupError(f"недопустимое имя файла: {rel}")
+    if len(files) + 1 > MAX_MEMBERS:
+        raise BackupError("в копии слишком много файлов")
     manifest = {
         "type": kind, "format_version": FORMAT_VERSION, "bot_version": BOT_VERSION,
         "created": datetime.now().isoformat(timespec="seconds"),
@@ -70,10 +78,13 @@ def build_archive(path: str, kind: str, files: dict[str, bytes], meta: dict | No
         "files": {rel: sha256(data) for rel, data in sorted(files.items())},
         **meta,
     }
+    manifest_raw = json.dumps(manifest, ensure_ascii=False, indent=2).encode()
+    if len(manifest_raw) > MAX_MANIFEST or len(manifest_raw) + sum(map(len, files.values())) > MAX_TOTAL:
+        raise BackupError("копия превышает поддерживаемый размер")
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     tmp = path + ".tmp"
     with tarfile.open(tmp, "w:gz") as tar:
-        _add(tar, "manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2).encode())
+        _add(tar, "manifest.json", manifest_raw)
         for rel, data in sorted(files.items()):
             _add(tar, rel, data)
     os.chmod(tmp, 0o600)
@@ -90,19 +101,41 @@ def _add(tar: tarfile.TarFile, name: str, data: bytes) -> None:
 
 
 def _safe_name(name: str) -> bool:
-    if not name or name.startswith("/") or "\\" in name or "\x00" in name:
+    if (not isinstance(name, str) or not name or len(name) > 1024
+            or name.startswith("/") or "\\" in name or "\x00" in name
+            or ":" in name.split("/")[0]):
         return False
     norm = posixpath.normpath(name)
-    return not (norm.startswith("../") or norm == ".." or norm.startswith("/")
-                or any(p == ".." for p in name.split("/")))
+    return norm == name and norm not in (".", "..") and not norm.startswith("../")
 
 
 # ========================================================== проверка архива ===
 
-def _open(path: str) -> tarfile.TarFile:
+class _BoundedReader:
+    def __init__(self, stream, limit):
+        self.stream, self.remaining = stream, limit
+
+    def read(self, size):
+        if size < 0:
+            raise BackupError("неограниченное чтение архива запрещено")
+        data = self.stream.read(min(size, self.remaining + 1))
+        self.remaining -= len(data)
+        if self.remaining < 0:
+            raise BackupError("распакованный поток архива слишком большой")
+        return data
+
+
+@contextmanager
+def _open(path: str):
     try:
-        return tarfile.open(path, "r:gz")
-    except (tarfile.TarError, OSError, EOFError) as e:
+        with open(path, "rb") as raw, gzip.GzipFile(fileobj=raw) as gzip_stream:
+            bounded = _BoundedReader(gzip_stream, MAX_STREAM_BYTES)
+            with tarfile.open(fileobj=bounded, mode="r|") as tar:
+                yield tar
+                # Check the gzip trailer/CRC and bound all trailing decompressed data.
+                while bounded.read(65536):
+                    pass
+    except (tarfile.TarError, OSError, EOFError, OverflowError, zlib.error) as e:
         raise BackupError("это не архив резервной копии (.tar.gz) или он повреждён") from e
 
 
@@ -111,19 +144,17 @@ def _read_members(path: str) -> tuple[dict, dict[str, bytes]]:
     data: dict[str, bytes] = {}
     total = 0
     with _open(path) as tar:
-        try:
-            members = tar.getmembers()
-        except (tarfile.TarError, EOFError) as e:
-            raise BackupError("архив повреждён") from e
-        if len(members) > MAX_MEMBERS:
-            raise BackupError("в архиве слишком много файлов")
-        for m in members:
+        for count, m in enumerate(tar, 1):
+            if count > MAX_MEMBERS:
+                raise BackupError("в архиве слишком много файлов")
             if not _safe_name(m.name):
                 raise BackupError(f"опасный путь в архиве: {m.name}")
             if m.isdir():
                 continue
-            if not m.isfile():
+            if not m.isfile() or m.issparse():
                 raise BackupError(f"в архиве недопустимый объект (ссылка/устройство): {m.name}")
+            if m.size < 0 or (m.name == "manifest.json" and m.size > MAX_MANIFEST):
+                raise BackupError("недопустимый размер файла или manifest.json")
             total += m.size
             if total > MAX_TOTAL:
                 raise BackupError("архив слишком большой")
@@ -137,10 +168,18 @@ def _read_members(path: str) -> tuple[dict, dict[str, bytes]]:
         raise BackupError("в архиве нет manifest.json — это не копия этого бота")
     try:
         manifest = json.loads(raw)
-    except ValueError as e:
+    except (ValueError, RecursionError) as e:
         raise BackupError("manifest.json повреждён") from e
     if not isinstance(manifest, dict):
         raise BackupError("manifest.json повреждён")
+    for name in data:
+        if name.startswith("manifest.json/"):
+            raise BackupError("manifest.json не может использоваться как каталог")
+        parent = posixpath.dirname(name)
+        while parent:
+            if parent in data:
+                raise BackupError("файл архива одновременно используется как каталог")
+            parent = posixpath.dirname(parent)
     return manifest, data
 
 
@@ -153,7 +192,7 @@ def verify_archive(path: str) -> dict:
 
 def _check_manifest(manifest: dict, data: dict[str, bytes]) -> None:
     ver = manifest.get("format_version")
-    if not isinstance(ver, int) or ver < 1:
+    if type(ver) is not int or ver < 1:
         raise BackupError("в manifest.json нет версии формата")
     if ver > FORMAT_VERSION:
         raise BackupError(f"копия сделана более новой версией бота (формат {ver}) — обнови бота")
@@ -163,14 +202,29 @@ def _check_manifest(manifest: dict, data: dict[str, bytes]) -> None:
     if not isinstance(files, dict):
         raise BackupError("в manifest.json нет списка файлов")
     for rel, digest in files.items():
+        if not _safe_name(rel) or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", digest):
+            raise BackupError("в manifest.json некорректный путь или sha256")
         rel_n = posixpath.normpath(rel)
         if rel_n not in data:
             raise BackupError(f"в архиве не хватает файла {rel}")
-        if sha256(data[rel_n]) != digest:
+        if sha256(data[rel_n]) != digest.lower():
             raise BackupError(f"хеш не совпадает: {rel} — файл изменён или повреждён")
     extra = set(data) - {posixpath.normpath(r) for r in files}
     if extra:
         raise BackupError(f"в архиве есть файлы вне manifest.json: {', '.join(sorted(extra)[:5])}")
+    links = manifest.get("links") or {}
+    if not isinstance(links, dict):
+        raise BackupError("некорректный список ссылок сертификатов")
+    for rel, target in links.items():
+        if (not _safe_name(rel) or not isinstance(target, str) or not target
+                or target.startswith("/") or "\\" in target or "\x00" in target
+                or ":" in target.split("/")[0] or rel in data):
+            raise BackupError("недопустимая ссылка сертификата")
+        roots = ("certs/", *(f"{pid}/certs/" for pid in PROTOCOLS))
+        root = next((prefix for prefix in roots if rel.startswith(prefix)), None)
+        resolved = posixpath.normpath(posixpath.join(posixpath.dirname(rel), target))
+        if not root or not resolved.startswith(root) or resolved == rel:
+            raise BackupError("ссылка сертификата выходит за пределы каталога или ссылается на себя")
 
 
 def safe_extract(path: str, dest: str) -> dict:
@@ -178,7 +232,8 @@ def safe_extract(path: str, dest: str) -> dict:
     manifest, data = _read_members(path)
     _check_manifest(manifest, data)
     root = os.path.realpath(dest)
-    os.makedirs(root, exist_ok=True)
+    os.makedirs(root, mode=0o700, exist_ok=True)
+    os.chmod(root, 0o700)
     for rel, content in data.items():
         target = os.path.realpath(os.path.join(root, rel))
         if not target.startswith(root + os.sep):
@@ -189,6 +244,7 @@ def safe_extract(path: str, dest: str) -> dict:
         os.chmod(target, 0o600)
     with open(os.path.join(root, "manifest.json"), "w") as f:
         json.dump(manifest, f, ensure_ascii=False, indent=2)
+    os.chmod(os.path.join(root, "manifest.json"), 0o600)
     return manifest
 
 
@@ -345,7 +401,7 @@ def env_text(include_token: bool) -> str:
         lines = [f"{k}={os.environ[k]}" for k in ENV_KEYS if os.environ.get(k)]
     out = []
     for line in lines:
-        if line.strip().startswith("BOT_TOKEN") and "=" in line and not include_token:
+        if re.match(r"^\s*(?:export\s+)?BOT_TOKEN\s*=", line) and not include_token:
             out.append("# BOT_TOKEN не сохранён в копии — впиши токен от @BotFather")
             out.append("BOT_TOKEN=")
         else:
@@ -578,9 +634,11 @@ def _restore_certs(d: str, links: dict, prefix: str) -> None:
     if os.path.isdir(src):
         progress_copy(src, base)
     for rel, target in (links or {}).items():
-        if not rel.startswith(prefix + "certs/"):
+        if not _safe_name(rel) or not rel.startswith(prefix + "certs/"):
             continue
         p = os.path.join(base, rel[len(prefix + "certs/"):])
+        if not os.path.realpath(p).startswith(os.path.realpath(base) + os.sep):
+            raise BackupError("путь ссылки сертификата выходит за пределы каталога")
         dest = os.path.realpath(os.path.join(os.path.dirname(p), target))
         if not dest.startswith(os.path.realpath(base) + os.sep) or os.path.isabs(target):
             continue                     # ссылка наружу каталога сертификатов — пропускаем
@@ -842,9 +900,8 @@ async def backup_loop(bot) -> None:
 
 
 def new_restore_dir() -> str:
-    d = os.path.join(RESTORE_DIR, datetime.now().strftime("%Y%m%d-%H%M%S"))
-    os.makedirs(d, exist_ok=True)
-    return d
+    os.makedirs(RESTORE_DIR, mode=0o700, exist_ok=True)
+    return tempfile.mkdtemp(prefix=datetime.now().strftime("%Y%m%d-%H%M%S-"), dir=RESTORE_DIR)
 
 
 __all__ = ["BackupError", "build_archive", "verify_archive", "safe_extract", "create_backup",

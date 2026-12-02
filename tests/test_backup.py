@@ -64,10 +64,11 @@ def test_traversal_rejected(tmp_path, name):
     assert not (tmp_path / "evil").exists()
 
 
-def test_symlink_rejected(tmp_path):
+@pytest.mark.parametrize("entry_type", [tarfile.SYMTYPE, tarfile.LNKTYPE, tarfile.CHRTYPE, tarfile.FIFOTYPE])
+def test_symlink_rejected(tmp_path, entry_type):
     path = str(tmp_path / "t.tar.gz")
     ti = tarfile.TarInfo("link")
-    ti.type = tarfile.SYMTYPE
+    ti.type = entry_type
     ti.linkname = "/etc/passwd"
     _raw_archive(path, _manifest({}), [ti], [b""])
     with pytest.raises(backup.BackupError, match="ссылка"):
@@ -127,3 +128,116 @@ def test_env_without_token(monkeypatch, tmp_path):
     text = backup.env_text(include_token=False)
     assert "123:abc" not in text and "VPN_HOST=vpn.example.com" in text
     assert "123:abc" in backup.env_text(include_token=True)
+
+
+def test_exported_token_is_removed_without_touching_other_keys(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text(" export BOT_TOKEN = '123:private'\nBOT_TOKEN_NOTE=preserve\n")
+    text = backup.env_text(include_token=False)
+    assert "123:private" not in text and "BOT_TOKEN_NOTE=preserve" in text
+
+
+def test_streaming_member_limit_does_not_read_full_catalog(monkeypatch, tmp_path):
+    files = {f"file-{i}": b"x" for i in range(3)}
+    members = [tarfile.TarInfo(name) for name in files]
+    for member in members:
+        member.size = 1
+    path = tmp_path / "many.tar.gz"
+    _raw_archive(path, _manifest(files), members, list(files.values()))
+    monkeypatch.setattr(backup, "MAX_MEMBERS", 2)
+    def forbidden_catalog(*args):
+        pytest.fail("the full tar catalog must not be loaded before enforcing limits")
+    monkeypatch.setattr(tarfile.TarFile, "getmembers", forbidden_catalog)
+    with pytest.raises(backup.BackupError, match="много файлов"):
+        backup.verify_archive(str(path))
+
+
+def test_decompressed_stream_and_manifest_limits(monkeypatch, tmp_path):
+    path = tmp_path / "large.tar.gz"
+    backup.build_archive(str(path), "awg", {"large": b"0" * 100000})
+    monkeypatch.setattr(backup, "MAX_STREAM_BYTES", 4096)
+    with pytest.raises(backup.BackupError, match="поток"):
+        backup.verify_archive(str(path))
+    monkeypatch.setattr(backup, "MAX_STREAM_BYTES", 200000)
+    monkeypatch.setattr(backup, "MAX_MANIFEST", 10)
+    with pytest.raises(backup.BackupError, match="manifest"):
+        backup.verify_archive(str(path))
+
+
+@pytest.mark.parametrize("files", [
+    {"directory": b"x", "directory/file": b"y"},
+    {"manifest.json/file": b"x"},
+    {"./alias": b"x"}, {"a//b": b"x"}, {"C:/outside": b"x"},
+])
+def test_conflicting_or_noncanonical_paths_fail_before_extraction(tmp_path, files):
+    path = tmp_path / "bad.tar.gz"
+    members = []
+    for name, data in files.items():
+        member = tarfile.TarInfo(name)
+        member.size = len(data)
+        members.append(member)
+    _raw_archive(path, _manifest(files), members, list(files.values()))
+    out = tmp_path / "out"
+    with pytest.raises(backup.BackupError):
+        backup.safe_extract(str(path), str(out))
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("links", [
+    {"certs/../../outside": "certs/legit.pem"},
+    {"certs/live/domain/key.pem": "../../../../outside"},
+    {"certs/live/domain/key.pem": "/etc/private.key"},
+    {"certs/live/domain/key.pem": "key.pem"},
+    {"other/link": "target"},
+])
+def test_certificate_link_metadata_cannot_escape_directory(tmp_path, links):
+    path = tmp_path / "links.tar.gz"
+    _raw_archive(path, _manifest({}, links=links), [], [])
+    with pytest.raises(backup.BackupError, match="ссылк"):
+        backup.verify_archive(str(path))
+
+
+def test_legacy_certificate_symlink_metadata_is_preserved(tmp_path):
+    path = tmp_path / "certs.tar.gz"
+    files = {"hy2/certs/archive/domain/privkey1.pem": b"test-private-key"}
+    links = {"hy2/certs/live/domain/privkey.pem": "../../archive/domain/privkey1.pem"}
+    backup.build_archive(str(path), "full", files, {"links": links})
+    assert backup.verify_archive(str(path))["links"] == links
+
+
+def test_gzip_checksum_is_verified(tmp_path):
+    path = tmp_path / "crc.tar.gz"
+    backup.build_archive(str(path), "awg", _files())
+    raw = bytearray(path.read_bytes())
+    raw[-8] ^= 1
+    path.write_bytes(raw)
+    with pytest.raises(backup.BackupError):
+        backup.verify_archive(str(path))
+
+
+@pytest.mark.parametrize("manifest", [
+    _manifest({}, format_version=True),
+    _manifest({}) | {"files": {"bad": None}},
+    _manifest({}) | {"files": {"../outside": "0" * 64}},
+])
+def test_invalid_manifest_shape_is_a_backup_error(tmp_path, manifest):
+    path = tmp_path / "manifest.tar.gz"
+    _raw_archive(path, manifest, [], [])
+    with pytest.raises(backup.BackupError):
+        backup.verify_archive(str(path))
+
+
+def test_restore_directories_are_unique_and_private(monkeypatch, tmp_path):
+    monkeypatch.setattr(backup, "RESTORE_DIR", str(tmp_path / "restore"))
+    first, second = backup.new_restore_dir(), backup.new_restore_dir()
+    assert first != second
+    assert os.stat(first).st_mode & 0o777 == 0o700
+    assert os.stat(second).st_mode & 0o777 == 0o700
+
+
+def test_builder_rejects_oversized_copy_before_writing(monkeypatch, tmp_path):
+    monkeypatch.setattr(backup, "MAX_TOTAL", 10)
+    path = tmp_path / "oversized.tar.gz"
+    with pytest.raises(backup.BackupError, match="размер"):
+        backup.build_archive(str(path), "awg", _files())
+    assert not path.exists()
