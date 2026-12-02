@@ -45,3 +45,17 @@ def test_direct_exceptions_and_empty_groups_are_visible():
                for value in preview["policy"]["foreign"])
     with pytest.raises(routes.PolicyError, match="no_ipv4"):
         routes.build_preview(conn, {"empty": {"domains": ["example.com"]}}, ["empty"])
+
+
+def test_upstream_mixed_ranges_keep_public_portions_and_report_exclusions():
+    values, ignored, excluded = routes.parse_source_file(b'126.0.0.0/7\n8.8.8.0/24\n2001:4860::/32\n')
+    assert values == ['8.8.8.0/24', '126.0.0.0/8']
+    assert ignored == 1 and '127.0.0.0/8' in excluded
+    with pytest.raises(routes.PolicyError):
+        routes.parse_ip_file(b'126.0.0.0/7')
+    conn = sqlite3.connect(':memory:')
+    assert routes.record_source(conn, 'mixed', 'https://example.com/ip', raw=b'126.0.0.0/7\n::1')
+    assert tuple(conn.execute('SELECT ignored_ipv6,excluded FROM server_route_source_filters').fetchone()) == (1, '["127.0.0.0/8"]')
+    for raw in (b'0.0.0.0/0', b'127.0.0.0/8', b'<html>error</html>'):
+        assert not routes.record_source(conn, 'mixed', 'https://example.com/ip', raw=raw)
+        assert json.loads(conn.execute('SELECT networks FROM server_route_sources').fetchone()[0]) == ['126.0.0.0/8']

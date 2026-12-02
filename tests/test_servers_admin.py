@@ -20,7 +20,7 @@ def test_all_server_callbacks_reject_nonadmin_and_group_context():
         callbacks = (handler.cb_servers, handler.cb_add, handler.cb_auth, handler.cb_job,
                      handler.cb_approve, handler.cb_cancel_job, handler.cb_mode, handler.cb_apply_setup,
                      handler.cb_node, handler.cb_agent, handler.cb_links, handler.cb_egress,
-                     handler.cb_history, handler.cb_check)
+                     handler.cb_history, handler.cb_check, handler.cb_channel)
         for user_id, chat_id, chat_type in ((2, 2, "private"), (1, -100, "group"), (1, 3, "private")):
             for callback in callbacks:
                 cb = SimpleNamespace(from_user=SimpleNamespace(id=user_id),

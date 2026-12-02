@@ -40,6 +40,10 @@ def normalize_networks(values):
 
 
 def parse_ip_file(raw):
+    return normalize_networks(_file_entries(raw))
+
+
+def _file_entries(raw):
     if not isinstance(raw, bytes) or len(raw) > MAX_FILE_BYTES:
         raise PolicyError("file_too_large")
     try:
@@ -53,7 +57,31 @@ def parse_ip_file(raw):
             entries.extend(line.replace(",", " ").replace(";", " ").split())
     if not entries:
         raise PolicyError("empty_source")
-    return normalize_networks(entries)
+    if len(entries) > MAX_NETWORKS:
+        raise PolicyError("too_many_networks")
+    return entries
+
+
+def parse_source_file(raw):
+    """Keep public IPv4 portions of mixed upstream lists; manual files stay strict."""
+    networks, ignored_v6 = [], 0
+    for entry in _file_entries(raw):
+        try:
+            network = ipaddress.ip_network(entry, strict=False)
+        except ValueError:
+            raise PolicyError("invalid_network") from None
+        if network.version == 6:
+            ignored_v6 += 1
+        elif network.prefixlen == 0:
+            raise PolicyError("nonpublic_network")
+        else:
+            networks.append(network)
+    collapsed = [str(value) for value in ipaddress.collapse_addresses(networks)]
+    public = normalize_networks(_subtract(collapsed, [str(value) for value in NONPUBLIC_V4]))
+    if not public:
+        raise PolicyError("empty_source")
+    filtered = [str(value) for value in NONPUBLIC_V4 if any(value.overlaps(network) for network in networks)]
+    return public, ignored_v6, filtered
 
 
 def migrate(conn):
@@ -76,6 +104,16 @@ def migrate(conn):
             id TEXT PRIMARY KEY REFERENCES server_route_versions(id), node_id TEXT NOT NULL,
             host_revision INTEGER NOT NULL, expected_exit TEXT NOT NULL, expected_previous TEXT)""")
         conn.execute("CREATE TABLE IF NOT EXISTS server_route_refresh_plans (id TEXT PRIMARY KEY, services TEXT NOT NULL)")
+        conn.execute("""CREATE TABLE IF NOT EXISTS server_route_refresh_results (
+            job_id TEXT PRIMARY KEY REFERENCES server_jobs(id), total INTEGER NOT NULL,
+            succeeded INTEGER NOT NULL, failed INTEGER NOT NULL)""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS server_route_source_filters (
+            service TEXT NOT NULL, url TEXT NOT NULL, ignored_ipv6 INTEGER NOT NULL,
+            excluded TEXT NOT NULL, PRIMARY KEY(service,url))""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS server_route_group_plans (
+            revision INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL,
+            services TEXT NOT NULL, request TEXT NOT NULL, unavailable TEXT NOT NULL DEFAULT '[]',
+            applied_version TEXT REFERENCES server_route_versions(id))""")
 
 
 def record_source(conn, service, url, *, raw=None, error=None, clock=time.time):
@@ -84,7 +122,7 @@ def record_source(conn, service, url, *, raw=None, error=None, clock=time.time):
     networks = None
     if error is None:
         try:
-            networks = parse_ip_file(raw)
+            networks, ignored_v6, excluded = parse_source_file(raw)
         except PolicyError as problem:
             error = str(problem)
     allowed_errors = {"fetch_failed", "empty_source", "file_too_large", "invalid_encoding",
@@ -96,6 +134,8 @@ def record_source(conn, service, url, *, raw=None, error=None, clock=time.time):
         conn.execute("""INSERT OR IGNORE INTO server_route_sources
             (service,url,checked_at) VALUES (?,?,?)""", (service, url, stamp))
         if error is None:
+            conn.execute("INSERT OR REPLACE INTO server_route_source_filters VALUES (?,?,?,?)",
+                         (service, url, ignored_v6, json.dumps(excluded)))
             conn.execute("""UPDATE server_route_sources SET networks=?,checked_at=?,succeeded_at=?,error_code=NULL
                 WHERE service=? AND url=?""", (json.dumps(networks), stamp, stamp, service, url))
         else:

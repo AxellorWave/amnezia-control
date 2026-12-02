@@ -35,21 +35,36 @@ def inventory_dispatch(vault_factory=configured_vault):
         plan = store.conn.execute("SELECT services FROM server_route_refresh_plans WHERE id=?", (identifier,)).fetchone()
         if not plan:
             return legacy(store, job)
-        for service in json.loads(plan[0]):
-            for kind, url in routes.SERVICES.get(service, {}).get("sources", []):
-                if kind != "cidr":
-                    continue
-                store.checkpoint(job["id"], job["lease_token"], step="refresh_route_sources", progress=50)
-                try:
-                    raw = fetch_ips(url)
-                except Exception:
-                    server_routes.record_source(store.conn, service, url, error="fetch_failed")
-                else:
-                    server_routes.record_source(store.conn, service, url, raw=raw)
+        sources = [(service, url) for service in json.loads(plan[0])
+                   for kind, url in routes.SERVICES.get(service, {}).get("sources", []) if kind == "cidr"]
+        succeeded = failed = 0
+        def checkpoint():
+            store.checkpoint(job["id"], job["lease_token"], step="refresh_route_sources",
+                             progress=5 + int(90 * (succeeded + failed) / max(1, len(sources))))
+            with store._write():
+                store._owned(job["id"], job["lease_token"], store.clock())
+                store.conn.execute("INSERT OR REPLACE INTO server_route_refresh_results VALUES (?,?,?,?)",
+                                   (job["id"], len(sources), succeeded, failed))
+        checkpoint()
+        for service, url in sources:
+            try:
+                raw = fetch_ips(url)
+            except Exception:
+                success = server_routes.record_source(store.conn, service, url, error="fetch_failed")
+            else:
+                success = server_routes.record_source(store.conn, service, url, raw=raw)
+            succeeded += int(success)
+            failed += int(not success)
+            checkpoint()
     return handle
 
 
 def enqueue_policy(store, identifier, confirmation, *, request_id, accept_wide=False):
+    identifier = prepare_policy(store, identifier, confirmation, accept_wide=accept_wide)
+    return store.enqueue("local", "apply_routes", request_id=request_id, parameters={"plan_ref": identifier})
+
+
+def prepare_policy(store, identifier, confirmation, *, accept_wide=False):
     server_routes.migrate(store.conn)
     identifier = str(uuid.UUID(identifier))
     with store._write():
@@ -71,7 +86,7 @@ def enqueue_policy(store, identifier, confirmation, *, request_id, accept_wide=F
         previous = store.conn.execute("SELECT digest FROM server_route_versions WHERE id=?", (current,)).fetchone()
         store.conn.execute("INSERT OR IGNORE INTO server_route_apply_plans VALUES (?,'local',?,?,?)",
                            (identifier, host["revision"], gateway[0], previous[0] if previous else None))
-    return store.enqueue("local", "apply_routes", request_id=request_id, parameters={"plan_ref": identifier})
+    return identifier
 
 
 async def _perform(store, job, vault_factory):
@@ -119,10 +134,15 @@ def routes_dispatch(vault_factory=configured_vault):
     def handle(store, job):
         server_routes.migrate(store.conn)
         identifier = json.loads(job["parameters"]).get("plan_ref")
-        if not store.conn.execute("SELECT 1 FROM server_route_apply_plans WHERE id=?", (identifier,)).fetchone():
+        grouped = store.conn.execute("SELECT 1 FROM server_route_group_plans WHERE id=?", (identifier,)).fetchone()
+        if not grouped and not store.conn.execute("SELECT 1 FROM server_route_apply_plans WHERE id=?", (identifier,)).fetchone():
             return legacy(store, job)
         try:
-            asyncio.run(_perform(store, job, vault_factory))
+            if grouped:
+                from .service_groups import perform
+                asyncio.run(perform(store, job, vault_factory))
+            else:
+                asyncio.run(_perform(store, job, vault_factory))
         except HostKeyChanged:
             store.finish(job["id"], job["lease_token"], error_code="host_key_changed")
         except SecretUnavailable:

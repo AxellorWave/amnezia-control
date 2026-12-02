@@ -51,6 +51,8 @@ async def main():
     log.info("Протоколы: %s", {p: (detect.get(p) or {}).get("state") for p in ("awg", "xray", "hy2")})
     bot = Bot(BOT_TOKEN, session=create_bot_session(), default=DefaultBotProperties(parse_mode="HTML"))
     dp = Dispatcher()
+    from .job_progress import navigation_middleware
+    dp.callback_query.outer_middleware(navigation_middleware)
     dp.update.outer_middleware(touch_middleware)
     dp.update.outer_middleware(health.incident_middleware)
     dp.include_router(servers_admin.router)
