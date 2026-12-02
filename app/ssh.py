@@ -50,16 +50,24 @@ def migrate(conn):
         conn.execute("""CREATE TABLE IF NOT EXISTS ssh_migrations (
             version INTEGER PRIMARY KEY, applied_at REAL NOT NULL)""")
         versions = {row[0] for row in conn.execute("SELECT version FROM ssh_migrations")}
-        if versions - {1}:
+        if versions - {1, 2}:
             raise RuntimeError("SSH schema is newer than this application")
-        if 1 in versions:
-            return
-        conn.execute("""CREATE TABLE ssh_hosts (
-            node_id TEXT PRIMARY KEY NOT NULL REFERENCES nodes(id),
-            address TEXT NOT NULL, port INTEGER NOT NULL CHECK(port BETWEEN 1 AND 65535),
-            username TEXT NOT NULL, revision INTEGER NOT NULL CHECK(revision>0),
-            trusted_key TEXT, candidate_key TEXT, candidate_until REAL)""")
-        conn.execute("INSERT INTO ssh_migrations VALUES (1, ?)", (time.time(),))
+        if 1 not in versions:
+            conn.execute("""CREATE TABLE ssh_hosts (
+                node_id TEXT PRIMARY KEY NOT NULL REFERENCES nodes(id),
+                address TEXT NOT NULL, port INTEGER NOT NULL CHECK(port BETWEEN 1 AND 65535),
+                username TEXT NOT NULL, revision INTEGER NOT NULL CHECK(revision>0),
+                trusted_key TEXT, candidate_key TEXT, candidate_until REAL)""")
+            conn.execute("INSERT INTO ssh_migrations VALUES (1, ?)", (time.time(),))
+        if 2 not in versions:
+            conn.execute("""CREATE TABLE ssh_inventory_plans (
+                id TEXT PRIMARY KEY NOT NULL, node_id TEXT NOT NULL REFERENCES nodes(id),
+                target_revision INTEGER NOT NULL, created_at REAL NOT NULL)""")
+            conn.execute("""CREATE TABLE node_inventory_reports (
+                job_id TEXT PRIMARY KEY NOT NULL REFERENCES server_jobs(id),
+                node_id TEXT NOT NULL REFERENCES nodes(id),
+                data TEXT NOT NULL, created_at REAL NOT NULL)""")
+            conn.execute("INSERT INTO ssh_migrations VALUES (2, ?)", (time.time(),))
 
 
 def public_key_text(key):

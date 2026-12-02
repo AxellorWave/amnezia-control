@@ -8,7 +8,7 @@ from contextlib import contextmanager
 
 
 OPERATIONS = {
-    "inventory": frozenset({"credential_ref"}),
+    "inventory": frozenset({"credential_ref", "plan_ref"}),
     "bootstrap": frozenset({"credential_ref", "plan_ref"}),
     "adopt": frozenset({"credential_ref", "plan_ref"}),
     "configure_links": frozenset({"plan_ref"}),
