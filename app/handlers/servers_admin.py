@@ -6,24 +6,28 @@ import ipaddress
 import json
 import hashlib
 import os
+import time
 import uuid
+from datetime import datetime, timezone
 
 from aiogram import Bot, F, Router
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 
 from ..access import is_admin
+from .. import detect
 from ..config import DB_PATH
 from ..jobs import JobStore
 from ..server_inventory import (approval_details, approve_inventory, configured_vault,
                                 enqueue_inventory, register_target)
 from ..ssh import SSHUnavailable, Target
-from ..ui import btn, esc, kb, show
+from ..ui import btn, em, esc, kb, kv, show
 from ..vault import SecretUnavailable
 from ..node_setup import enqueue_setup, preview_details, approve_setup, SetupError
 from ..node_agent_setup import enqueue_agent, revoke_agent, migrate as migrate_agent
 from ..link_setup import enqueue_links, approve_links, preview_details as links_preview
 from ..bot_egress import enqueue_egress, approve_egress, preview_details as egress_preview
+from ..link_checks import enqueue_check, migrate as migrate_checks
 
 
 router = Router()
@@ -62,6 +66,7 @@ def _message_allowed(message):
 def _store_action(action):
     store = JobStore(DB_PATH)
     try:
+        migrate_checks(store.conn)
         return action(store)
     finally:
         store.close()
@@ -79,20 +84,98 @@ async def _discard(state):
 
 def servers_view():
     def view(store):
-        lines, rows = [], []
-        for node in store.conn.execute("SELECT id, name, kind FROM nodes ORDER BY is_local DESC, created_at"):
-            kind = {"legacy": "текущий локальный", "ingress": "российский вход", "foreign": "зарубежный"}[node["kind"]]
-            lines.append(f"<p><b>{esc(node['name'])}</b> — {kind}<br/><code>{esc(node['id'])}</code></p>")
-            if node["kind"] == "foreign":
-                rows.append([btn(node["name"], f"srv:node:{node['id']}", icon="server")])
-        jobs = store.conn.execute("SELECT id, state FROM server_jobs ORDER BY created_at DESC LIMIT 10").fetchall()
-        if jobs:
-            lines.append("<p>Последние 10 операций:</p>")
-            rows.extend([btn(f"Операция {job['id'][:8]} · {STATE_NAMES[job['state']]}",
-                             f"srv:job:{job['id']}", icon="history")] for job in jobs)
+        nodes = store.conn.execute("SELECT id,name FROM nodes WHERE kind='foreign' ORDER BY created_at").fetchall()
+        protocols = []
+        for protocol, title in (("awg", "AmneziaWG"), ("xray", "VLESS"), ("hy2", "Hysteria 2")):
+            state = detect.get(protocol)
+            if state:
+                protocols.append((title, f"{em('online') if state['state']=='running' else em('offline')} " +
+                                  ("включён" if state["state"] == "running" else "выключен")))
+        title = "🇷🇺 Россия · вход VPN" if nodes else "Основной сервер · вход VPN"
+        text = f"<h2>{em('server')} Серверы</h2><h3>{title}</h3>"
+        text += kv([("Telegram-бот", f"{em('online')} на связи"), *protocols])
+        if not protocols:
+            text += "<p>VPN-протоколы ещё не установлены.</p>"
+        rows = [[btn("Протоколы", "proto", icon="protocols")]]
+        for node in nodes:
+            text += _connection_summary(store, node["id"])
+            rows.append([btn("Германия · состояние и настройки", f"srv:node:{node['id']}", icon="server")])
+        if not nodes:
+            text += "<h3>🇩🇪 Германия · зарубежный выход</h3><p>Сервер ещё не добавлен.</p>"
         rows.append([btn("Добавить зарубежный сервер", "srv:add", icon="add")])
+        rows.append([btn("История настройки", "srv:history", icon="history")])
         rows.append([btn("Админка", "adm", icon="back")])
-        return "<h3>Серверы</h3>" + "".join(lines), kb(*rows)
+        return text, kb(*rows)
+    return _store_action(view)
+
+
+def _checked_label(healthy, stamp):
+    if not stamp or not 0 <= time.time() - stamp <= 90:
+        return f"{em('clock')} нужна проверка"
+    if healthy is True:
+        return f"{em('online')} работает"
+    if healthy is False:
+        return f"{em('offline')} нет связи"
+    return f"{em('warn')} не удалось проверить"
+
+
+def _connection_summary(store, node_id):
+    endpoints = dict(store.conn.execute("SELECT role,address FROM node_endpoints WHERE node_id=?", (node_id,)).fetchall())
+    paths = {"link_a": None, "link_b": None}
+    stamp, exit_state, active = None, "unknown", "link_a"
+    proof = store.conn.execute("SELECT desired,checked_at FROM bot_egress_plans WHERE node_id=? AND checked_at IS NOT NULL ORDER BY checked_at DESC LIMIT 1", (node_id,)).fetchone()
+    if proof:
+        active = json.loads(proof[0])["active"]
+    latest = store.conn.execute("SELECT paths,exit_state,checked_at FROM link_check_results WHERE node_id=? ORDER BY checked_at DESC LIMIT 1", (node_id,)).fetchone()
+    if latest:
+        paths, exit_state, stamp = json.loads(latest[0]), latest[1], latest[2]
+    else:
+        links = store.conn.execute("SELECT role,state,checked_at FROM gateway_links WHERE node_id=?", (node_id,)).fetchall()
+        stamps = [row[2] for row in links if row[2]]
+        stamp = min(stamps) if stamps else None
+        paths.update({row[0]: True if row[1] == "transport_verified" else None for row in links})
+        if proof and proof[1] and (stamp is None or abs(proof[1] - stamp) < 90):
+            exit_state = "verified"
+    reserve = "link_b" if active == "link_a" else "link_a"
+    text = "<h3>🇩🇪 Германия · зарубежный выход</h3>"
+    text += kv([("Основной канал", _checked_label(paths.get(active), stamp)),
+                ("Резервный канал", _checked_label(paths.get(reserve), stamp)),
+                ("Постоянный выход", _checked_label(True if exit_state == "verified" else False if exit_state == "mismatch" else None, stamp))])
+    if endpoints.get("exit"):
+        text += f"<p>Выходной IP: <code>{esc(endpoints['exit'])}</code></p>"
+    if stamp:
+        text += f"<footer>Проверено {datetime.fromtimestamp(stamp, timezone.utc).strftime('%d.%m %H:%M UTC')}</footer>"
+    else:
+        text += "<p>Первичная настройка ещё не завершена.</p>"
+    return text
+
+
+def history_view():
+    def view(store):
+        jobs = store.conn.execute("SELECT id,operation,step,state FROM server_jobs ORDER BY created_at DESC LIMIT 15").fetchall()
+        rows = [[btn(f"{_job_title(job)} · {STATE_NAMES[job['state']]}", f"srv:job:{job['id']}", icon="history")] for job in jobs]
+        rows.append([btn("Серверы", "srv", icon="back")])
+        return f"<h2>{em('history')} История настройки</h2><p>Проверки, настройки и их результаты.</p>", kb(*rows)
+    return _store_action(view)
+
+
+def node_view(node_id, *, revoke=False):
+    if revoke:
+        return technical_node_view(node_id, revoke=True)
+    def view(store):
+        if not store.conn.execute("SELECT 1 FROM nodes WHERE id=? AND kind='foreign'", (node_id,)).fetchone():
+            raise ValueError("unknown node")
+        text = _connection_summary(store, node_id)
+        pending = store.conn.execute("SELECT id FROM server_jobs WHERE node_id=? AND state IN ('queued','running','waiting') ORDER BY created_at LIMIT 1", (node_id,)).fetchone()
+        rows = []
+        if pending:
+            text += "<p>Есть незавершённая проверка или настройка.</p>"
+            rows.append([btn("Продолжить", f"srv:job:{pending[0]}", icon="play")])
+        else:
+            rows.append([btn("Проверить связь", f"srv:check:{node_id}", style="primary", icon="refresh")])
+        rows += [[btn("Технические подробности", f"srv:tech:{node_id}", icon="edit")],
+                 [btn("Серверы", "srv", icon="back")]]
+        return text, kb(*rows)
     return _store_action(view)
 
 
@@ -115,7 +198,7 @@ def _agent_target(store, node_id):
     return node[0], url, bool(authority and service and service[0] == "ready"), confirmation
 
 
-def node_view(node_id, *, revoke=False):
+def technical_node_view(node_id, *, revoke=False):
     def view(store):
         name, url, ready, confirmation = _agent_target(store, node_id)
         text = f"<h3>{esc(name)}</h3><p>Исходящая служебная связь Германия → РФ.</p>"
@@ -148,20 +231,41 @@ def node_view(node_id, *, revoke=False):
             from datetime import datetime, timezone
             stamp = datetime.fromtimestamp(report[0], timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
             text += f"<p>Последний отчёт: {stamp}.<br/>{esc(report[1])}</p>"
-        rows.append([btn("Серверы", "srv", icon="back")])
+        rows.append([btn("Состояние сервера", f"srv:node:{node_id}", icon="back")])
         return text, kb(*rows)
     return _store_action(view)
 
 
 @router.callback_query(F.data.startswith("srv:node:"))
+@router.callback_query(F.data.startswith("srv:tech:"))
 @router.callback_query(F.data.startswith("srv:revask:"))
 @private_admin
 async def cb_node(cb):
     try:
-        await show(cb, *(await asyncio.to_thread(node_view, str(uuid.UUID(cb.data.split(":")[2])),
+        view = technical_node_view if cb.data.startswith("srv:tech:") else node_view
+        await show(cb, *(await asyncio.to_thread(view, str(uuid.UUID(cb.data.split(":")[2])),
                                                 revoke=cb.data.startswith("srv:revask:"))))
     except (ValueError, KeyError):
         return await cb.answer("Узел не найден", show_alert=True)
+    await cb.answer()
+
+
+@router.callback_query(F.data == "srv:history")
+@private_admin
+async def cb_history(cb):
+    await show(cb, *(await asyncio.to_thread(history_view)))
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("srv:check:"))
+@private_admin
+async def cb_check(cb):
+    try:
+        node_id = str(uuid.UUID(cb.data.split(":")[2]))
+        job_id = await asyncio.to_thread(_store_action, lambda store: enqueue_check(store, node_id, request_id=str(uuid.uuid4())))
+        await show(cb, *(await asyncio.to_thread(job_view, job_id)))
+    except (ValueError, KeyError, IndexError, SecretUnavailable):
+        return await cb.answer("Первичная настройка соединения ещё не завершена. Открой настройки сервера.", show_alert=True)
     await cb.answer()
 
 
@@ -194,6 +298,26 @@ async def cb_agent(cb):
 
 STATE_NAMES = {"queued": "в очереди", "running": "выполняется", "waiting": "ждёт подтверждения",
                "succeeded": "готово", "failed": "ошибка", "cancelled": "отменена"}
+
+
+def _job_title(job):
+    if job["step"] == "check_connection":
+        return "Проверка связи с Германией"
+    return {"inventory": "Проверка сервера", "bootstrap": "Настройка сервера",
+            "adopt": "Подключение сервера", "configure_links": "Настройка связи с Германией",
+            "apply_routes": "Настройка зарубежного выхода"}.get(job["operation"], "Настройка")
+
+
+def _step_title(step):
+    return {"pending": "Ожидаем запуска", "verify_host_key": "Проверь отпечаток SSH-сервера",
+            "approve_setup": "Подтверди план настройки", "approve_links": "Подтверди настройку соединения",
+            "approve_bot_egress": "Подтверди зарубежный выход", "check_connection": "Проверяем оба канала и выходной адрес",
+            "verify_service_links": "Проверяем основное и резервное соединения",
+            "verify_bot_egress": "Проверяем фактический выходной адрес",
+            "verify_node_agent": "Проверяем обмен состоянием серверов",
+            "install_executor": "Готовим сервер", "verify_service_access": "Проверяем доступ после настройки"}.get(step, "Проверяем и настраиваем сервер")
+
+
 ERROR_NAMES = {
     "egress_setup_failed": "Не удалось настроить выход бота. Проверь версии исполнителей, конфликты firewall и наличие EXIT. Прямой обход не включается.",
     "verification_failed": "Фактический выход через EXIT не подтверждён. Готовность не заявлена.",
@@ -220,8 +344,9 @@ def job_view(job_id):
         job = store.get(str(uuid.UUID(job_id)))
         if not job:
             raise ValueError("unknown operation")
-        text = (f"<h3>{'Проверка сервера' if job['operation']=='inventory' else 'Подготовка сервера'}</h3><p>{STATE_NAMES[job['state']]} · {job['progress']}%</p>"
-                f"<p>Попытка {job['attempts']}. Шаг: <code>{esc(job['step'])}</code></p>")
+        text = (f"<h2>{em('server')} {_job_title(job)}</h2>"
+                f"<p><b>{STATE_NAMES[job['state']].capitalize()}</b> · {job['progress']}%</p>"
+                f"<p>{_step_title(job['step'])}</p>")
         rows = []
         if job["state"] == "waiting" and job["step"] == "approve_bot_egress":
             details = egress_preview(store, job["id"])
@@ -262,7 +387,7 @@ def job_view(job_id):
         if job["state"] in ("queued", "waiting"):
             rows.append([btn("Отменить операцию", f"srv:stop:{job['id']}", icon="no")])
         if job["state"] == "queued":
-            text += "<p>Задачу выполняет отдельная служба. Если статус не меняется, проверь запуск worker на VPS.</p>"
+            text += "<p>Настройка запустится автоматически. Можно вернуться к серверу и посмотреть результат позже.</p>"
         if job["error_code"]:
             text += f"<p>{esc(ERROR_NAMES.get(job['error_code'], 'Операция завершилась ошибкой; изменения не подтверждены.'))}</p>"
         if job["state"] == "succeeded" and job["operation"] in ("bootstrap", "adopt"):
@@ -274,6 +399,9 @@ def job_view(job_id):
             text += "<p>По обоим AWG-интерфейсам подтверждён реальный обмен. Пользовательский выход через EXIT этим шагом ещё не проверяется.</p>"
         if job["state"] == "succeeded" and job["operation"] == "apply_routes":
             text += "<p>Маршрут бота настроен; внешний адрес проверен из РФ и совпал с EXIT. Запуск polling с этим маршрутом требует compose.egress overlay.</p>"
+        checked = store.conn.execute("SELECT 1 FROM link_check_results WHERE job_id=?", (job["id"],)).fetchone()
+        if checked:
+            text += _connection_summary(store, job["node_id"])
         report_row = store.conn.execute("SELECT data FROM node_inventory_reports WHERE job_id=?", (job["id"],)).fetchone()
         if report_row:
             report = json.loads(report_row[0])
@@ -285,8 +413,10 @@ def job_view(job_id):
                      f"Публичные IPv4: {esc(', '.join(report['public_ipv4']) or 'не обнаружены')}.</p>"
                      "<p>Это отчёт инвентаризации. ПО не устанавливалось, сеть не менялась. "
                      "Firewall провайдера требует отдельной проверки.</p>")
-        rows.extend([[btn("Обновить", f"srv:job:{job['id']}", icon="refresh")],
-                     [btn("Серверы", "srv", icon="back")]])
+        rows.append([btn("Обновить", f"srv:job:{job['id']}", icon="refresh")])
+        if store.conn.execute("SELECT 1 FROM nodes WHERE id=? AND kind='foreign'", (job["node_id"],)).fetchone():
+            rows.append([btn("Состояние сервера", f"srv:node:{job['node_id']}", icon="server")])
+        rows.append([btn("Серверы", "srv", icon="back")])
         return text, kb(*rows)
     return _store_action(view)
 
