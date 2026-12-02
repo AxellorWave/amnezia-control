@@ -114,6 +114,10 @@ async def _perform(store, job, vault_factory):
         store.checkpoint(job["id"], job["lease_token"], step="approve_bot_egress", progress=20)
         store.wait_for_approval(job["id"], job["lease_token"])
         return
+    stage[:] = ["check_selected_link", 35]
+    selected = await call("local", "probe_link", {"role": desired["active"]})
+    if selected.get("healthy") is not True:
+        raise SetupError("selected_link_unavailable")
     stage[:] = ["configure_bot_egress", 50]
     policy = {role: entry["address"] for role, entry in desired["endpoints"].items()}
     policy["active"] = desired["active"]
@@ -139,7 +143,7 @@ def egress_handler(vault_factory=configured_vault):
         except SSHUnavailable:
             store.finish(job["id"], job["lease_token"], error_code="ssh_unavailable", retry=True)
         except SetupError as error:
-            code = str(error) if str(error) in ("node_update_required", "verification_failed") else "egress_setup_failed"
+            code = str(error) if str(error) in ("node_update_required", "verification_failed", "selected_link_unavailable") else "egress_setup_failed"
             store.finish(job["id"], job["lease_token"], error_code=code)
         except (ValueError, KeyError, TypeError):
             store.finish(job["id"], job["lease_token"], error_code="validation_failed")

@@ -12,7 +12,7 @@ import time
 
 import pytest
 
-from app.remote_node import Node, NodeError, canonical, digest, validate_config, IMAGE, start_command
+from app.remote_node import Node, NodeError, canonical, digest, validate_config, validate_user_policy, write_private, STATE, IMAGE, start_command
 from app.tunnels import create_pair
 
 
@@ -189,3 +189,32 @@ def test_command_keeps_node_lock_when_executor_is_killed(tmp_path):
         if process.is_alive():
             process.kill()
         process.join(timeout=2)
+
+
+def test_user_policy_rejects_nonpublic_ipv6_and_shell_text():
+    base = {"foreign": ["8.8.8.8/32"], "direct": [], "mode": "selected_foreign", "ipv6": "blocked"}
+    assert validate_user_policy(base) == base
+    for value in ("::/0", "0.0.0.0/0", "10.0.0.0/8", "8.0.0.0/5", "8.8.8.8; arbitrary", 134744072):
+        with pytest.raises(NodeError):
+            validate_user_policy(dict(base, foreign=[value]))
+
+
+def test_failed_user_policy_restores_previous_version(node):
+    executor, runner = node
+    old = {"foreign": ["8.8.8.8/32"], "direct": [], "mode": "selected_foreign", "ipv6": "blocked"}
+    new = dict(old, foreign=["1.1.1.1/32"])
+    saved = {"policy": old, "digest": digest(canonical(old))}
+    write_private(executor.path(STATE + "/user-policy.json"), canonical(saved))
+    write_private(executor.path(STATE + "/bot-egress.json"), canonical({"policy": {"exit": "8.8.4.4"}}))
+    applied = []
+    def install(policy):
+        applied.append(policy)
+        if policy == new:
+            raise NodeError("simulated_apply_failure")
+    executor._install_user_policy = install
+    executor._user_emergency = lambda: None
+    with pytest.raises(NodeError, match="simulated_apply_failure"):
+        executor.apply_user_policy("local", {"policy": new, "digest": digest(canonical(new)), "expected_previous": saved["digest"], "expected_exit": "8.8.4.4"})
+    assert applied == [new, old]
+    assert json.loads(executor.path(STATE + "/user-policy.json").read_text()) == saved
+    assert not executor.path(STATE + "/user-policy-pending.json").exists()

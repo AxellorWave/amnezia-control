@@ -7,7 +7,7 @@ import uuid
 
 import pytest
 
-from app.remote_node import STATE, canonical
+from app.remote_node import STATE, canonical, digest
 from app.tunnels import create_pair
 
 
@@ -21,9 +21,9 @@ def test_guarded_egress_and_distinct_transport_sources(tmp_path):
     image = "ac-egress-fixture:test"
     docker("build", "-t", image, str(Path(__file__).parent / "fixtures/egress"))
     tag = "ac-egress-" + uuid.uuid4().hex[:10]
-    names = [tag + suffix for suffix in ("-ru", "-de", "-target")]
+    names = [tag + suffix for suffix in ("-ru", "-de", "-target", "-client")]
     networks = [tag + "-public"]
-    ru, de, target = names
+    ru, de, target, client = names
     policy = {"exit": "8.8.8.8", "link_a": "8.8.4.4", "link_b": "1.1.1.1", "active": "link_a"}
     try:
         for network in networks:
@@ -34,11 +34,24 @@ def test_guarded_egress_and_distinct_transport_sources(tmp_path):
         for name in (de, target):
             docker("run", "-d", "--name", name, "--network", networks[0], "--privileged", image)
         foreign_pid = json.loads(docker("inspect", de))[0]["State"]["Pid"]
+        docker("run", "-d", "--name", client, "--network", "none", "--privileged", image)
+        client_pid = json.loads(docker("inspect", client))[0]["State"]["Pid"]
         # The mount names only the other test container's namespace. All link
         # creation happens inside these namespaces, never the host namespace.
         docker("run", "-d", "--name", ru, "--network", networks[0], "--privileged",
-               "-v", f"/proc/{foreign_pid}/ns/net:/run/netns/foreign:ro", image)
-        public = {name: json.loads(docker("inspect", name))[0]["NetworkSettings"]["Networks"][networks[0]]["IPAddress"] for name in names}
+               "-v", f"/proc/{foreign_pid}/ns/net:/run/netns/foreign:ro",
+               "-v", f"/proc/{client_pid}/ns/net:/run/netns/client:ro", image)
+        public = {name: json.loads(docker("inspect", name))[0]["NetworkSettings"]["Networks"][networks[0]]["IPAddress"] for name in (ru,de,target)}
+        docker("exec", ru, "ip", "link", "add", "user-in", "type", "veth", "peer", "name", "user-out")
+        docker("exec", ru, "ip", "link", "set", "user-out", "netns", "client")
+        for name, dev, suffix in ((ru, "user-in", 1), (client, "user-out", 2)):
+            docker("exec", name, "ip", "address", "add", f"10.9.0.{suffix}/24", "dev", dev)
+            docker("exec", name, "ip", "link", "set", dev, "up")
+            docker("exec", name, "ip", "-6", "address", "add", f"fd42:1::{suffix}/64", "dev", dev, "nodad")
+        docker("exec", client, "ip", "route", "add", "default", "via", "10.9.0.1")
+        docker("exec", client, "ip", "-6", "route", "add", "default", "via", "fd42:1::1")
+        docker("exec", ru, "sysctl", "-w", "net.ipv4.ip_forward=1", "net.ipv6.conf.all.forwarding=1")
+        docker("exec", ru, "iptables", "-t", "nat", "-A", "POSTROUTING", "-s", "10.9.0.0/24", "-o", "eth0", "-j", "MASQUERADE")
         # A local test receiver stands in for the provider gateway. A marked
         # default route must not send synthetic public sources to the host.
         docker("exec", de, "ip", "route", "replace", "default", "via", public[target], "dev", "eth0")
@@ -52,6 +65,19 @@ def test_guarded_egress_and_distinct_transport_sources(tmp_path):
                 private = "10.252.0." + str((index - 1) * 4 + (1 if name == ru else 2)) + "/30"
                 docker("exec", name, "ip", "address", "add", private, "dev", dev)
                 docker("exec", name, "ip", "link", "set", dev, "up")
+        for name, suffix in ((ru, 2), (de, 1)):
+            docker("exec", name, "ip", "-6", "address", "add", f"fd42:2::{suffix}/64", "dev", "ac-link-a", "nodad")
+        docker("exec", de, "ip", "-6", "route", "add", "fd42:1::/64", "via", "fd42:2::2")
+        # Both freshly activated veth hops may still be initializing IPv6
+        # neighbors/link-local addresses on a fast runner. Require a working
+        # baseline within a bounded window before testing policy denial.
+        baseline = docker("exec", client, "ping", "-6", "-c", "5", "-w", "10", "fd42:2::1", check=False)
+        if baseline.returncode:
+            diagnostics = {name: {"addresses": docker("exec", name, "ip", "-6", "address"),
+                                  "routes": docker("exec", name, "ip", "-6", "route"),
+                                  "neighbors": docker("exec", name, "ip", "-6", "neighbor")}
+                           for name in (client, ru, de)}
+            pytest.fail(f"IPv6 baseline unavailable: {baseline.stdout} {baseline.stderr}; {diagnostics}")
         for address in (policy["exit"], policy["link_a"], policy["link_b"]):
             docker("exec", de, "ip", "address", "add", address + "/32", "dev", "eth0")
         for name in (ru, de):
@@ -98,9 +124,42 @@ def test_guarded_egress_and_distinct_transport_sources(tmp_path):
         assert route.returncode != 0
         docker("exec", ru, "python3", "/tmp/helper.py", "--egress-routes", "local")
         assert ping(public[target]).returncode == 0
+        # Native proxy-like sockets have no socket mark. The OUTPUT route hook
+        # must classify them, preserve direct egress and SNAT selected traffic.
+        server = "from http.server import BaseHTTPRequestHandler,HTTPServer\nclass H(BaseHTTPRequestHandler):\n def do_GET(self):\n  b=self.client_address[0].encode();self.send_response(200);self.end_headers();self.wfile.write(b)\n def log_message(self,*a):pass\nHTTPServer(('0.0.0.0',18080),H).serve_forever()"
+        for name in (target, de):
+            docker("exec", "-d", name, "python3", "-c", server)
+        # Exercise the kernel installer with private fixture addresses. The RPC
+        # boundary's public-address validation is covered separately.
+        user_policy = {"foreign": [public[target] + "/32"], "direct": [], "mode": "selected_foreign", "ipv6": "blocked"}
+        syntax_code = "import sys,json,subprocess;sys.path.insert(0,'/tmp');from helper import Node,STATE;n=Node();g=json.loads(n.path(STATE+'/bot-egress.json').read_text());links=n._egress_context('local',g['policy'])[1];s=n._user_policy_script(json.loads(sys.argv[1]),links);r=subprocess.run(['nft','-c','-f','-'],input=s,text=True);sys.exit(r.returncode)"
+        docker("exec", ru, "python3", "-c", syntax_code, json.dumps(user_policy))
+        apply_code = "import sys,json;sys.path.insert(0,'/tmp');from helper import Node;n=Node();n._install_user_policy(json.loads(sys.argv[1]));n.runner.run(['nft','delete','table','inet','ac_user_emergency'])"
+        docker("exec", ru, "python3", "-c", apply_code, json.dumps(user_policy))
+        def observed(address, sender=ru):
+            return docker("exec", sender, "python3", "-c", "import urllib.request,sys;print(urllib.request.urlopen('http://'+sys.argv[1]+':18080/',timeout=3).read().decode())", address, check=False)
+        selected = observed(public[target])
+        if selected.returncode != 0 or selected.stdout.strip() != policy["exit"]:
+            diagnostics = {name: {"iptables": docker("exec", name, "iptables-save", "-c"), "nft": docker("exec", name, "nft", "list", "ruleset"),
+                                  "routes": docker("exec", name, "ip", "route", "show", "table", "all")} for name in names}
+            pytest.fail(selected.stderr + selected.stdout + json.dumps(diagnostics), pytrace=False)
+        assert observed(public[de]).stdout.strip() == public[ru]
+        assert observed(public[target], client).stdout.strip() == policy["exit"]
+        assert observed(public[de], client).stdout.strip() == public[ru]
+        assert docker("exec", client, "ping", "-6", "-c", "1", "-W", "1", "fd42:2::1", check=False).returncode != 0
+        # A forced main-interface policy route must not bypass either guard.
+        docker("exec", ru, "ip", "route", "replace", "default", "dev", "eth0", "src", public[ru], "metric", "10", "table", "44050")
+        assert observed(public[target]).returncode != 0
+        assert observed(public[target], client).returncode != 0
+        assert observed(public[de], client).stdout.strip() == public[ru]
+        docker("exec", ru, "python3", "/tmp/helper.py", "--egress-routes", "local")
+        assert observed(public[target], client).stdout.strip() == policy["exit"]
         # Deleting an interface cannot open a direct route for marked sockets.
         docker("exec", ru, "ip", "link", "delete", "ac-link-a")
         assert ping(public[de]).returncode != 0
+        assert observed(public[target]).returncode != 0
+        assert observed(public[target], client).returncode != 0
+        assert observed(public[de]).stdout.strip() == public[ru]
         # Exercise outer-UDP SNAT using actual SO_MARK, separately from EXIT.
         for index, role in enumerate(("link_a", "link_b")):
             # Bypass SNAT for this probe: policy routing itself must select

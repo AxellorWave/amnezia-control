@@ -12,7 +12,7 @@ from .config import ADMIN_IDS, BOT_TOKEN
 from .db import touch_bot
 from .handlers import (admin, backup_admin, broadcast, incident, protocols_admin, subscription,
                        uninstall, user)
-from .handlers import routes as routes_h, routes_admin, servers_admin
+from .handlers import routes as routes_h, routes_admin, servers_admin, server_policy
 from .protocols import awg, hysteria
 from .protocols.awg import server_info
 from .traffic import traffic_loop
@@ -51,9 +51,12 @@ async def main():
     log.info("Протоколы: %s", {p: (detect.get(p) or {}).get("state") for p in ("awg", "xray", "hy2")})
     bot = Bot(BOT_TOKEN, session=create_bot_session(), default=DefaultBotProperties(parse_mode="HTML"))
     dp = Dispatcher()
+    from .job_progress import navigation_middleware
+    dp.callback_query.outer_middleware(navigation_middleware)
     dp.update.outer_middleware(touch_middleware)
     dp.update.outer_middleware(health.incident_middleware)
     dp.include_router(servers_admin.router)
+    dp.include_router(server_policy.router)
     dp.include_router(user.router)
     dp.include_router(subscription.router)
     dp.include_router(admin.router)

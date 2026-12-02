@@ -54,6 +54,9 @@ def deployment(tmp_path, monkeypatch):
             assert request["fence"] > 10
             assert request["payload"]["exit"] == "8.8.8.8"
             return {"state": "configured_unverified"}
+        if operation == "probe_link":
+            proof['probed_role'] = request['payload']['role']
+            return {"healthy": proof.get("link_healthy", True)}
         if operation == "probe_bot_egress":
             assert logical == "local"
             return proof
@@ -96,3 +99,153 @@ def test_changed_endpoint_invalidates_egress_approval(deployment):
     with pytest.raises(ValueError):
         egress.approve_egress(store, job, preview["confirmation"])
     assert not any(operation == "configure_bot_egress" for _, operation in calls)
+
+
+@pytest.mark.parametrize("active", ["link_a", "link_b"])
+@pytest.mark.parametrize("healthy", [True, False])
+def test_manual_channel_selection_checks_path_before_mutation(deployment, active, healthy):
+    store, node, vault, calls, proof = deployment
+    proof["link_healthy"] = healthy
+    job = egress.enqueue_egress(store, node, request_id=str(uuid.uuid4()), active=active)
+    handlers = {"apply_routes": egress.egress_handler(lambda: vault)}
+    run_once(store, handlers)
+    preview = egress.preview_details(store, job)
+    assert preview["active"] == active
+    assert preview["endpoints"]["exit"]["address"] == "8.8.8.8"
+    egress.approve_egress(store, job, preview["confirmation"])
+    run_once(store, handlers)
+    operations = [operation for _, operation in calls]
+    assert proof['probed_role'] == active
+    assert store.get(job)["state"] == ("succeeded" if healthy else "failed")
+    if healthy:
+        assert operations.index("probe_link") < operations.index("configure_bot_egress")
+    else:
+        assert store.get(job)["error_code"] == "selected_link_unavailable"
+        assert "configure_bot_egress" not in operations
+
+
+@pytest.mark.parametrize("reserve_healthy", [True, False])
+def test_read_only_link_check_reports_failures_without_reconfiguration(deployment, monkeypatch, reserve_healthy):
+    from app import link_checks
+    from app.node_setup import SetupError
+    store, node, vault, calls, _ = deployment
+    monkeypatch.setattr(link_checks, "connect", egress.connect)
+    async def rpc(logical, request, **kwargs):
+        operation = request["operation"]
+        calls.append((logical, operation))
+        assert logical == "local"
+        if operation == "status":
+            return {"node_id": "local", "version": 1, "capabilities": ["awg-links-v1"]}
+        if operation == "probe_link":
+            return {"healthy": True if request["payload"]["role"] == "link_a" else reserve_healthy}
+        if operation == "probe_bot_egress":
+            raise SetupError("external_service_unavailable")
+        pytest.fail("a read-only check must not configure the server")
+    monkeypatch.setattr(link_checks, "remote_call", rpc)
+    job = link_checks.enqueue_check(store, node, request_id=str(uuid.uuid4()))
+    assert store.get(job)["step"] == "check_connection"
+    assert run_once(store, {"inventory": link_checks.inventory_dispatch(lambda: vault)})
+    assert store.get(job)["state"] == "succeeded"
+    result = store.conn.execute("SELECT paths,exit_state FROM link_check_results WHERE job_id=?", (job,)).fetchone()
+    assert json.loads(result[0]) == {"link_a": True, "link_b": reserve_healthy}
+    assert result[1] == "unknown"
+
+
+def test_user_policy_queue_applies_only_reviewed_snapshot(deployment, monkeypatch):
+    from app import server_routes, server_route_jobs
+    store, node, vault, calls, _ = deployment
+    preview = server_routes.build_preview(store.conn, {}, [], manual_foreign=["1.1.1.1"])
+    identifier, digest = server_routes.save_draft(store.conn, preview)
+    with pytest.raises(ValueError):
+        server_route_jobs.enqueue_policy(store, identifier, "stale", request_id=str(uuid.uuid4()))
+    monkeypatch.setattr(server_route_jobs, "connect", egress.connect)
+    async def rpc(logical, request, **kwargs):
+        assert logical == "local"
+        if request["operation"] == "status":
+            return {"node_id": "local", "version": 1, "fence": 50, "capabilities": ["user-policy-v1"]}
+        assert request["operation"] == "apply_user_policy" and request["fence"] > 50
+        assert request["payload"]["policy"] == preview["policy"]
+        assert request["payload"]["expected_previous"] is None
+        assert request["payload"]["expected_exit"] == "8.8.8.8"
+        return {"state": "applied", "digest": digest}
+    monkeypatch.setattr(server_route_jobs, "remote_call", rpc)
+    job = server_route_jobs.enqueue_policy(store, identifier, digest[:16], request_id=str(uuid.uuid4()))
+    assert store.conn.execute("SELECT current_version FROM server_route_settings").fetchone()[0] is None
+    assert run_once(store, {"apply_routes": server_route_jobs.routes_dispatch(lambda: vault)})
+    assert store.get(job)["state"] == "succeeded"
+    assert store.conn.execute("SELECT current_version FROM server_route_settings").fetchone()[0] == identifier
+
+
+def test_refresh_reports_partial_failure_and_retains_last_good_source(deployment, monkeypatch):
+    from app import routes, route_sources, server_route_jobs, server_routes
+    store, _, _, _, _ = deployment
+    monkeypatch.setattr(routes, 'SERVICES', {'fixture': {'sources': [('cidr', 'https://good.example/ip'), ('cidr', 'https://bad.example/ip')]}})
+    server_routes.record_source(store.conn, 'fixture', 'https://bad.example/ip', raw=b'1.1.1.1')
+    def fetch(url):
+        if 'bad.example' in url:
+            raise TimeoutError()
+        return b'8.8.8.8'
+    monkeypatch.setattr(route_sources, 'fetch_ips', fetch)
+    job = server_route_jobs.enqueue_refresh(store, ['fixture'], request_id=str(uuid.uuid4()))
+    assert run_once(store, {'inventory': server_route_jobs.inventory_dispatch()})
+    assert store.get(job)['state'] == 'succeeded'
+    summary = store.conn.execute('SELECT total,succeeded,failed FROM server_route_refresh_results WHERE job_id=?', (job,)).fetchone()
+    assert tuple(summary) == (2, 1, 1)
+    retained = store.conn.execute("SELECT networks,error_code FROM server_route_sources WHERE url='https://bad.example/ip'").fetchone()
+    assert json.loads(retained[0]) == ['1.1.1.1/32']
+    assert retained[1] == 'fetch_failed'
+
+
+@pytest.mark.parametrize('bad_source', [False, True])
+def test_group_selection_fetches_and_applies_without_preview(deployment, monkeypatch, bad_source):
+    from app import routes, server_route_jobs, service_groups
+    store, _, vault, _, _ = deployment
+    monkeypatch.setattr(routes, 'SERVICES', {'one': {'title': 'One', 'cidrs': ['8.8.8.0/24']},
+                                          'two': {'title': 'Two', 'sources': [('cidr', 'https://example.com/ip')]}})
+    monkeypatch.setattr(service_groups, 'fetch_ips', lambda url: b'broken' if bad_source else b'126.0.0.0/7\n::1')
+    monkeypatch.setattr(server_route_jobs, 'connect', egress.connect)
+    applied = []
+    async def rpc(logical, request, **kwargs):
+        if request['operation'] == 'status':
+            return {'node_id': 'local', 'version': 1, 'fence': 50, 'capabilities': ['user-policy-v1']}
+        assert request['operation'] == 'apply_user_policy'
+        applied.append(request['payload']['policy'])
+        return {'state': 'applied', 'digest': request['payload']['digest']}
+    monkeypatch.setattr(server_route_jobs, 'remote_call', rpc)
+    with store.conn:
+        store.conn.execute('UPDATE server_route_settings SET manual_foreign=?,manual_direct=?', ('["1.1.1.1/32"]', '["4.4.4.4/32"]'))
+    first_request = str(uuid.uuid4())
+    first = service_groups.enqueue_change(store, ['one'], 'enable', request_id=first_request)
+    assert service_groups.enqueue_change(store, ['one'], 'enable', request_id=first_request) == first
+    with pytest.raises(ValueError):
+        service_groups.enqueue_change(store, ['two'], 'enable', request_id=first_request)
+    last = service_groups.enqueue_change(store, ['two'], 'enable', request_id=str(uuid.uuid4()))
+    assert service_groups.requested(store.conn) == ['one', 'two']
+    handlers = {'apply_routes': server_route_jobs.routes_dispatch(lambda: vault)}
+    assert run_once(store, handlers)
+    assert store.get(first)['state'] == 'succeeded' and not applied  # Superseded, not applied.
+    assert run_once(store, handlers)
+    assert store.get(last)['state'] == 'succeeded'
+    expected = ['1.1.1.1/32', '8.8.8.0/24'] + ([] if bad_source else ['126.0.0.0/8'])
+    assert applied == [{'foreign': expected, 'direct': ['4.4.4.4/32'], 'mode': 'selected_foreign', 'ipv6': 'blocked'}]
+    latest = store.conn.execute('SELECT unavailable,applied_version FROM server_route_group_plans ORDER BY revision DESC LIMIT 1').fetchone()
+    assert json.loads(latest[0]) == (['two'] if bad_source else []) and latest[1]
+
+
+def test_unavailable_group_keeps_current_policy_and_queue_failure_is_atomic(deployment, monkeypatch):
+    from app import routes, server_route_jobs, service_groups
+    store, _, vault, _, _ = deployment
+    monkeypatch.setattr(routes, 'SERVICES', {'empty': {'title': 'Empty', 'sources': [('cidr', 'https://example.com/ip')]}})
+    monkeypatch.setattr(service_groups, 'fetch_ips', lambda url: b'broken')
+    previous = tuple(store.conn.execute('SELECT * FROM server_route_settings').fetchone())
+    identifier = service_groups.enqueue_change(store, ['empty'], 'toggle', request_id=str(uuid.uuid4()))
+    assert run_once(store, {'apply_routes': server_route_jobs.routes_dispatch(lambda: vault)})
+    assert store.get(identifier)['state'] == 'failed'
+    assert tuple(store.conn.execute('SELECT * FROM server_route_settings').fetchone()) == previous
+    def broken(*args, **kwargs):
+        raise RuntimeError('queue unavailable')
+    monkeypatch.setattr(store, 'enqueue', broken)
+    with pytest.raises(RuntimeError):
+        service_groups.enqueue_change(store, ['empty'], 'disable', request_id=str(uuid.uuid4()))
+    assert service_groups.requested(store.conn) == ['empty']
+    assert store.conn.execute('SELECT count(*) FROM server_route_group_plans').fetchone()[0] == 1

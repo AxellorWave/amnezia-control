@@ -338,6 +338,10 @@ def trusted_database(snapshot):
                     archived = source.execute(f'SELECT MAX(version) FROM "{name}"').fetchone()[0]
                     if archived is not None and (type(archived) is not int or newest is None or archived > newest):
                         raise backup.BackupError("База копии новее приложения; обнови приложение до восстановления")
+                elif name == "server_route_settings":
+                    settings = source.execute("SELECT singleton,services,manual_foreign,manual_direct,current_version FROM server_route_settings").fetchall()
+                    if settings and (len(settings) != 1 or tuple(settings[0]) != (1, "[]", "[]", "[]", None)):
+                        raise backup.BackupError("Копия содержит серверную политику; нужен отдельный план переноса")
                 elif name not in DATA_TABLES and name not in ("nodes", "node_protocols"):
                     if source.execute(f'SELECT 1 FROM "{name}" LIMIT 1').fetchone():
                         raise backup.BackupError("Копия содержит состояние управления узлами; нужен отдельный план переноса с внешним хранилищем")

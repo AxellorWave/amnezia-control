@@ -14,7 +14,7 @@ from ..access import device_limit, has_access, is_admin, own_device
 from ..config import (ADMIN_IDS, ANDROID_URL, DESKTOP_SITE_URL, DESKTOP_URL, IOS_URL)
 from ..db import (db, devices_count, get_device, get_user, now, set_user, sub_devices,
                   user_devices)
-from ..geo import server_location_html
+from ..geo import public_server_row
 
 from ..protocols.awg import (add_peer, amnezia_key, client_conf, peer_stats, qr_png, remove_peer, server_info,
                              server_peers, wg_lock)
@@ -64,7 +64,7 @@ def main_menu(uid: int) -> tuple[str, InlineKeyboardMarkup]:
     elif st or subs:
         info.append((f"{em('devices')} Устройств", f"<b>{n}{limit}</b>"))
     info += [(f"{em('traffic')} Трафик", fmt_traffic(*user_traffic(uid))),
-             (f"{em('globe')} Сервер", server_location_html())]
+             public_server_row(db)]
     about = ("Здесь можно выпустить конфиг для каждого устройства" if st else "")
     if subs:
         about += (" или взять одну ссылку-подписку на все устройства" if about
@@ -90,7 +90,6 @@ def main_menu(uid: int) -> tuple[str, InlineKeyboardMarkup]:
             rows.append([btn("Добавить устройство AmneziaWG", "add", style="primary",
                              icon="add")])
     rows.append([btn("Как подключиться", "help", icon="help"), btn("Статус", "status", icon="status")])
-    rows.append([btn("Списки сервисов", "routes", icon="globe")])
     rows.append([btn("Не работает VPN", "sos", icon="sos"),
                  btn("Написать админу", "umsg", icon="message")])
     if is_admin(uid):
@@ -135,7 +134,7 @@ def device_card(d, viewer: int) -> tuple[str, InlineKeyboardMarkup]:
     info = [("Статус", status)]
     if d["rx_total"] or d["tx_total"]:
         info.append((f"{em('traffic')} Трафик", fmt_traffic(d["rx_total"], d["tx_total"])))
-    info.append((f"{em('globe')} Сервер", server_location_html()))
+    info.append(public_server_row(db))
     if is_admin(viewer):
         info.append((f"{em('pin')} IP в VPN", f"<code>{d['ip']}</code>"))
     info.append((f"{em('calendar')} Создано", created))
@@ -167,15 +166,11 @@ def help_menu() -> tuple[str, InlineKeyboardMarkup]:
                  f"одна ссылка для Happ, Incy, v2RayTun или Hiddify на всех устройствах."
                  f"</blockquote>")
         rows_sub = [btn("Подписка: Happ, Incy, v2RayTun, Hiddify", "sg", icon="subscription")]
-    text += (f"<p>{em('ip_change')} <b>Раздельное туннелирование</b> — через VPN только нужные "
-             f"сервисы, остальное напрямую.</p>")
     return text, kb(rows_sub, [btn("Android", "guide:android", icon="android"),
                      btn("iPhone", "guide:ios", icon="apple")],
                     [btn("Windows", "guide:windows", icon="windows"),
                      btn("macOS", "guide:mac", icon="apple"),
                      btn("Linux", "guide:linux", icon="linux")],
-                    [btn("Раздельное туннелирование", "gs", icon="ip_change")]
-                    + ([btn("Подписка", "sgs", icon="ip_change")] if rows_sub else []),
                     [btn("Меню", "menu", icon="back")])
 
 
@@ -207,7 +202,6 @@ def guide_android() -> str:
 </ul>
 </details>
 
-<p>{em('ip_change')} Через VPN можно пустить только нужные приложения или сайты — кнопка <b>«Раздельное туннелирование»</b> ниже.</p>
 <footer>{em('lock')} Ключ — как пароль: не пересылай его другим людям.</footer>
 """
 
@@ -311,7 +305,6 @@ def guide_desktop(os_name: str) -> str:
 </ul>
 </details>
 
-<p>{em('ip_change')} Через VPN можно пустить только нужные сайты (и на Windows — исключить программы) — кнопка <b>«Раздельное туннелирование»</b> ниже.</p>
 
 <footer>{em('lock')} Ключ — как пароль: не пересылай его другим людям.</footer>
 """
@@ -767,16 +760,13 @@ async def cb_guide(cb: CallbackQuery):
     os_name = cb.data.split(":", 1)[1]
     if os_name == "android":
         guide, store = guide_android(), [btn("Google Play", url=ANDROID_URL, icon="download")]
-        split = "gs:amnezia_apps"
     elif os_name in DESKTOP:
         guide = guide_desktop(os_name)
         store = [btn("Скачать", url=DESKTOP_URL, icon="download"),
                  btn("Сайт Amnezia", url=DESKTOP_SITE_URL, icon="globe")]
-        split = "gs:amnezia"
     else:
         guide, store = guide_ios(), [btn("App Store", url=IOS_URL, icon="download")]
-        split = "gs:defaultvpn"
-    await show(cb, guide, kb(store, [btn("Раздельное туннелирование", split, icon="ip_change")],
+    await show(cb, guide, kb(store,
                              [btn("Устройства AmneziaWG", "devs", icon="devices"),
                               btn("Назад", "help", icon="back")]))
 
