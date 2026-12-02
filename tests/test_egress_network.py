@@ -39,6 +39,9 @@ def test_guarded_egress_and_distinct_transport_sources(tmp_path):
         docker("run", "-d", "--name", ru, "--network", networks[0], "--privileged",
                "-v", f"/proc/{foreign_pid}/ns/net:/run/netns/foreign:ro", image)
         public = {name: json.loads(docker("inspect", name))[0]["NetworkSettings"]["Networks"][networks[0]]["IPAddress"] for name in names}
+        # A local test receiver stands in for the provider gateway. A marked
+        # default route must not send synthetic public sources to the host.
+        docker("exec", de, "ip", "route", "replace", "default", "via", public[target], "dev", "eth0")
         for index, role in enumerate(("link_a", "link_b"), 1):
             dev = "ac-" + role.replace("_", "-")
             peer = "peer-" + str(index)
@@ -100,8 +103,11 @@ def test_guarded_egress_and_distinct_transport_sources(tmp_path):
         assert ping(public[de]).returncode != 0
         # Exercise outer-UDP SNAT using actual SO_MARK, separately from EXIT.
         for index, role in enumerate(("link_a", "link_b")):
+            # Bypass SNAT for this probe: policy routing itself must select
+            # the correct local LINK, before any conntrack/NAT translation.
+            docker("exec", de, "iptables", "-t", "nat", "-I", "AC_DE_NAT", "1", "-m", "mark", "--mark", str(44001 + index), "-j", "RETURN")
             receiver = subprocess.Popen(["docker", "exec", target, "python3", "-u", "-c",
-                "import socket;s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);s.settimeout(10);s.bind(('0.0.0.0',19001));print('ready',flush=True);print(s.recvfrom(64)[1][0],flush=True)"],
+                "import socket;s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);s.settimeout(10);s.bind(('0.0.0.0',19001));print('ready',flush=True);p=s.recvfrom(64)[1];print(p[0]+':'+str(p[1]),flush=True)"],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             try:
                 assert receiver.stdout.readline().strip() == "ready"
@@ -111,7 +117,7 @@ def test_guarded_egress_and_distinct_transport_sources(tmp_path):
                 docker("exec", de, "python3", "-c", sender)
                 output, error = receiver.communicate(timeout=15)
                 assert receiver.returncode == 0, error
-                assert output.strip() == policy[role]
+                assert output.strip() == policy[role] + ":" + str(51821 + index)
             finally:
                 if receiver.poll() is None:
                     receiver.kill()
