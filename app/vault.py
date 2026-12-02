@@ -11,7 +11,7 @@ from cryptography.fernet import Fernet, InvalidToken
 
 
 MAX_RECORD = 256 * 1024
-PURPOSES = frozenset({"ssh_bootstrap", "ssh_service", "tls_authority", "agent_identity", "awg_links"})
+PURPOSES = frozenset({"ssh_bootstrap", "ssh_service", "tls_authority", "agent_identity", "awg_links", "vless_links"})
 
 
 class SecretUnavailable(RuntimeError):
@@ -102,6 +102,8 @@ class SecretVault:
             fields = required = {"private_key", "certificate", "ca_certificate", "key_password"}
         elif purpose == "awg_links":
             fields = required = {"link_a_ru", "link_a_foreign", "link_b_ru", "link_b_foreign"}
+        elif purpose == "vless_links":
+            fields = required = {"server_name", "ca_certificate", "certificate", "key", "ca_key", "link_a", "link_b"}
         if not isinstance(credentials, dict) or set(credentials) - fields or required - set(credentials):
             raise ValueError("unsupported credential fields")
         if not all(isinstance(value, str) for value in credentials.values()):

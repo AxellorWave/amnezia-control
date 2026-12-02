@@ -133,7 +133,10 @@ def test_hysteria_config():
     assert cfg["tls"]["cert"].startswith(hysteria.MOUNT)
     le = hysteria.build_config(_hs(self_signed=False, obfs=False, block_ru=False))
     assert le["tls"]["cert"] == f"{hysteria.CERTS_MOUNT}/live/vpn.example.com/fullchain.pem"
-    assert "obfs" not in le and "acl" not in le
+    assert "obfs" not in le
+    assert "reject(127.0.0.0/8)" in le['acl']['inline']
+    assert "reject(10.0.0.0/8)" in le['acl']['inline']
+    assert "geoip:ru" not in json.dumps(le['acl'])
 
 
 def test_hysteria_link():
@@ -212,7 +215,9 @@ def test_subscription_response(monkeypatch):
 def test_block_ru_off_by_default_and_xray_runs_as_root(monkeypatch):
     cfg = xray.build_config({k: v for k, v in _xs().items() if k != "block_ru"}, USERS)
     assert "geoip:ru" not in json.dumps(cfg["routing"])
-    assert "acl" not in hysteria.build_config({k: v for k, v in _hs().items() if k != "block_ru"})
+    hy2 = hysteria.build_config({k: v for k, v in _hs().items() if k != "block_ru"})
+    assert "geoip:ru" not in json.dumps(hy2['acl'])
+    assert "reject(127.0.0.0/8)" in hy2['acl']['inline']
     calls = []
     monkeypatch.setattr(xray, "docker", lambda *a, **kw: calls.append(a))
     monkeypatch.setattr(xray.docker_util, "remove", lambda name: None)

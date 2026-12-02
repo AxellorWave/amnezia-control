@@ -150,11 +150,15 @@ def build_config(s: dict) -> dict:
     }
     if s.get("obfs"):
         cfg["obfs"] = {"type": "salamander", "salamander": {"password": s["obfs_password"]}}
+    # VPN users must not reach host-local management/auth/proxy listeners.
+    private = ["0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
+               "172.16.0.0/12", "192.168.0.0/16", "::1/128", "fc00::/7", "fe80::/10"]
+    rules = ["reject(" + network + ")" for network in private]
     if s.get("block_ru"):
-        cfg["acl"] = {"inline": ["reject(geoip:ru)", "reject(geosite:category-ru)",
+        rules += ["reject(geoip:ru)", "reject(geosite:category-ru)",
                                  "reject(suffix:ru)", "reject(suffix:su)",
-                                 "reject(suffix:xn--p1ai)", "reject(geoip:private)",
-                                 "direct(all)"]}
+                  "reject(suffix:xn--p1ai)"]
+    cfg["acl"] = {"inline": rules + ["direct(all)"]}
     return cfg
 
 

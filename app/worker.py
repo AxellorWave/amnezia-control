@@ -16,6 +16,7 @@ from .bot_egress import migrate as migrate_egress
 from .link_checks import migrate as migrate_checks
 from .server_routes import migrate as migrate_routes
 from .server_route_jobs import routes_dispatch, inventory_dispatch
+from .vless_links import migrate as migrate_vless, links_dispatch
 
 
 def main():
@@ -36,8 +37,9 @@ def main():
     migrate_egress(store.conn)
     migrate_checks(store.conn)
     migrate_routes(store.conn)
+    migrate_vless(store.conn)
     handlers = {"inventory": inventory_dispatch(), "bootstrap": setup_handler(), "adopt": setup_handler(),
-                "configure_links": links_handler(), "apply_routes": routes_dispatch()}
+                "configure_links": links_dispatch(), "apply_routes": routes_dispatch()}
     try:
         rotation_checked = 0
         while not stop.is_set():

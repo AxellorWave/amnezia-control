@@ -31,6 +31,11 @@ REPORT_SOURCE_CAPABILITY = "report-sources-v1"
 LINK_SETUP_CAPABILITY = "awg-links-v1"
 BOT_EGRESS_CAPABILITY = "bot-egress-v1"
 USER_POLICY_CAPABILITY = "user-policy-v1"
+VLESS_LINK_CAPABILITY = "vless-links-v1"
+VLESS_IMAGE = "ghcr.io/sagernet/sing-box@sha256:c1e01e2d32bfae60218f9678e7367ed7f54a43f581d2414d0c5a2e9eb51fa838"
+VLESS_MARK = 44061
+VLESS_PORT = 443
+VLESS_HEALTH_PORT = 19090
 BOT_MARK = 44050
 USER_MARK = 44051
 IMAGE = "amneziavpn/amneziawg-go@sha256:e6ac67745f024e3e41a4897b8e72f090cd15c375e42c7e3e6f9c981e057edafd"
@@ -66,6 +71,134 @@ def canonical(value):
 
 def digest(value):
     return hashlib.sha256(value).hexdigest()
+
+
+def vless_interface(role):
+    if role not in ("link_a", "link_b"):
+        raise NodeError("invalid_link")
+    return "ac-vless-" + role[-1]
+
+
+def vless_address(role):
+    vless_interface(role)
+    return "10.253.240." + ("1/30" if role == "link_a" else "5/30")
+
+
+def vless_socks_port(role):
+    vless_interface(role)
+    return 10901 if role == "link_a" else 10902
+
+
+def validate_vless_payload(payload, local):
+    fields = {"role", "endpoints", "port", "uuid", "server_name", "ca_certificate"}
+    if not local:
+        fields |= {"certificate", "key"}
+    if not isinstance(payload, dict) or set(payload) != fields:
+        raise NodeError("invalid_vless_config")
+    vless_interface(payload["role"])
+    if (type(payload["port"]) is not int or not 1 <= payload["port"] <= 65535
+            or not isinstance(payload["endpoints"], dict) or set(payload["endpoints"]) != {"exit", "link_a", "link_b"}):
+        raise NodeError("invalid_vless_config")
+    for address in payload["endpoints"].values():
+        ip = ipaddress.IPv4Address(address)
+        if not ip.is_global or ip.is_multicast or str(ip) != address:
+            raise NodeError("invalid_vless_endpoint")
+    if len(set(payload["endpoints"].values())) != 3 or str(uuid.UUID(payload["uuid"])) != payload["uuid"]:
+        raise NodeError("invalid_vless_config")
+    if not re.fullmatch(r"node-[a-f0-9-]{36}\.amnezia\.internal", payload["server_name"]):
+        raise NodeError("invalid_vless_config")
+    for field in ("ca_certificate",) if local else ("ca_certificate", "certificate", "key"):
+        if not isinstance(payload[field], str) or not 100 <= len(payload[field]) <= 16384 or "\x00" in payload[field]:
+            raise NodeError("invalid_vless_identity")
+    return payload
+
+
+def vless_config(payload, *, local):
+    """Fixed structured service configuration; no caller-supplied proxy rules."""
+    validate_vless_payload(payload, local)
+    role = payload["role"]
+    if local:
+        inbounds = [{"type": "tun", "tag": "service-tun", "interface_name": vless_interface(role),
+                     "address": [vless_address(role)], "mtu": 1500, "auto_route": False,
+                     "auto_redirect": False, "dns_mode": "disabled", "stack": "system"},
+                    {"type": "socks", "tag": "service-probe", "listen": "127.0.0.1",
+                     "listen_port": vless_socks_port(role),
+                     "users": [{"username": "controller", "password": payload["uuid"]}]}]
+        outbound = {"type": "vless", "tag": "service-out", "server": payload["endpoints"][role],
+                    "server_port": payload["port"], "uuid": payload["uuid"], "packet_encoding": "xudp",
+                    "routing_mark": VLESS_MARK, "connect_timeout": "5s",
+                    "tls": {"enabled": True, "server_name": payload["server_name"],
+                            "insecure": False, "min_version": "1.3", "certificate_path": "/etc/sing-box/ca.crt"}}
+    else:
+        inbounds = [{"type": "vless", "tag": "service-in", "listen": payload["endpoints"][role],
+                     "listen_port": payload["port"], "users": [{"uuid": payload["uuid"]}],
+                     "tls": {"enabled": True, "min_version": "1.3",
+                             "certificate_path": "/etc/sing-box/server.crt", "key_path": "/etc/sing-box/server.key"}}]
+        outbound = {"type": "direct", "tag": "service-out", "inet4_bind_address": payload["endpoints"]["exit"],
+                    "connect_timeout": "5s"}
+    return {"log": {"level": "warn", "timestamp": True}, "inbounds": inbounds, "outbounds": [outbound],
+            "route": {"rules": [{"inbound": [item["tag"] for item in inbounds], "ip_version": 4,
+                                   "network": ["tcp", "udp"], "action": "route", "outbound": "service-out"},
+                                  {"action": "reject"}]}}
+
+
+def socks_open(port, command, *, target="127.0.0.1", target_port=VLESS_HEALTH_PORT, password=None):
+    sock = socket.create_connection(("127.0.0.1", port), timeout=3)
+    def receive(size):
+        value = b""
+        while len(value) < size:
+            chunk = sock.recv(size - len(value))
+            if not chunk:
+                raise OSError("proxy closed")
+            value += chunk
+        return value
+    try:
+        sock.sendall(bytes([5, 1, 2 if password is not None else 0]))
+        if receive(2) != bytes([5, 2 if password is not None else 0]):
+            raise OSError("proxy authentication failed")
+        if password is not None:
+            secret = password.encode()
+            if not 1 <= len(secret) <= 255:
+                raise OSError("invalid proxy credential")
+            sock.sendall(b"\x01\x0acontroller" + bytes([len(secret)]) + secret)
+            if receive(2) != b"\x01\x00":
+                raise OSError("proxy authentication failed")
+        address = target if command == 1 else "0.0.0.0"
+        service_port = target_port if command == 1 else 0
+        sock.sendall(bytes([5, command, 0, 1]) + socket.inet_aton(address) + service_port.to_bytes(2, "big"))
+        header = receive(4)
+        if header[:3] != b"\x05\x00\x00" or header[3] != 1:
+            raise OSError("proxy connection failed")
+        host, bound_port = socket.inet_ntoa(receive(4)), int.from_bytes(receive(2), "big")
+        return sock, ("127.0.0.1" if host == "0.0.0.0" else host, bound_port)
+    except BaseException:
+        sock.close()
+        raise
+
+
+def vless_health_server(node_id):
+    import http.server
+    import threading
+    node_id = str(uuid.UUID(node_id))
+    class Health(http.server.BaseHTTPRequestHandler):
+        timeout = 3
+        def do_GET(self):
+            body = canonical({"node_id": node_id, "source": self.client_address[0]})
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        def log_message(self, *args):
+            pass
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", VLESS_HEALTH_PORT), Health)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver:
+        receiver.bind(("127.0.0.1", VLESS_HEALTH_PORT))
+        while True:
+            nonce, source = receiver.recvfrom(257)
+            if len(nonce) == 16:
+                receiver.sendto(canonical({"node_id": node_id, "source": source[0], "nonce": nonce.hex()}), source)
 
 
 def validate_user_policy(policy):
@@ -249,7 +382,7 @@ class Node:
         # All remote/foreign nodes still require globally unique UUID identities.
         node_id = "local" if request["node_id"] == "local" else str(uuid.UUID(request["node_id"]))
         operation_id = str(uuid.UUID(request["operation_id"]))
-        if request["operation"] not in ("bootstrap", "configure_awg", "adopt_awg", "configure_agent", "configure_bot_egress", "apply_user_policy", "probe_bot_egress", "status", "network_status", "probe_link"):
+        if request["operation"] not in ("bootstrap", "configure_awg", "adopt_awg", "configure_agent", "configure_vless_link", "activate_vless_links", "probe_vless_link", "probe_awg_link", "configure_bot_egress", "apply_user_policy", "probe_bot_egress", "status", "network_status", "probe_link"):
             raise NodeError("unsupported_operation")
         if not isinstance(request["payload"], dict):
             raise NodeError("invalid_request")
@@ -293,7 +426,7 @@ class Node:
                 if request["payload"]:
                     raise NodeError("invalid_request")
                 return {"version": VERSION, "node_id": node_id, "fence": owner[1],
-                        "capabilities": [REPORT_SOURCE_CAPABILITY, LINK_SETUP_CAPABILITY, BOT_EGRESS_CAPABILITY, USER_POLICY_CAPABILITY]}
+                        "capabilities": [REPORT_SOURCE_CAPABILITY, LINK_SETUP_CAPABILITY, BOT_EGRESS_CAPABILITY, USER_POLICY_CAPABILITY, VLESS_LINK_CAPABILITY]}
             if request["operation"] == "network_status":
                 if request["payload"]:
                     raise NodeError("invalid_request")
@@ -302,6 +435,12 @@ class Node:
                         "routes": json.loads(self.runner.run(["ip", "-j", "route", "show", "table", "main"]))}
             if request["operation"] == "probe_link":
                 return self.probe_link(node_id, request["payload"])
+            if request["operation"] == "probe_awg_link":
+                return self.probe_awg_link(node_id, request["payload"])
+            if request["operation"] == "probe_vless_link":
+                if node_id != "local" or set(request["payload"]) != {"role"}:
+                    raise NodeError("invalid_link")
+                return self.probe_vless_link(request["payload"]["role"])
             if request["operation"] == "probe_bot_egress":
                 return self.probe_bot_egress(node_id, request["payload"])
             payload_hash = digest(canonical({"operation": request["operation"], "payload": request["payload"]}))
@@ -324,6 +463,10 @@ class Node:
                 result = self.configure_agent(node_id, request["payload"])
             elif operation == "configure_bot_egress":
                 result = self.configure_bot_egress(node_id, request["payload"])
+            elif operation == "configure_vless_link":
+                result = self.configure_vless_link(node_id, request["payload"])
+            elif operation == "activate_vless_links":
+                result = self.activate_vless_links(node_id, request["payload"])
             elif operation == "apply_user_policy":
                 result = self.apply_user_policy(node_id, request["payload"])
             else:
@@ -460,7 +603,258 @@ class Node:
             time.sleep(1)
         raise NodeError("link_start_failed")
 
+    def _vless_enabled(self):
+        path = self.path(STATE + "/vless-gateway.json")
+        return path.exists() and json.loads(path.read_text()).get("enabled") is True
+
+    def _owned_vless(self, node_id, role):
+        name = vless_interface(role)
+        raw = self.runner.run(["docker", "inspect", "--type", "container", name], optional=True)
+        if raw is None:
+            return None
+        container = json.loads(raw)[0]
+        metadata_path = self.path(STATE + "/vless/" + role + ".json")
+        metadata = json.loads(metadata_path.read_text()) if metadata_path.exists() else {}
+        labels = container.get("Config", {}).get("Labels", {})
+        expected = {"amnezia-control.node": node_id, "amnezia-control.role": role,
+                    "amnezia-control.transport": "vless", "amnezia-control.config": metadata.get("digest")}
+        directory = str(self.path(STATE + "/vless/" + role))
+        mounted = any(m.get("Source") == directory and m.get("Destination") == "/etc/sing-box" and m.get("RW") is False
+                      for m in container.get("Mounts", []))
+        if (any(labels.get(key) != value or value is None for key, value in expected.items())
+                or container["Config"].get("Image") != VLESS_IMAGE
+                or container.get("HostConfig", {}).get("NetworkMode") != "host" or not mounted
+                or container["Config"].get("Cmd") != ["run", "-c", "/etc/sing-box/config.json"]):
+            raise NodeError("foreign_vless_container")
+        return container
+
+    def _run_vless(self, node_id, role, directory, checksum):
+        args = ["docker", "run", "-d", "--name", vless_interface(role), "--network", "host",
+                "--restart", "unless-stopped", "--read-only", "--security-opt", "no-new-privileges:true",
+                "--cap-drop", "ALL", "--log-driver", "local", "--log-opt", "max-size=1m", "--log-opt", "max-file=2",
+                "--tmpfs", "/tmp:rw,noexec,nosuid,size=16m", "-v", str(directory) + ":/etc/sing-box:ro"]
+        if node_id == "local":
+            args += ["--cap-add", "NET_ADMIN", "--cap-add", "NET_RAW", "--device", "/dev/net/tun:/dev/net/tun"]
+        else:
+            args += ["--cap-add", "NET_BIND_SERVICE"]
+        for key, value in {"node": node_id, "role": role, "transport": "vless", "config": checksum}.items():
+            args += ["--label", "amnezia-control." + key + "=" + value]
+        self.runner.run(args + [VLESS_IMAGE, "run", "-c", "/etc/sing-box/config.json"], timeout=120)
+
+    def _vless_health_service(self, node_id):
+        marker = self.path(STATE + "/vless-health.json")
+        unit = self.path("/etc/systemd/system/amnezia-control-link-health.service")
+        script = self.path("/usr/lib/amnezia-control/link-health.py")
+        if marker.exists():
+            if json.loads(marker.read_text()).get("node_id") != node_id:
+                raise NodeError("node_identity_mismatch")
+        elif unit.exists() or script.exists():
+            raise NodeError("foreign_health_service")
+        if unit.exists() and not unit.read_text().startswith("# managed amnezia-control link health\n"):
+            raise NodeError("foreign_health_service")
+        if not marker.exists():
+            occupied = self.runner.run(["ss", "-H", "-lntu", "sport", "=", str(VLESS_HEALTH_PORT)])
+            if occupied.strip():
+                raise NodeError("health_port_busy")
+        script.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+        source = self.source if self.source is not None else Path(__file__).read_bytes()
+        write_private(script, source.encode() if isinstance(source, str) else source, 0o644)
+        body = ("# managed amnezia-control link health\n[Unit]\nDescription=Private service-link health receiver\n"
+                "After=network.target\n[Service]\nUser=amnezia-control\nGroup=amnezia-control\n"
+                "ExecStart=/usr/bin/python3 /usr/lib/amnezia-control/link-health.py --vless-health " + node_id + "\n"
+                "Restart=always\nRestartSec=3\nNoNewPrivileges=yes\nProtectSystem=strict\nProtectHome=yes\n"
+                "PrivateTmp=yes\nPrivateDevices=yes\nCapabilityBoundingSet=\nRestrictAddressFamilies=AF_INET AF_UNIX\n"
+                "[Install]\nWantedBy=multi-user.target\n")
+        changed = not unit.exists() or unit.read_text() != body
+        write_private(unit, body.encode(), 0o644)
+        write_private(marker, canonical({"node_id": node_id}))
+        self.runner.run(["systemctl", "daemon-reload"])
+        self.runner.run(["systemctl", "enable", "--now", "amnezia-control-link-health.service"])
+        if changed:
+            self.runner.run(["systemctl", "restart", "amnezia-control-link-health.service"])
+
+    def configure_vless_link(self, node_id, payload):
+        local = node_id == "local"
+        validate_vless_payload(payload, local)
+        role, name = payload["role"], vless_interface(payload["role"])
+        directory = self.path(STATE + "/vless/" + role)
+        metadata_path = self.path(STATE + "/vless/" + role + ".json")
+        old = json.loads(metadata_path.read_text()) if metadata_path.exists() else None
+        container = self._owned_vless(node_id, role)
+        protected = self.path(STATE + "/bot-egress.json")
+        if protected.exists() and json.loads(protected.read_text())["policy"]["exit"] != payload["endpoints"]["exit"]:
+            raise NodeError("protected_exit_conflict")
+        if not local and payload["server_name"] != "node-" + node_id + ".amnezia.internal":
+            raise NodeError("node_identity_mismatch")
+        other_role = "link_b" if role == "link_a" else "link_a"
+        other = self.path(STATE + "/vless/" + other_role + ".json")
+        if other.exists() and json.loads(other.read_text())["uuid_hash"] == digest(payload["uuid"].encode()):
+            raise NodeError("independent_service_keys_required")
+        if old:
+            if (old["endpoints"]["exit"] != payload["endpoints"]["exit"]
+                    or old["uuid_hash"] != digest(payload["uuid"].encode())
+                    or old["authority"] != digest(payload["ca_certificate"].encode())):
+                raise NodeError("protected_service_identity")
+        elif directory.exists() and any(directory.iterdir()):
+            raise NodeError("foreign_vless_configuration")
+        if not local:
+            interfaces = json.loads(self.runner.run(["ip", "-j", "address", "show"]))
+            present = {entry["local"] for interface in interfaces for entry in interface.get("addr_info", []) if entry.get("family") == "inet"}
+            if not set(payload["endpoints"].values()) <= present:
+                raise NodeError("protected_exit_missing")
+        if container is None:
+            port = vless_socks_port(role) if local else payload["port"]
+            occupied = self.runner.run(["ss", "-H", "-lnt", "sport", "=", str(port)])
+            if occupied.strip():
+                if local or any(address in occupied or "0.0.0.0:" in occupied or "*:" in occupied
+                                for address in (payload["endpoints"][role],)):
+                    raise NodeError("vless_port_busy")
+            if local and self.runner.run(["ip", "link", "show", "dev", name], optional=True) is not None:
+                raise NodeError("foreign_vless_interface")
+        config = vless_config(payload, local=local)
+        files = {"config.json": canonical(config), "ca.crt": payload["ca_certificate"].encode()}
+        if not local:
+            files.update({"server.crt": payload["certificate"].encode(), "server.key": payload["key"].encode()})
+        checksum = digest(canonical({key: digest(value) for key, value in files.items()}))
+        metadata = {"node_id": node_id, "role": role, "endpoints": payload["endpoints"], "port": payload["port"],
+                    "server_name": payload["server_name"], "digest": checksum,
+                    "uuid_hash": digest(payload["uuid"].encode()), "authority": digest(files["ca.crt"])}
+        if container and old["digest"] == checksum and container.get("State", {}).get("Running"):
+            write_private(metadata_path, canonical(metadata))
+            return {"role": role, "transport": "vless", "state": "configured_unverified"}
+        if self.runner.run(["docker", "image", "inspect", VLESS_IMAGE], optional=True) is None:
+            self.runner.run(["docker", "pull", VLESS_IMAGE], timeout=180)
+        with tempfile.TemporaryDirectory(dir=self.state) as staging:
+            staged = Path(staging)
+            for filename, value in files.items():
+                write_private(staged / filename, value)
+            if local:
+                ssl.create_default_context(cafile=str(staged / "ca.crt"))
+            else:
+                context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+                context.load_cert_chain(str(staged / "server.crt"), str(staged / "server.key"))
+            self.runner.run(["docker", "run", "--rm", "-v", str(staged) + ":/etc/sing-box:ro", VLESS_IMAGE,
+                             "check", "-c", "/etc/sing-box/config.json"], timeout=60)
+        if not local:
+            self._vless_health_service(node_id)
+        previous = {path.name: path.read_bytes() for path in directory.iterdir()} if directory.exists() else {}
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(directory, 0o700)
+        try:
+            if container:
+                self.runner.run(["docker", "rm", "-f", name])
+            for filename, value in files.items():
+                write_private(directory / filename, value)
+            write_private(metadata_path, canonical(metadata))
+            self._run_vless(node_id, role, directory, checksum)
+            for _ in range(20):
+                running = self._owned_vless(node_id, role)
+                if running and running.get("State", {}).get("Running"):
+                    if not local or self.runner.run(["ip", "link", "show", "dev", name], optional=True) is not None:
+                        break
+                time.sleep(0.25)
+            else:
+                raise NodeError("vless_start_failed")
+            if local and self.path(STATE + "/user-policy.json").exists():
+                self.restore_user_policy()
+        except Exception:
+            current = self._owned_vless(node_id, role)
+            if current:
+                self.runner.run(["docker", "rm", "-f", name], optional=True)
+            if old:
+                for filename, value in previous.items():
+                    write_private(directory / filename, value)
+                write_private(metadata_path, canonical(old))
+                self._run_vless(node_id, role, directory, old["digest"])
+            raise
+        return {"role": role, "transport": "vless", "state": "configured_unverified"}
+
+    def probe_vless_link(self, role):
+        vless_interface(role)
+        metadata_path = self.path(STATE + "/vless/" + role + ".json")
+        if not metadata_path.exists():
+            return {"role": role, "healthy": False, "transport": "vless"}
+        metadata = json.loads(metadata_path.read_text())
+        container = self._owned_vless("local", role)
+        if not container or not container.get("State", {}).get("Running"):
+            return {"role": role, "healthy": False, "transport": "vless"}
+        expected = metadata["server_name"][5:-len(".amnezia.internal")]
+        config = json.loads(self.path(STATE + "/vless/" + role + "/config.json").read_text())
+        password = config["inbounds"][1]["users"][0]["password"]
+        tcp = udp = False
+        try:
+            connection = http.client.HTTPConnection("127.0.0.1", VLESS_HEALTH_PORT, timeout=3)
+            connection._create_connection = lambda *args, **kwargs: socks_open(vless_socks_port(role), 1, password=password)[0]
+            try:
+                connection.request("GET", "/health")
+                response = connection.getresponse()
+                body = json.loads(response.read(1025))
+                tcp = response.status == 200 and body.get("node_id") == expected and body.get("source") == metadata["endpoints"]["exit"]
+            finally:
+                connection.close()
+            control, bound = socks_open(vless_socks_port(role), 3, password=password)
+            with control, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as datagram:
+                datagram.settimeout(3)
+                nonce = os.urandom(16)
+                packet = b"\x00\x00\x00\x01" + socket.inet_aton("127.0.0.1") + VLESS_HEALTH_PORT.to_bytes(2, "big") + nonce
+                datagram.sendto(packet, bound)
+                result, _ = datagram.recvfrom(2048)
+                body = json.loads(result[10:])
+                udp = (body.get("node_id") == expected and body.get("source") == metadata["endpoints"]["exit"]
+                       and body.get("nonce") == nonce.hex())
+        except (OSError, ValueError, http.client.HTTPException):
+            pass
+        return {"role": role, "transport": "vless", "healthy": tcp and udp, "tcp": tcp, "udp": udp}
+
+    def activate_vless_links(self, node_id, payload):
+        if (node_id != "local" or set(payload) != {"enabled", "active", "expected_exit"}
+                or type(payload["enabled"]) is not bool or payload["active"] not in ("link_a", "link_b")):
+            raise NodeError("invalid_vless_activation")
+        path = self.path(STATE + "/vless-gateway.json")
+        egress_path = self.path(STATE + "/bot-egress.json")
+        old_flag = path.read_bytes() if path.exists() else None
+        old_egress = egress_path.read_bytes() if egress_path.exists() else None
+        if old_egress and json.loads(old_egress)["policy"]["exit"] != payload["expected_exit"]:
+            raise NodeError("protected_exit_conflict")
+        if payload["enabled"]:
+            entries = [json.loads(self.path(STATE + "/vless/" + role + ".json").read_text()) for role in ("link_a", "link_b")]
+            endpoints = entries[0]["endpoints"]
+            if entries[1]["endpoints"] != endpoints or endpoints["exit"] != payload["expected_exit"]:
+                raise NodeError("endpoint_identity_mismatch")
+            if not self.probe_vless_link(payload["active"])["healthy"]:
+                raise NodeError("vless_path_unavailable")
+        else:
+            if not old_egress:
+                raise NodeError("legacy_gateway_missing")
+            if not self.probe_awg_link("local", {"role": payload["active"]})["healthy"]:
+                raise NodeError("legacy_path_unavailable")
+            endpoints = {key: json.loads(old_egress)["policy"][key] for key in ("exit", "link_a", "link_b")}
+        try:
+            write_private(path, canonical({"enabled": payload["enabled"]}))
+            policy = dict(endpoints, active=payload["active"])
+            self.configure_bot_egress("local", policy)
+            if self.path(STATE + "/user-policy.json").exists():
+                self.restore_user_policy()
+        except Exception:
+            if old_flag is None:
+                unlink_private(path)
+            else:
+                write_private(path, old_flag)
+            if old_egress is not None:
+                write_private(egress_path, old_egress)
+                self.restore_egress("local", activate=True)
+            raise
+        return {"transport": "vless" if payload["enabled"] else "awg", "active": payload["active"], "exit": payload["expected_exit"]}
+
     def probe_link(self, node_id, payload):
+        if set(payload) != {"role"} or payload["role"] not in ("link_a", "link_b"):
+            raise NodeError("invalid_link")
+        role = payload["role"]
+        if node_id == "local" and self._vless_enabled():
+            return self.probe_vless_link(role)
+        return self.probe_awg_link(node_id, payload)
+
+    def probe_awg_link(self, node_id, payload):
         if set(payload) != {"role"} or payload["role"] not in ("link_a", "link_b"):
             raise NodeError("invalid_link")
         role = payload["role"]
@@ -532,6 +926,12 @@ class Node:
         mode = "local" if node_id == "local" else "foreign"
         links = {}
         for role in ("link_a", "link_b"):
+            if mode == "local" and self._vless_enabled():
+                metadata = json.loads(self.path(STATE + "/vless/" + role + ".json").read_text())
+                if metadata["endpoints"] != {key: payload[key] for key in ("exit", "link_a", "link_b")}:
+                    raise NodeError("endpoint_identity_mismatch")
+                links[role] = {"name": vless_interface(role), "local": str(ipaddress.IPv4Interface(vless_address(role)).ip)}
+                continue
             name = "ac-" + role.replace("_", "-")
             config = self.path(STATE + "/links/" + name + ".conf").read_text()
             settings = validate_config(config, "ru" if mode == "local" else "foreign")
@@ -546,7 +946,7 @@ class Node:
         routes = json.loads(self.runner.run(["ip", "-j", "route", "show", "default"]))
         defaults = sorted((route for route in routes if route.get("dst") == "default"), key=lambda route: route.get("metric", 0))
         if (not defaults or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,14}", defaults[0].get("dev", ""))
-                or defaults[0]["dev"] in ("ac-link-a", "ac-link-b")):
+                or defaults[0]["dev"] in ("ac-link-a", "ac-link-b", "ac-vless-a", "ac-vless-b")):
             raise NodeError("unsupported_public_route")
         if mode == "foreign" and validate_public:
             interfaces = json.loads(self.runner.run(["ip", "-j", "address", "show"]))
@@ -559,7 +959,7 @@ class Node:
         mode, links, public = self._egress_context(node_id, payload)
         self._egress_baseline(mode)
         if mode == "local":
-            self._owned_chain("filter", "AC_BOT_GUARD", ["-o ac-link-a -j RETURN", "-o ac-link-b -j RETURN", "-j DROP"])
+            self._owned_chain("filter", "AC_BOT_GUARD", ["-o " + link["name"] + " -j RETURN" for link in links.values()] + ["-j DROP"])
             self._iptables_rule("filter", "OUTPUT", ["-m", "mark", "--mark", str(BOT_MARK), "-j", "AC_BOT_GUARD"])
             rules = json.loads(self.runner.run(["ip", "-j", "rule", "show"]))
             matches = [rule for rule in rules if rule.get("priority") == 1050]
@@ -674,7 +1074,8 @@ class Node:
             raise NodeError("node_identity_mismatch")
         if activate and mode == "local":
             for _ in range(30):
-                if all(self.runner.run(["ip", "link", "show", "dev", name], optional=True) is not None for name in ("ac-link-a", "ac-link-b")):
+                interfaces = ("ac-vless-a", "ac-vless-b") if self._vless_enabled() else ("ac-link-a", "ac-link-b")
+                if all(self.runner.run(["ip", "link", "show", "dev", name], optional=True) is not None for name in interfaces):
                     break
                 time.sleep(1)
         self._apply_egress(configuration["node_id"], configuration["policy"], activate=activate)
@@ -697,12 +1098,12 @@ class Node:
  chain output { type filter hook output priority -20; policy accept;
   ct direction reply return
   oifname "lo" return
-  meta mark { 44001, 44002, 44050, 44060 } return
+  meta mark { 44001, 44002, 44050, 44060, 44061 } return
   drop
  }
  chain forward { type filter hook forward priority -20; policy accept;
   ct direction reply return
-  meta mark { 44001, 44002, 44050, 44060 } return
+  meta mark { 44001, 44002, 44050, 44060, 44061 } return
   drop
  }
 }
@@ -724,7 +1125,7 @@ class Node:
  chain classify {
   ct direction reply return
   ip daddr @local4 return
-  meta mark { 44001, 44002, 44050, 44060 } return
+  meta mark { 44001, 44002, 44050, 44060, 44061 } return
   ip daddr @direct4 ct mark set 0 meta mark set 0 return
   ct mark 44051 meta mark set 44051 return
   ip daddr @foreign4 ct mark set 44051 meta mark set 44051
@@ -734,11 +1135,11 @@ class Node:
  chain guard {
   ct direction reply return
   oifname "lo" return
-  meta mark { 44001, 44002, 44060 } return
+  meta mark { 44001, 44002, 44060, 44061 } return
   meta nfproto ipv6 drop
   ip daddr @direct4 return
-  meta mark { 44050, 44051 } oifname != { "ac-link-a", "ac-link-b" } drop
-  ip daddr @foreign4 oifname != { "ac-link-a", "ac-link-b" } drop
+  meta mark { 44050, 44051 } oifname != { "ac-link-a", "ac-link-b", "ac-vless-a", "ac-vless-b" } drop
+  ip daddr @foreign4 oifname != { "ac-link-a", "ac-link-b", "ac-vless-a", "ac-vless-b" } drop
  }
  # OUTPUT route hooks can retain the original output device in hook state.
  # POSTROUTING observes the final route for native proxy sockets as well.
@@ -763,10 +1164,10 @@ class Node:
             raise NodeError("foreign_user_policy_rule")
         if not matches:
             self.runner.run(["ip", "rule", "add", "priority", "1051", "fwmark", str(USER_MARK), "lookup", str(BOT_MARK)])
-        self._owned_chain("filter", "AC_USER_FWD", [
-            "-m mark --mark 44051 -o ac-link-a -j ACCEPT", "-m mark --mark 44051 -o ac-link-b -j ACCEPT",
-            "-i ac-link-a -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT",
-            "-i ac-link-b -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT"])
+        interfaces = ("ac-link-a", "ac-link-b", "ac-vless-a", "ac-vless-b")
+        self._owned_chain("filter", "AC_USER_FWD",
+                          ["-m mark --mark 44051 -o " + name + " -j ACCEPT" for name in interfaces] +
+                          ["-i " + name + " -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT" for name in interfaces])
         self._iptables_rule("filter", "FORWARD", ["-j", "AC_USER_FWD"])
         self.runner.run(["nft", "-f", "-"], data=script)
 
@@ -1029,6 +1430,8 @@ def main():
 if __name__ == "__main__":
     if sys.argv[1:] == ["--agent"]:
         agent_loop()
+    elif len(sys.argv) == 3 and sys.argv[1] == "--vless-health":
+        vless_health_server(sys.argv[2])
     elif len(sys.argv) == 3 and sys.argv[1] in ("--egress-guard", "--egress-routes") and sys.argv[2] in ("local", "foreign"):
         if os.geteuid() != 0:
             raise SystemExit("root required")
