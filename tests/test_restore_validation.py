@@ -47,6 +47,13 @@ def legacy_copy(tmp_path):
         conn.execute("INSERT INTO users (chat_id,status) VALUES (20,'revoked')")
         conn.execute("INSERT INTO devices (chat_id,name,ip,priv,pub,psk) VALUES (10,'original','10.8.1.2',?,?,?)", (client_private, client_public, psk))
         conn.execute("INSERT INTO route_overrides (key,title,extra_cidrs) VALUES ('custom','Custom','[\"8.8.8.8/32\"]')")
+        conn.execute("INSERT INTO broadcasts (id,kind,admin_id,status,options,scheduled_at) VALUES (1,'broadcast',1,'scheduled','{}',9999999999)")
+        conn.execute("INSERT INTO bc_items (bc_id,chat_id,message_id,kind) VALUES (1,1,123,'text')")
+        conn.execute("INSERT INTO bc_queue (bc_id,chat_id,status) VALUES (1,10,'pending')")
+        conn.execute("INSERT INTO conversations (chat_id,direction,summary) VALUES (10,'in','original message')")
+        conn.execute("INSERT INTO incidents (kind,started_at,old_ip) VALUES ('ip_blocked',1,'198.51.100.7')")
+        conn.execute("INSERT INTO incident_notified (incident_id,chat_id) VALUES (1,10)")
+        conn.execute("INSERT INTO block_checks (target,blocked,checked_at,details) VALUES ('198.51.100.7',1,1,'{}')")
         # A legacy archive has no node inventory. Data import must add its own.
         conn.execute("CREATE TRIGGER untrusted_restore_hook AFTER UPDATE ON users BEGIN DELETE FROM devices; END")
     files = {"bot.db": snapshot.read_bytes(), ".env": b"BOT_TOKEN=not-the-current-token\nHOST_DATA_DIR=/old/path\n",
@@ -71,7 +78,7 @@ def test_legacy_plan_and_trusted_schema_preserve_identity(legacy_copy):
     assert any("PostUp" in message for message in preview["warnings"])
     with trusted_database(directory / "bot.db") as trusted:
         original = sqlite3.connect(directory / "bot.db")
-        for table in ("users", "devices", "route_overrides"):
+        for table in ("users", "devices", "route_overrides", "conversations", "block_checks"):
             assert [tuple(row) for row in trusted.execute(f"SELECT * FROM {table}")] == original.execute(f"SELECT * FROM {table}").fetchall()
         assert not trusted.execute("SELECT 1 FROM sqlite_master WHERE name='untrusted_restore_hook'").fetchone()
         trusted.execute("UPDATE users SET name='safe' WHERE chat_id=10")
@@ -122,6 +129,10 @@ def test_full_restore_saves_previous_database_and_preserves_old_records(legacy_c
     assert target.execute("SELECT status FROM users WHERE chat_id=20").fetchone()[0] == "revoked"
     assert not target.execute("SELECT 1 FROM sqlite_master WHERE name='untrusted_restore_hook'").fetchone()
     assert inventory.endpoint(node_id, "exit")["address"] == "8.8.8.8"
+    assert target.execute("SELECT status FROM broadcasts WHERE id=1").fetchone()[0] == "draft"
+    assert target.execute("SELECT closed_at FROM incidents WHERE id=1").fetchone()[0] is not None
+    assert target.execute("SELECT summary FROM conversations").fetchone()[0] == "original message"
+    assert target.execute("SELECT blocked FROM block_checks").fetchone()[0] == 1
     snapshots = list(directory.parent.glob("before-restore-*.db"))
     assert len(snapshots) == 1 and snapshots[0].stat().st_mode & 0o777 == 0o600
     with sqlite3.connect(snapshots[0]) as previous:

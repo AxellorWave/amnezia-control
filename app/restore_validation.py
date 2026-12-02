@@ -11,6 +11,7 @@ import re
 import sqlite3
 import stat
 import tempfile
+import time
 import uuid
 
 from cryptography import x509
@@ -21,7 +22,8 @@ from . import backup
 
 
 DATA_TABLES = ("users", "devices", "protocols", "sub_devices", "limit_notices", "traffic",
-               "route_overrides", "route_prefs")
+               "route_overrides", "route_prefs", "broadcasts", "bc_items", "bc_queue", "conversations",
+               "incidents", "incident_notified", "block_checks")
 MACHINE_FIELDS = {"PreUp", "PostUp", "PreDown", "PostDown", "DNS", "Table", "SaveConfig", "FwMark"}
 AWG_FIELDS = {"PrivateKey", "Address", "ListenPort", "MTU", "Jc", "Jmin", "Jmax", "S1", "S2", "S3", "S4",
               "H1", "H2", "H3", "H4", "HeaderProtectionKey", "ContentPaddingAddition", "RekeyAfterTime",
@@ -355,7 +357,7 @@ def trusted_database(snapshot):
                                         source.execute(f'SELECT {names} FROM "{name}"'))
             if source.execute("SELECT 1 FROM sqlite_master WHERE name='sqlite_sequence'").fetchone():
                 for name, sequence in source.execute("SELECT name,seq FROM sqlite_sequence"):
-                    if name in ("devices", "sub_devices"):
+                    if name in DATA_TABLES:
                         if type(sequence) is not int or not 0 <= sequence < 2 ** 63:
                             _fail()
                         destination.execute("UPDATE sqlite_sequence SET seq=MAX(seq,?) WHERE name=?", (sequence, name))
@@ -396,8 +398,13 @@ def apply_legacy_data(prepared, destination):
             destination.executemany(f'INSERT INTO "{name}" ({names}) VALUES ({placeholders})',
                                     prepared.execute(f'SELECT {names} FROM "{name}"'))
         for name, sequence in prepared.execute("SELECT name,seq FROM sqlite_sequence"):
-            if name in ("devices", "sub_devices"):
+            if name in DATA_TABLES:
                 destination.execute("UPDATE sqlite_sequence SET seq=MAX(seq,?) WHERE name=?", (sequence, name))
+        # Restoring data is not authorization to send an archived broadcast or to
+        # reopen a previous server's incident on a different node.
+        destination.execute("""UPDATE broadcasts SET status='draft',scheduled_at=NULL,
+            progress_chat=NULL,progress_msg=NULL WHERE status IN ('sending','scheduled')""")
+        destination.execute("UPDATE incidents SET closed_at=? WHERE closed_at IS NULL", (time.time(),))
 
 
 def _inspect_restore(directory, *, kind=None):
@@ -456,5 +463,6 @@ def _inspect_restore(directory, *, kind=None):
                 if user["uuid"]:
                     uuid.UUID(user["uuid"])
         warnings.append(".env не применяется автоматически; текущие BOT_TOKEN, ADMIN_IDS и пути сервера сохраняются")
+        warnings.append("Незавершённые рассылки станут черновиками; открытые инциденты старого узла будут закрыты с сохранением истории")
     digest = hashlib.sha256(json.dumps(manifest, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     return {"version": 1, "confirmation": digest, "protocols": identities, "ports": sorted(ports), "warnings": warnings}
