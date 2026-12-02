@@ -16,7 +16,7 @@ async def cb_routes(cb: CallbackQuery):
     if not cb.from_user or not has_access(cb.from_user.id):
         return await cb.answer("Доступ не выдан", show_alert=True)
     if is_admin(cb.from_user.id) and cb.message and cb.message.chat.type == "private":
-        from .routes_admin import home_view
+        from .server_policy import home_view
         await show(cb, *home_view())
     else:
         await show(cb, *routing_notice())

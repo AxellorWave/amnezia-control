@@ -139,7 +139,8 @@ def delete_confirm_view(key: str) -> tuple[str, InlineKeyboardMarkup]:
 @admin_only
 async def cb_ra_home(cb: CallbackQuery, state: FSMContext):
     await state.clear()
-    await show(cb, *home_view())
+    from .server_policy import home_view as server_home
+    await show(cb, *(await asyncio.to_thread(server_home)))
     await cb.answer()
 
 

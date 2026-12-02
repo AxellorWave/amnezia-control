@@ -94,6 +94,9 @@ def servers_view():
         title = "🇷🇺 Россия · вход VPN" if nodes else "Основной сервер · вход VPN"
         text = f"<h2>{em('server')} Серверы</h2><h3>{title}</h3>"
         text += kv([("Telegram-бот", f"{em('online')} на связи"), *protocols])
+        ingress = store.conn.execute("SELECT address FROM ssh_hosts WHERE node_id='local'").fetchone()
+        if ingress:
+            text += f"<p>Вход VPN и прямой выход: <code>{esc(ingress[0])}</code></p>"
         if not protocols:
             text += "<p>VPN-протоколы ещё не установлены.</p>"
         rows = [[btn("Протоколы", "proto", icon="protocols")]]
@@ -138,8 +141,10 @@ def _connection_summary(store, node_id):
             exit_state = "verified"
     reserve = "link_b" if active == "link_a" else "link_a"
     text = "<h3>🇩🇪 Германия · зарубежный выход</h3>"
-    text += kv([("Основной канал", _checked_label(paths.get(active), stamp)),
-                ("Резервный канал", _checked_label(paths.get(reserve), stamp)),
+    text += kv([("Активный канал " + active.upper().replace("_", "-"),
+                 f"<code>{esc(endpoints.get(active, 'не назначен'))}</code><br/>" + _checked_label(paths.get(active), stamp)),
+                ("Резервный канал " + reserve.upper().replace("_", "-"),
+                 f"<code>{esc(endpoints.get(reserve, 'не назначен'))}</code><br/>" + _checked_label(paths.get(reserve), stamp)),
                 ("Постоянный выход", _checked_label(True if exit_state == "verified" else False if exit_state == "mismatch" else None, stamp))])
     if endpoints.get("exit"):
         text += f"<p>Выходной IP: <code>{esc(endpoints['exit'])}</code></p>"
@@ -206,31 +211,27 @@ def technical_node_view(node_id, *, revoke=False):
         endpoints = store.conn.execute("SELECT role,address,state FROM node_endpoints WHERE node_id=? ORDER BY role", (node_id,)).fetchall()
         for endpoint in endpoints:
             role = {"exit": "EXIT (защищён)", "link_a": "LINK-A", "link_b": "LINK-B"}[endpoint["role"]]
-            status = {"candidate": "назначен, выход ещё не проверен", "ready": "готов", "failed": "не прошёл проверку"}[endpoint["state"]]
-            text += f"<p>{role}: <code>{esc(endpoint['address'])}</code> — {status}.</p>"
+            text += f"<p>{role}: <code>{esc(endpoint['address'])}</code>.</p>"
         local_service = store.conn.execute("SELECT state FROM node_services WHERE node_id='local'").fetchone()
-        if ready and local_service and local_service[0] == "ready" and len(endpoints) == 3:
-            rows.append([btn("Подготовить AWG-каналы", f"srv:links:{node_id}", icon="link")])
-            links = store.conn.execute("SELECT COUNT(*) FROM gateway_links WHERE node_id=? AND state IN ('configured','transport_verified')", (node_id,)).fetchone()[0]
-            if links == 2:
-                rows.append([btn("Telegram через EXIT", f"srv:egress:{node_id}", icon="link")])
         if revoke:
             text += "<p>Отозвать все служебные TLS-сертификаты этого узла? Отчёты будут отклоняться до нового подключения агента.</p>"
             rows.append([btn("Отозвать сертификаты", f"srv:revoke:{node_id}:{confirmation}", icon="revoke")])
         elif ready:
-            text += (f"<p>Контроллер: <code>{esc(url)}</code>.</p>"
-                     "<p>Установить или обновить агент? Через проверенный SSH будут переданы отдельный сертификат "
-                     "и фиксированная служба systemd. Агент отправляет только состояние адресов, без удалённых shell-команд.</p>"
-                     "<p>Готовность подтверждается реальным входящим TLS-отчётом. Это ещё не проверка VPN-канала или EXIT.</p>")
-            rows.append([btn("Подключить агент", f"srv:enroll:{node_id}:{confirmation}", icon="install")])
-            rows.append([btn("Отозвать доступ агента", f"srv:revask:{node_id}", icon="revoke")])
+            text += "<p>Служебное подключение настроено. Отчёты об IP поступают автоматически.</p>"
         else:
             text += "<p>Сначала подготовь служебный SSH-доступ и TLS-контроллер по docs/node-reporting.md.</p>"
         report = store.conn.execute("SELECT seen_at,condition FROM node_reports WHERE node_id=?", (node_id,)).fetchone()
         if report:
             from datetime import datetime, timezone
             stamp = datetime.fromtimestamp(report[0], timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-            text += f"<p>Последний отчёт: {stamp}.<br/>{esc(report[1])}</p>"
+            condition = json.loads(report[1])
+            missing = condition.get("missing", [])
+            new = condition.get("new", [])
+            description = "Все назначенные IP присутствуют. Новых адресов нет."
+            if missing or new:
+                description = ("Не обнаружены: " + ", ".join(missing) + ". " if missing else "")
+                description += ("Новые адреса: " + ", ".join(new) + "." if new else "")
+            text += f"<p>Последний отчёт: {stamp}.<br/>{esc(description)}</p>"
         rows.append([btn("Состояние сервера", f"srv:node:{node_id}", icon="back")])
         return text, kb(*rows)
     return _store_action(view)
