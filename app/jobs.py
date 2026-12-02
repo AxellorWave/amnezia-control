@@ -23,14 +23,14 @@ class LeaseLost(RuntimeError):
     """The worker must stop: it no longer owns this operation."""
 
 
-def migrate(conn: sqlite3.Connection):
+def _migrate_initial(conn: sqlite3.Connection):
     from .inventory import _transaction
 
     with _transaction(conn):
         conn.execute("""CREATE TABLE IF NOT EXISTS job_migrations (
             version INTEGER PRIMARY KEY, applied_at REAL NOT NULL)""")
         versions = {r[0] for r in conn.execute("SELECT version FROM job_migrations")}
-        if versions - {1}:
+        if versions - {1, 2}:
             raise RuntimeError("job schema is newer than this application")
         if 1 in versions:
             return
@@ -62,6 +62,18 @@ def migrate(conn: sqlite3.Connection):
             kind TEXT NOT NULL, step TEXT NOT NULL, progress INTEGER NOT NULL,
             created_at REAL NOT NULL)""")
         conn.execute("INSERT INTO job_migrations VALUES (1, ?)", (time.time(),))
+
+
+def migrate(conn: sqlite3.Connection):
+    from .inventory import _transaction
+
+    with _transaction(conn):
+        _migrate_initial(conn)
+        if conn.execute("SELECT 1 FROM job_migrations WHERE version=2").fetchone():
+            return
+        conn.execute("ALTER TABLE server_jobs ADD COLUMN fence INTEGER NOT NULL DEFAULT 0")
+        conn.execute("CREATE TABLE node_fences (node_id TEXT PRIMARY KEY REFERENCES nodes(id), value INTEGER NOT NULL)")
+        conn.execute("INSERT INTO job_migrations VALUES (2, ?)", (time.time(),))
 
 
 def _parameters(operation, parameters):
@@ -152,9 +164,13 @@ class JobStore:
                 ORDER BY queued.created_at, queued.rowid LIMIT 1""", (timestamp,)).fetchone()
             if not row:
                 return None
+            node_id = self.get(row["id"])["node_id"]
+            self.conn.execute("""INSERT INTO node_fences VALUES (?, 1) ON CONFLICT(node_id)
+                DO UPDATE SET value=value+1""", (node_id,))
+            fence = self.conn.execute("SELECT value FROM node_fences WHERE node_id=?", (node_id,)).fetchone()[0]
             self.conn.execute("""UPDATE server_jobs SET state='running', attempts=attempts+1,
-                lease_token=?, lease_until=?, updated_at=?, error_code=NULL WHERE id=?""",
-                (str(uuid.uuid4()), timestamp + lease_seconds, timestamp, row["id"]))
+                lease_token=?, lease_until=?, updated_at=?, error_code=NULL, fence=? WHERE id=?""",
+                (str(uuid.uuid4()), timestamp + lease_seconds, timestamp, fence, row["id"]))
             self._event(row["id"], "started", timestamp)
             return self.get(row["id"])
 

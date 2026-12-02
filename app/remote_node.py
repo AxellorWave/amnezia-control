@@ -1,0 +1,386 @@
+"""Standalone managed-node executor (Python standard library only).
+
+Transport is verified SSH. Inputs are structured operations, never shell text or
+host paths. The installed forced-command key can only enter this dispatcher.
+"""
+import base64
+import configparser
+import fcntl
+import hashlib
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+VERSION = 1
+IMAGE = "amneziavpn/amneziawg-go@sha256:e6ac67745f024e3e41a4897b8e72f090cd15c375e42c7e3e6f9c981e057edafd"
+SERVICE_USER = "amnezia-control"
+HELPER = "/opt/amnezia-control/node/helper.py"
+STATE = "/var/lib/amnezia-control/node"
+FORCED = f"sudo -n /usr/bin/python3 {HELPER} --stdio"
+START = ('set -euo pipefail; amneziawg-go {iface}; '
+         'awg-quick strip /etc/awg/{iface}.conf | awg setconf {iface} /dev/stdin; '
+         'ip address add {address} dev {iface}; ip link set mtu 1280 up dev {iface}; '
+         "trap 'ip link delete {iface}; exit' TERM INT; "
+         'while ip link show dev {iface} >/dev/null 2>&1; do sleep 5 & wait $!; done; exit 1')
+
+
+def start_command(interface, address):
+    if not re.fullmatch(r"ac-(?:link-[ab]|test)", interface):
+        raise NodeError("invalid_interface")
+    address = str(ipaddress.IPv4Interface(address))
+    return START.replace("{iface}", interface).replace("{address}", address)
+
+
+class NodeError(RuntimeError):
+    pass
+
+
+def canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+
+
+def digest(value):
+    return hashlib.sha256(value).hexdigest()
+
+
+def write_private(path, data, mode=0o600):
+    path = Path(path)
+    if path.is_symlink():
+        raise NodeError("unsafe_path")
+    path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
+            temp = out.name
+            os.fchmod(out.fileno(), mode)
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(temp, path)
+        fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    finally:
+        if temp and os.path.exists(temp):
+            os.unlink(temp)
+
+
+class Runner:
+    lock_fd = None
+
+    def run(self, argv, *, data=None, timeout=60, optional=False):
+        with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+            process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=out, stderr=err,
+                                       start_new_session=True,
+                                       pass_fds=(self.lock_fd,) if self.lock_fd is not None else ())
+            try:
+                process.communicate(data, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.communicate()
+                raise NodeError("command_timeout") from None
+            if process.returncode and not optional:
+                raise NodeError("command_failed")
+            out.seek(0)
+            result = out.read(1024 * 1024 + 1)
+            if len(result) > 1024 * 1024:
+                raise NodeError("output_limit")
+            return result.decode(errors="replace") if process.returncode == 0 else None
+
+
+def validate_config(text, role):
+    if not isinstance(text, str) or len(text) > 16384 or "\x00" in text:
+        raise NodeError("invalid_awg_config")
+    parser = configparser.ConfigParser(interpolation=None, strict=True)
+    parser.optionxform = str
+    try:
+        parser.read_string(text)
+        if parser.sections() != ["Interface", "Peer"]:
+            raise ValueError()
+        interface, peer = parser["Interface"], parser["Peer"]
+        allowed = {"PrivateKey", "Address", "ListenPort", "MTU", "FwMark", "Table", "Jc", "Jmin", "Jmax",
+                   "S1", "S2", "S3", "S4", "H1", "H2", "H3", "H4", "HeaderProtectionKey",
+                   "ContentPaddingAddition", "RekeyAfterTime", "RekeyTimeout", "RejectAfterTime",
+                   "KeepaliveTimeout", "MaxHandshakeAttempts", "RandomTrailers", "DisableCookies"}
+        if set(interface) - allowed or set(peer) - {"PublicKey", "PresharedKey", "AllowedIPs", "Endpoint", "PersistentKeepalive"}:
+            raise ValueError()
+        for value in (interface["PrivateKey"], interface["HeaderProtectionKey"], peer["PublicKey"], peer["PresharedKey"]):
+            if len(base64.b64decode(value, validate=True)) != 32:
+                raise ValueError()
+        address = ipaddress.ip_interface(interface["Address"])
+        if address.version != 4 or not address.ip.is_private or address.network.prefixlen != 30:
+            raise ValueError()
+        if interface["Table"] != "off" or not 1 <= int(interface["ListenPort"]) <= 65535:
+            raise ValueError()
+        if not 1200 <= int(interface["MTU"]) <= 1420:
+            raise ValueError()
+        for key in set(interface) - {"PrivateKey", "Address", "Table", "HeaderProtectionKey"}:
+            if not re.fullmatch(r"[0-9]+(?:-[0-9]+)?|on|off", interface[key]):
+                raise ValueError()
+        networks = [ipaddress.ip_network(n.strip()) for n in peer["AllowedIPs"].split(",")]
+        if not networks or any(n.version != 4 for n in networks):
+            raise ValueError()
+        if role == "foreign" and (len(networks) != 1 or networks[0].prefixlen != 32
+                                   or networks[0].network_address not in address.network):
+            raise ValueError()
+        if "Endpoint" in peer:
+            ip, port = peer["Endpoint"].rsplit(":", 1)
+            if not ipaddress.ip_address(ip).is_global or not 1 <= int(port) <= 65535:
+                raise ValueError()
+        if "PersistentKeepalive" in peer and not 0 <= int(peer["PersistentKeepalive"]) <= 120:
+            raise ValueError()
+        return {"port": int(interface["ListenPort"]), "address": str(address)}
+    except (ValueError, KeyError, configparser.Error):
+        raise NodeError("invalid_awg_config") from None
+
+
+class Node:
+    def __init__(self, *, prefix=Path("/"), runner=None, source=None):
+        self.prefix = Path(prefix)
+        self.runner = runner or Runner()
+        self.source = source
+        self.state = self.path(STATE)
+
+    def path(self, path):
+        target = self.prefix / path.lstrip("/")
+        if target.resolve() != target.absolute():
+            raise NodeError("unsafe_path")
+        return target
+
+    def probe(self):
+        os_info = {}
+        for line in self.path("/etc/os-release").read_text().splitlines():
+            key, _, value = line.partition("=")
+            if key in ("ID", "VERSION_ID"):
+                os_info[key] = value.strip('"')
+        arch = self.runner.run(["uname", "-m"]).strip()
+        docker = self.runner.run(["docker", "info", "--format", "{{json .ServerVersion}}"], optional=True) if shutil.which("docker") else None
+        return {"os": os_info, "architecture": arch, "docker": bool(docker),
+                "free_bytes": shutil.disk_usage(self.prefix).free,
+                "machine": digest(self.path("/etc/machine-id").read_bytes()), "version": VERSION}
+
+    def execute(self, request):
+        if (not isinstance(request, dict) or set(request) != {"version", "node_id", "operation_id", "fence", "operation", "payload"}
+                or request["version"] != VERSION or type(request["fence"]) is not int or request["fence"] < 1):
+            raise NodeError("invalid_request")
+        node_id, operation_id = str(uuid.UUID(request["node_id"])), str(uuid.UUID(request["operation_id"]))
+        if request["operation"] not in ("bootstrap", "configure_awg", "adopt_awg", "status"):
+            raise NodeError("unsupported_operation")
+        if not isinstance(request["payload"], dict):
+            raise NodeError("invalid_request")
+        self.state.mkdir(parents=True, mode=0o700, exist_ok=True)
+        if self.state.is_symlink() or self.state.stat().st_mode & 0o077 or self.state.stat().st_uid != os.geteuid():
+            raise NodeError("unsafe_state_directory")
+        fd = os.open(self.state / "operation.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            deadline = time.monotonic() + 5
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise NodeError("node_busy") from None
+                    time.sleep(0.1)
+            self.runner.lock_fd = fd
+            return self._locked(request, node_id, operation_id)
+        finally:
+            self.runner.lock_fd = None
+            os.close(fd)
+
+    def _locked(self, request, node_id, operation_id):
+        journal_path = self.state / "journal.db"
+        if journal_path.is_symlink():
+            raise NodeError("unsafe_path")
+        with sqlite3.connect(journal_path) as db:
+            os.chmod(journal_path, 0o600)
+            db.execute("CREATE TABLE IF NOT EXISTS owner (node_id TEXT PRIMARY KEY, fence INTEGER NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS operations (id TEXT PRIMARY KEY, hash TEXT NOT NULL, state TEXT NOT NULL, result TEXT)")
+            owner = db.execute("SELECT node_id, fence FROM owner").fetchone()
+            if owner and owner[0] != node_id:
+                raise NodeError("node_identity_mismatch")
+            if not owner:
+                if request["operation"] != "bootstrap":
+                    raise NodeError("bootstrap_required")
+                db.execute("INSERT INTO owner VALUES (?, 0)", (node_id,))
+                owner = (node_id, 0)
+            if request["operation"] == "status":
+                if request["payload"]:
+                    raise NodeError("invalid_request")
+                return {"version": VERSION, "node_id": node_id, "fence": owner[1]}
+            payload_hash = digest(canonical({"operation": request["operation"], "payload": request["payload"]}))
+            previous = db.execute("SELECT hash, state, result FROM operations WHERE id=?", (operation_id,)).fetchone()
+            if previous and previous[0] != payload_hash:
+                raise NodeError("operation_identity_mismatch")
+            if previous and previous[1] == "done":
+                return json.loads(previous[2])
+            if request["fence"] <= owner[1]:
+                raise NodeError("stale_operation")
+            db.execute("UPDATE owner SET fence=?", (request["fence"],))
+            db.execute("INSERT OR IGNORE INTO operations VALUES (?, ?, 'running', NULL)", (operation_id, payload_hash))
+            db.commit()  # Persist intent/fencing before external changes.
+            operation = request["operation"]
+            if operation == "bootstrap":
+                result = self.bootstrap(node_id, request["payload"])
+            elif operation in ("configure_awg", "adopt_awg"):
+                result = self.configure_awg(node_id, request["payload"], adopt=operation == "adopt_awg")
+            else:
+                if request["payload"]:
+                    raise NodeError("invalid_request")
+                result = {"version": VERSION, "node_id": node_id}
+            db.execute("UPDATE operations SET state='done', result=? WHERE id=?", (json.dumps(result), operation_id))
+            return result
+
+    def bootstrap(self, node_id, payload):
+        if set(payload) != {"public_key", "machine", "install_packages"} or type(payload["install_packages"]) is not bool:
+            raise NodeError("invalid_bootstrap")
+        key = payload["public_key"]
+        if not isinstance(key, str) or not re.fullmatch(r"ssh-ed25519 [A-Za-z0-9+/=]+", key):
+            raise NodeError("invalid_service_key")
+        blob = base64.b64decode(key.split()[1], validate=True)
+        if len(blob) != 51 or blob[:19] != b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20":
+            raise NodeError("invalid_service_key")
+        probe = self.probe()
+        if probe["machine"] != payload["machine"]:
+            raise NodeError("machine_changed")
+        if probe["architecture"] != "x86_64" or probe["os"].get("ID") not in ("debian", "ubuntu"):
+            raise NodeError("unsupported_platform")
+        minimum = {"debian": 12, "ubuntu": 22}[probe["os"]["ID"]]
+        if int(probe["os"].get("VERSION_ID", "0").split(".")[0]) < minimum or probe["free_bytes"] < 1024 ** 3:
+            raise NodeError("platform_requirements")
+        missing = [package for command, package in (("docker", "docker.io"), ("sudo", "sudo"), ("ip", "iproute2"), ("nft", "nftables"))
+                   if not shutil.which(command)]
+        if missing and not payload["install_packages"]:
+            raise NodeError("packages_not_approved")
+        if missing:
+            self.runner.run(["apt-get", "update"], timeout=300)
+            self.runner.run(["apt-get", "install", "-y", "--no-install-recommends", "--no-upgrade", *missing], timeout=900)
+        self.runner.run(["docker", "info", "--format", "{{json .ServerVersion}}"])
+        source = self.source if self.source is not None else Path(__file__).read_bytes()
+        if isinstance(source, str):
+            source = source.encode()
+        helper = self.path(HELPER)
+        if helper.exists() and helper.read_bytes() != source:
+            write_private(self.state / "backups" / (digest(helper.read_bytes()) + ".py"), helper.read_bytes())
+        write_private(helper, source, 0o755)
+        account = self.runner.run(["getent", "passwd", SERVICE_USER], optional=True)
+        home = "/var/lib/amnezia-control/service"
+        if account:
+            fields = account.strip().split(":")
+            if len(fields) != 7 or fields[5] != home or fields[6] != "/bin/sh":
+                raise NodeError("service_account_conflict")
+        else:
+            self.runner.run(["useradd", "--system", "--home-dir", home, "--shell", "/bin/sh", SERVICE_USER])
+        home_path = self.path(home)
+        home_path.mkdir(parents=True, mode=0o755, exist_ok=True)
+        os.chmod(home_path, 0o755)
+        ssh_dir = home_path / ".ssh"
+        ssh_dir.mkdir(mode=0o755, exist_ok=True)
+        if (ssh_dir.resolve() != ssh_dir.absolute() or home_path.stat().st_uid != os.geteuid()
+                or ssh_dir.stat().st_uid != os.geteuid()):
+            raise NodeError("service_home_conflict")
+        auth = ssh_dir / "authorized_keys"
+        line = f'restrict,command="{FORCED}" {key}\n'.encode()
+        # A previous managed key is retained during enrollment/rotation.
+        old = auth.read_bytes() if auth.exists() else b""
+        if any(not entry.startswith(f'restrict,command="{FORCED}" ssh-ed25519 '.encode()) for entry in old.splitlines()):
+            raise NodeError("service_authorized_keys_conflict")
+        if line.strip() not in old.splitlines():
+            write_private(auth, old + line, 0o644)
+        sudoers = self.path("/etc/sudoers.d/amnezia-control")
+        rule = f"{SERVICE_USER} ALL=(root) NOPASSWD: /usr/bin/python3 {HELPER} --stdio\n".encode()
+        if sudoers.exists() and sudoers.read_bytes() != rule:
+            raise NodeError("sudoers_conflict")
+        candidate = self.state / "sudoers.candidate"
+        write_private(candidate, rule, 0o440)
+        self.runner.run(["visudo", "-cf", str(candidate)])
+        write_private(sudoers, rule, 0o440)
+        return {"version": VERSION, "node_id": node_id, "service_user": SERVICE_USER,
+                "helper_hash": digest(source), "packages_installed": missing}
+
+    def configure_awg(self, node_id, payload, *, adopt=False):
+        if set(payload) != {"role", "config"} or payload["role"] not in ("link_a", "link_b"):
+            raise NodeError("invalid_link")
+        role = payload["role"]
+        settings = validate_config(payload["config"], "foreign")
+        name = "ac-" + role.replace("_", "-")
+        config = self.state / "links" / (name + ".conf")
+        checksum = digest(payload["config"].encode())
+        raw = self.runner.run(["docker", "inspect", "--type", "container", name], optional=True)
+        existing = json.loads(raw)[0] if raw else None
+        if existing:
+            labels = existing.get("Config", {}).get("Labels", {})
+            if labels.get("amnezia-control.node") != node_id or labels.get("amnezia-control.role") != role:
+                raise NodeError("foreign_container_conflict")
+            if labels.get("amnezia-control.config") != checksum or not config.is_file() or digest(config.read_bytes()) != checksum:
+                raise NodeError("existing_link_config_mismatch")
+            # Keep a private local adoption snapshot before recording ownership.
+            write_private(self.state / "backups" / (name + "-" + checksum + ".conf"), config.read_bytes())
+        elif adopt:
+            raise NodeError("compatible_link_not_found")
+        else:
+            if self.runner.run(["ip", "link", "show", "dev", name], optional=True) is not None:
+                raise NodeError("foreign_interface_conflict")
+            if config.exists() and digest(config.read_bytes()) != checksum:
+                raise NodeError("existing_link_config_mismatch")
+            self.runner.run(["docker", "pull", IMAGE], timeout=900)
+            write_private(config, payload["config"].encode())
+            # Host interfaces are deliberately limited to two owned service names.
+            self.runner.run(["docker", "run", "-d", "--name", name, "--network", "host",
+                "--cap-add", "NET_ADMIN", "--device", "/dev/net/tun", "--restart", "unless-stopped",
+                "--label", "amnezia-control.node=" + node_id, "--label", "amnezia-control.role=" + role,
+                "--label", "amnezia-control.config=" + checksum,
+                "-v", str(config) + ":/etc/awg/" + name + ".conf:ro",
+                "--entrypoint", "/bin/bash", IMAGE, "-ec", start_command(name, settings["address"])])
+        if existing and not existing.get("State", {}).get("Running"):
+            self.runner.run(["docker", "start", name])
+        for _ in range(10):
+            public = self.runner.run(["docker", "exec", name, "awg", "show", name, "public-key"], optional=True)
+            if public and len(base64.b64decode(public.strip(), validate=True)) == 32:
+                private = next(line.split("=", 1)[1].strip() for line in payload["config"].splitlines()
+                               if line.startswith("PrivateKey"))
+                expected = self.runner.run(["docker", "exec", name, "awg", "pubkey"], data=(private + "\n").encode())
+                if public.strip() != expected.strip():
+                    raise NodeError("interface_identity_mismatch")
+                return {"role": role, "interface": name, "config_hash": checksum,
+                        "state": "configured_unverified", "public_key": public.strip()}
+            time.sleep(1)
+        raise NodeError("link_start_failed")
+
+
+def main():
+    try:
+        # sudo may consume the first password line, or leave it when credentials
+        # are cached. The final JSON line is the only command frame in either case.
+        raw = sys.stdin.buffer.read(128 * 1024 + 1)
+        if len(raw) > 128 * 1024:
+            raise NodeError("request_too_large")
+        request = json.loads(raw.splitlines()[-1])
+        node = Node(source=globals().get("__managed_source__"))
+        if request.get("operation") == "probe":
+            result = node.probe()
+        else:
+            if os.geteuid() != 0:
+                raise NodeError("root_required")
+            result = node.execute(request)
+        print(json.dumps({"ok": True, "result": result}))
+    except Exception as error:
+        code = str(error) if isinstance(error, NodeError) else "node_operation_failed"
+        print(json.dumps({"ok": False, "error": code}))
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()
