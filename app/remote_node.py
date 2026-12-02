@@ -7,6 +7,7 @@ import base64
 import configparser
 import fcntl
 import hashlib
+import http.client
 import ipaddress
 import json
 import os
@@ -21,12 +22,11 @@ import tempfile
 import time
 import uuid
 import ssl
-import urllib.request
-import urllib.error
 import urllib.parse
 import pwd
 
 VERSION = 1
+REPORT_SOURCE_CAPABILITY = "report-sources-v1"
 IMAGE = "amneziavpn/amneziawg-go@sha256:e6ac67745f024e3e41a4897b8e72f090cd15c375e42c7e3e6f9c981e057edafd"
 SERVICE_USER = "amnezia-control"
 HELPER = "/opt/amnezia-control/node/helper.py"
@@ -238,7 +238,8 @@ class Node:
             if request["operation"] == "status":
                 if request["payload"]:
                     raise NodeError("invalid_request")
-                return {"version": VERSION, "node_id": node_id, "fence": owner[1]}
+                return {"version": VERSION, "node_id": node_id, "fence": owner[1],
+                        "capabilities": [REPORT_SOURCE_CAPABILITY]}
             payload_hash = digest(canonical({"operation": request["operation"], "payload": request["payload"]}))
             previous = db.execute("SELECT hash, state, result FROM operations WHERE id=?", (operation_id,)).fetchone()
             if previous and previous[0] != payload_hash:
@@ -390,9 +391,15 @@ class Node:
         raise NodeError("link_start_failed")
 
     def configure_agent(self, node_id, payload):
-        fields = {"url", "private_key", "certificate", "ca_certificate", "key_password"}
+        fields = {"url", "private_key", "certificate", "ca_certificate", "key_password", "protected_exit"}
         if set(payload) != fields or not all(isinstance(v, str) and 0 < len(v) < 32768 for v in payload.values()):
             raise NodeError("invalid_agent_config")
+        try:
+            exit_address = ipaddress.IPv4Address(payload["protected_exit"])
+            if not exit_address.is_global or exit_address.is_multicast:
+                raise ValueError()
+        except ValueError:
+            raise NodeError("invalid_protected_exit") from None
         parsed = urllib.parse.urlsplit(payload["url"])
         if (parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password
                 or parsed.path not in ("", "/") or parsed.query or parsed.fragment):
@@ -428,7 +435,8 @@ class Node:
         os.chown(directory, account.pw_uid, account.pw_gid, follow_symlinks=False)
         files = {"agent.key": payload["private_key"], "agent.crt": payload["certificate"],
                  "ca.crt": payload["ca_certificate"],
-                 "config.json": json.dumps({"node_id": node_id, "url": payload["url"], "version": VERSION})}
+                 "config.json": json.dumps({"node_id": node_id, "url": payload["url"], "version": VERSION,
+                                            "protected_exit": payload["protected_exit"]})}
         for name, value in files.items():
             write_private(directory / name, value.encode())
             os.chown(directory / name, account.pw_uid, account.pw_gid, follow_symlinks=False)
@@ -474,28 +482,52 @@ def agent_report(directory=Path("/var/lib/amnezia-control/agent"), *, password_f
     context.load_cert_chain(str(directory / "agent.crt"), str(directory / "agent.key"), password=password_file.read_bytes())
     body = {"version": VERSION, "node_id": node_id, "sequence": sequence,
             "addresses": sorted(set(addresses)), "source": "interfaces"}
-    request = urllib.request.Request(config["url"].rstrip("/") + "/node/report", data=canonical(body),
-                                     headers={"Content-Type": "application/json"}, method="POST")
-    class NoRedirect(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self, *args, **kwargs):
-            return None
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=context), NoRedirect())
-    try:
-        with opener.open(request, timeout=10) as response:
-            result = json.loads(response.read(16385))
-            if result.get("accepted") is not True or result.get("sequence") != sequence:
-                raise NodeError("report_not_accepted")
-    except urllib.error.HTTPError as error:
+    endpoint = urllib.parse.urlsplit(config["url"])
+    if endpoint.scheme != "https" or not endpoint.hostname or endpoint.username or endpoint.password or endpoint.path not in ("", "/") or endpoint.query or endpoint.fragment:
+        raise NodeError("invalid_controller_url")
+    protected_exit = config.get("protected_exit")
+    if protected_exit is None:
+        # Older enrollment files keep their previous behavior until re-enrolled.
+        # They must not be presented as having verified source independence.
+        sources = [None]
+    else:
+        sources = sorted({str(ipaddress.IPv4Address(value)) for value in addresses
+                          if str(ipaddress.IPv4Address(value)) != protected_exit})
+        if not sources:
+            raise NodeError("no_reporting_link_address")
+        preferred_path = directory / "source-address"
+        preferred = preferred_path.read_text() if preferred_path.exists() else None
+        if preferred in sources:
+            sources.remove(preferred)
+            sources.insert(0, preferred)
+    for source in sources:
+        connection = None
         try:
-            if error.code == 409:
-                result = json.loads(error.read(16385))
+            connection = http.client.HTTPSConnection(endpoint.hostname, endpoint.port or 443, timeout=10,
+                context=context, source_address=(source, 0) if source else None)
+            # Direct HTTPS has no ambient proxy and never follows a redirect.
+            connection.request("POST", "/node/report", body=canonical(body), headers={"Content-Type": "application/json"})
+            response = connection.getresponse()
+            raw = response.read(16385)
+            if len(raw) > 16384:
+                raise NodeError("report_response_too_large")
+            result = json.loads(raw)
+            if response.status == 409:
                 value = result.get("next_sequence")
                 if type(value) is int and sequence < value < 2 ** 62:
                     write_private(sequence_file, str(value-1).encode())
+                raise NodeError("report_sequence_recovered")
+            if response.status != 200 or result.get("accepted") is not True or result.get("sequence") != sequence:
+                raise NodeError("report_not_accepted")
+            if source is not None:
+                write_private(directory / "source-address", source.encode())
+            return result
+        except (OSError, http.client.HTTPException):
+            continue  # Retry the same authenticated frame on another local LINK.
         finally:
-            error.close()
-        raise NodeError("report_unavailable") from None
-    return result
+            if connection is not None:
+                connection.close()
+    raise NodeError("report_unavailable")
 
 
 def agent_loop():

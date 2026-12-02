@@ -20,7 +20,7 @@ from ..server_inventory import (approval_details, approve_inventory, configured_
 from ..ssh import SSHUnavailable, Target
 from ..ui import btn, esc, kb, show
 from ..vault import SecretUnavailable
-from ..node_setup import enqueue_setup, preview_details, approve_setup
+from ..node_setup import enqueue_setup, preview_details, approve_setup, SetupError
 from ..node_agent_setup import enqueue_agent, revoke_agent, migrate as migrate_agent
 
 
@@ -172,6 +172,8 @@ async def cb_agent(cb):
                                  request_id=str(uuid.uuid5(uuid.UUID(node_id), "agent:" + confirmation)))
         job_id = await asyncio.to_thread(_store_action, apply)
         await show(cb, *(await asyncio.to_thread(job_view, job_id) if job_id else await asyncio.to_thread(node_view, node_id)))
+    except SetupError:
+        return await cb.answer("Обнови исполнитель узла через SSH-мастер с проверкой плана, затем повтори подключение агента.", show_alert=True)
     except (ValueError, SecretUnavailable):
         return await cb.answer("План изменился или контроллер не готов. Обнови карточку узла.", show_alert=True)
     await cb.answer()
@@ -180,6 +182,7 @@ async def cb_agent(cb):
 STATE_NAMES = {"queued": "в очереди", "running": "выполняется", "waiting": "ждёт подтверждения",
                "succeeded": "готово", "failed": "ошибка", "cancelled": "отменена"}
 ERROR_NAMES = {
+    "node_update_required": "Версия исполнителя узла требует обновления через SSH-мастер и новый предпросмотр плана.",
     "agent_connection_unverified": "Исходящая TLS-связь агента не подтверждена. Проверь адрес контроллера, сертификаты и доступность TCP-порта управления (по умолчанию 18443).",
     "unsupported_platform": "Платформа не поддерживается установщиком. Нужен Debian 12+ или Ubuntu 22+ на amd64.",
     "root_privileges_required": "Не удалось получить root для установщика. Проверь права sudo именно на Python-исполнитель.",

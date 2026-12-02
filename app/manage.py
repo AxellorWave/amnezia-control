@@ -11,7 +11,7 @@ from .jobs import JobStore
 from .server_inventory import (approval_details, approve_inventory, configured_vault,
                                 enqueue_inventory)
 from .vault import SecretUnavailable, SecretVault, _read_private, create_key
-from .node_setup import enqueue_setup, preview_details, approve_setup
+from .node_setup import enqueue_setup, preview_details, approve_setup, SetupError
 from .node_pki import initialize_controller
 from .node_agent_setup import enqueue_agent, revoke_agent, migrate as migrate_agent
 
@@ -126,6 +126,8 @@ def main():
                 print("Host key approved; inventory queued.")
         finally:
             store.close()
+    except SetupError:
+        parser.exit(1, "Update the node executor through an approved SSH setup plan before agent enrollment.\n")
     except Exception:
         # Never pass key parsing errors or secret input into argparse/log output.
         parser.exit(1, "Operation failed. Check configuration, permissions and identifiers. No secrets are printed.\n")

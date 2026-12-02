@@ -111,6 +111,51 @@ def test_offline_notifications_retry_only_undelivered_admins(reporting):
     asyncio.run(scenario())
 
 
+def test_reporting_retries_other_local_source_and_never_uses_exit(reporting, tmp_path, monkeypatch):
+    _, node, identity, _, _, _, _ = reporting
+    directory = tmp_path / "bound-agent"
+    directory.mkdir(mode=0o700)
+    for name, value in (("agent.key", identity["private_key"]), ("agent.crt", identity["certificate"]), ("ca.crt", identity["ca_certificate"])):
+        write_private(directory / name, value.encode())
+    password = tmp_path / "bound-agent-password"
+    write_private(password, identity["key_password"].encode())
+    write_private(directory / "config.json", json.dumps({"node_id": node, "url": "https://127.0.0.1:18443", "protected_exit": "8.8.8.8"}).encode())
+    attempted, closed = [], []
+    unavailable = {"1.0.0.1"}
+
+    class Connection:
+        def __init__(self, host, port, *, context, source_address, timeout):
+            assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname
+            assert timeout == 10
+            self.source = source_address[0]
+            attempted.append(self.source)
+        def request(self, method, path, *, body, headers):
+            assert method == "POST" and path == "/node/report"
+            if self.source in unavailable:
+                raise OSError("simulated source-specific path failure")
+            self.body = json.loads(body)
+        def getresponse(self):
+            return SimpleNamespace(status=200, read=lambda size: json.dumps({"accepted": True, "sequence": self.body["sequence"]}).encode())
+        def close(self):
+            closed.append(self.source)
+    monkeypatch.setattr("app.remote_node.http.client.HTTPSConnection", Connection)
+    addresses = ["8.8.8.8", "1.1.1.1", "1.0.0.1"]
+    assert agent_report(directory, password_file=password, addresses=addresses)["sequence"] == 1
+    assert attempted == ["1.0.0.1", "1.1.1.1"]
+    assert closed == attempted
+    assert (directory / "source-address").read_text() == "1.1.1.1"
+    assert agent_report(directory, password_file=password, addresses=addresses)["sequence"] == 2
+    assert attempted[-1] == "1.1.1.1"
+    unavailable.add("1.1.1.1")
+    with pytest.raises(NodeError, match="report_unavailable"):
+        agent_report(directory, password_file=password, addresses=addresses)
+    assert set(attempted) == {"1.0.0.1", "1.1.1.1"}
+    count = len(attempted)
+    with pytest.raises(NodeError, match="no_reporting_link_address"):
+        agent_report(directory, password_file=password, addresses=["8.8.8.8"])
+    assert len(attempted) == count
+
+
 def test_agent_installer_validates_before_replacing_live_files(reporting, tmp_path, monkeypatch):
     _, node_id, identity, _, _, _, _ = reporting
     commands = []
@@ -120,7 +165,7 @@ def test_agent_installer_validates_before_replacing_live_files(reporting, tmp_pa
     executor.state.mkdir(parents=True)
     executor.path("/run/systemd/system").mkdir(parents=True)
     monkeypatch.setattr("app.remote_node.pwd.getpwnam", lambda name: SimpleNamespace(pw_uid=os.geteuid(), pw_gid=os.getegid()))
-    payload = dict(identity, url="https://127.0.0.1:18443")
+    payload = dict(identity, url="https://127.0.0.1:18443", protected_exit="8.8.8.8")
     assert executor.configure_agent(node_id, payload)["agent"] == "started_unverified"
     agent_key = executor.path("/var/lib/amnezia-control/agent/agent.key")
     original = agent_key.read_bytes()
@@ -158,7 +203,9 @@ def test_enrollment_deduplicates_and_revocation_cancels_pending_job(reporting, t
         trust.approve(node, fingerprint, expected_revision=1)
         reference = str(uuid.uuid4())
         with store.conn:
-            store.conn.execute("INSERT INTO node_services VALUES (?,?,'ready','hash',0)", (node, reference))
+            helper_hash = hashlib.sha256((Path(__file__).parents[1] / "app/remote_node.py").read_bytes()).hexdigest()
+            store.conn.execute("INSERT INTO node_services VALUES (?,?,'ready',?,0)", (node, reference, helper_hash))
+        Inventory(store.conn).assign_endpoint(node, "exit", "8.8.8.8", reason="test reporting")
         request = str(uuid.uuid4())
         job = enqueue_agent(store, vault, node, "https://127.0.0.1:18443", request_id=request)
         assert enqueue_agent(store, vault, node, "https://127.0.0.1:18443", request_id=request) == job
@@ -171,6 +218,51 @@ def test_enrollment_deduplicates_and_revocation_cancels_pending_job(reporting, t
             store.conn.execute("INSERT INTO node_agent_migrations VALUES (999,0)")
         with pytest.raises(RuntimeError, match="newer"):
             migrate_agent(store.conn)
+    finally:
+        store.close()
+
+
+def test_older_executor_is_rejected_before_agent_mutation(reporting, tmp_path, monkeypatch):
+    import uuid
+    import asyncssh
+    from contextlib import asynccontextmanager
+    from app.jobs import JobStore
+    from app.node_setup import migrate as migrate_setup
+    from app import node_agent_setup as setup
+    from app.ssh import HostTrust, Target, migrate as migrate_ssh
+    conn, node, _, old_certificate, _, _, vault = reporting
+    accept_report(conn, old_certificate, body(node))
+    path = tmp_path / "old-executor.db"
+    with sqlite3.connect(path) as destination:
+        conn.backup(destination)
+    store = JobStore(path)
+    try:
+        migrate_setup(store.conn)
+        migrate_ssh(store.conn)
+        trust = HostTrust(store.conn)
+        trust.configure(node, Target("127.0.0.1", 22, "root"))
+        fingerprint = trust.observe(node, asyncssh.generate_private_key("ssh-ed25519"), expected_revision=1)
+        trust.approve(node, fingerprint, expected_revision=1)
+        reference = vault.put(node, "ssh_service", {"private_key": asyncssh.generate_private_key("ssh-ed25519").export_private_key().decode()}, ttl=None)
+        with store.conn:
+            store.conn.execute("INSERT INTO node_services VALUES (?,?,'ready','older-helper',0)", (node, reference))
+        Inventory(store.conn).assign_endpoint(node, "exit", "8.8.8.8", reason="test reporting")
+        job_id = setup.enqueue_agent(store, vault, node, "https://127.0.0.1:18443", request_id=str(uuid.uuid4()))
+        commands = []
+        @asynccontextmanager
+        async def connect(*args):
+            yield object()
+        async def rpc(connection, request, **kwargs):
+            commands.append(request["operation"])
+            return {"version": 1, "node_id": node, "fence": 0}
+        monkeypatch.setattr(setup, "connect", connect)
+        monkeypatch.setattr(setup, "remote_call", rpc)
+        job = store.claim()
+        setup.agent_handler(vault_factory=lambda: vault)(store, job)
+        assert commands == ["status"]
+        assert store.get(job_id)["error_code"] == "node_update_required"
+        assert store.get(job_id)["state"] == "failed"
+        assert store.conn.execute("SELECT COUNT(*) FROM node_certificates WHERE state='active'").fetchone()[0] == 1
     finally:
         store.close()
 
