@@ -9,8 +9,23 @@ from .config import DB_PATH
 db = sqlite3.connect(DB_PATH, check_same_thread=False)
 db.row_factory = sqlite3.Row
 
+ROUTE_SCHEMAS = (
+    """CREATE TABLE IF NOT EXISTS route_overrides (key TEXT PRIMARY KEY,
+        custom INTEGER NOT NULL DEFAULT 0, title TEXT, topic TEXT,
+        extra_domains TEXT NOT NULL DEFAULT '[]', extra_cidrs TEXT NOT NULL DEFAULT '[]',
+        excluded_domains TEXT NOT NULL DEFAULT '[]', excluded_cidrs TEXT NOT NULL DEFAULT '[]',
+        hidden INTEGER NOT NULL DEFAULT 0)""",
+    """CREATE TABLE IF NOT EXISTS route_prefs (chat_id INTEGER PRIMARY KEY,
+        mode TEXT NOT NULL DEFAULT 'include', services TEXT NOT NULL DEFAULT '[]', updated TEXT)""",
+)
 
-def init_db():
+
+def init_db(connection=None):
+    """Initialize a supplied staging connection without touching the live DB."""
+    _initialize(db if connection is None else connection)
+
+
+def _initialize(db):
     cols = [r[1] for r in db.execute("PRAGMA table_info(users)")]
     db.execute("""CREATE TABLE IF NOT EXISTS devices (
         id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER, name TEXT,
@@ -66,6 +81,8 @@ def init_db():
     # last_seen — когда человек последний раз был в сети именно в этом протоколе
     if "last_seen" not in [r[1] for r in db.execute("PRAGMA table_info(traffic)")]:
         db.execute("ALTER TABLE traffic ADD COLUMN last_seen TEXT")
+    for sql in ROUTE_SCHEMAS:
+        db.execute(sql)
     from .inventory import migrate
     migrate(db)
     from .jobs import migrate as migrate_jobs

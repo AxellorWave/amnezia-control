@@ -3,6 +3,7 @@ import argparse
 import getpass
 import json
 import os
+import tempfile
 import uuid
 from pathlib import Path
 
@@ -44,6 +45,8 @@ def main():
     agent.add_argument("--controller-url", required=True)
     revoke = commands.add_parser("revoke-agent")
     revoke.add_argument("node_id")
+    inspect_backup = commands.add_parser("inspect-backup", help="validate a legacy archive without applying it or printing secrets")
+    inspect_backup.add_argument("archive")
     args = parser.parse_args()
     try:
         if args.command == "init-vault":
@@ -63,7 +66,13 @@ def main():
             parser.error("initialize the bot database first")
         store = JobStore(path)
         try:
-            if args.command == "init-controller":
+            if args.command == "inspect-backup":
+                from .backup import safe_extract
+                from .restore_validation import inspect_restore
+                with tempfile.TemporaryDirectory(prefix="amnezia-restore-check-") as temporary:
+                    safe_extract(args.archive, temporary)
+                    print(json.dumps(inspect_restore(temporary), ensure_ascii=False))
+            elif args.command == "init-controller":
                 initialize_controller(store.conn, configured_vault(), args.hostname,
                                       os.environ["SERVER_TLS_DIR"], os.environ["SERVER_TLS_PASSWORD_FILE"])
                 print("Controller TLS initialized. Preserve the external vault, master key, TLS bundle and separate TLS password.")
