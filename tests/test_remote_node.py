@@ -24,6 +24,8 @@ class FakeRunner:
 
     def run(self, argv, **kwargs):
         self.calls.append(argv)
+        if argv[:2] == ["docker", "exec"] and kwargs.get("data") is not None:
+            assert "-i" in argv[2:], "docker exec must forward key input to the container"
         if argv[:3] == ["getent", "passwd", "amnezia-control"]:
             return None
         if argv[:3] == ["docker", "inspect", "--type"]:

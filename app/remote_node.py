@@ -47,6 +47,10 @@ def start_command(interface, address):
     return START.replace("{iface}", interface).replace("{address}", address)
 
 
+def derive_container_public_key(runner, container, private):
+    return runner.run(["docker", "exec", "-i", container, "awg", "pubkey"], data=(private + "\n").encode()).strip()
+
+
 class NodeError(RuntimeError):
     pass
 
@@ -398,7 +402,7 @@ class Node:
             if public and len(base64.b64decode(public.strip(), validate=True)) == 32:
                 private = next(line.split("=", 1)[1].strip() for line in payload["config"].splitlines()
                                if line.startswith("PrivateKey"))
-                expected = self.runner.run(["docker", "exec", name, "awg", "pubkey"], data=(private + "\n").encode())
+                expected = derive_container_public_key(self.runner, name, private)
                 if public.strip() != expected.strip():
                     raise NodeError("interface_identity_mismatch")
                 return {"role": role, "interface": name, "config_hash": checksum,

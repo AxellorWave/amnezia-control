@@ -6,7 +6,7 @@ import uuid
 
 import pytest
 
-from app.remote_node import IMAGE, start_command
+from app.remote_node import IMAGE, start_command, Runner, derive_container_public_key
 from app.tunnels import create_pair
 
 
@@ -45,6 +45,10 @@ def test_real_awg_exchange(tmp_path):
             pytest.fail("actual AWG path did not exchange packets")
         handshakes = docker("exec", containers[0], "awg", "show", "ac-test", "latest-handshakes")
         assert int(handshakes.split()[-1]) > 0
+        private = next(line.split("=", 1)[1].strip() for line in pair["ru"].splitlines() if line.startswith("PrivateKey"))
+        # Exercise the installer's actual stdin path, not just its argv shape.
+        expected = derive_container_public_key(Runner(), containers[0], private)
+        assert expected == docker("exec", containers[0], "awg", "show", "ac-test", "public-key")
     finally:
         for name in containers:
             subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=20)
