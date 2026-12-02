@@ -126,6 +126,8 @@ def _initialize(db):
     migrate_agent(db)
     from .link_setup import migrate as migrate_links
     migrate_links(db)
+    from .bot_egress import migrate as migrate_egress
+    migrate_egress(db)
     db.commit()
 
 

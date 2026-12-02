@@ -19,7 +19,7 @@ ERROR_CODES = frozenset({"operation_failed", "unsupported_operation", "ssh_unava
                          "lease_expired", "verification_failed"})
 ERROR_CODES = ERROR_CODES | {"unsupported_platform", "root_privileges_required", "compatible_installation_required",
                              "node_identity_mismatch", "node_busy", "node_setup_failed", "agent_connection_unverified", "node_update_required",
-                             "link_setup_failed", "link_verification_failed"}
+                             "link_setup_failed", "link_verification_failed", "egress_setup_failed"}
 
 
 class LeaseLost(RuntimeError):

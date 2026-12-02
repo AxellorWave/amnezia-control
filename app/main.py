@@ -18,6 +18,7 @@ from .protocols.awg import server_info
 from .traffic import traffic_loop
 from .ui import btn, em, kb, notify
 from .node_reports import notifications_loop as node_notifications_loop
+from .bot_transport import create_session as create_bot_session
 
 log = logging.getLogger("amnezia-bot")
 _bg: list[asyncio.Task] = []      # держим ссылки на фоновые задачи
@@ -48,7 +49,7 @@ async def main():
         except Exception as e:
             log.warning("AWG: не удалось прочитать конфиг сервера: %s", e)
     log.info("Протоколы: %s", {p: (detect.get(p) or {}).get("state") for p in ("awg", "xray", "hy2")})
-    bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
+    bot = Bot(BOT_TOKEN, session=create_bot_session(), default=DefaultBotProperties(parse_mode="HTML"))
     dp = Dispatcher()
     dp.update.outer_middleware(touch_middleware)
     dp.update.outer_middleware(health.incident_middleware)
