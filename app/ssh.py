@@ -91,9 +91,9 @@ class HostTrust:
         from .inventory import _transaction
 
         with _transaction(self.conn):
-            node = self.conn.execute("SELECT kind FROM nodes WHERE id=?", (node_id,)).fetchone()
-            if not node or node[0] != "foreign":
-                raise ValueError("SSH onboarding requires a foreign node")
+            node = self.conn.execute("SELECT kind,is_local FROM nodes WHERE id=?", (node_id,)).fetchone()
+            if not node or not (node[0] == "foreign" or node_id == "local" and node[1] == 1):
+                raise ValueError("SSH onboarding requires an inventoried foreign or local node")
             old = self.get(node_id)
             if old and (old["address"], old["port"], old["username"]) == (
                     target.address, target.port, target.username):

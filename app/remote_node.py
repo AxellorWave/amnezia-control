@@ -27,6 +27,7 @@ import pwd
 
 VERSION = 1
 REPORT_SOURCE_CAPABILITY = "report-sources-v1"
+LINK_SETUP_CAPABILITY = "awg-links-v1"
 IMAGE = "amneziavpn/amneziawg-go@sha256:e6ac67745f024e3e41a4897b8e72f090cd15c375e42c7e3e6f9c981e057edafd"
 SERVICE_USER = "amnezia-control"
 HELPER = "/opt/amnezia-control/node/helper.py"
@@ -140,6 +141,8 @@ def validate_config(text, role):
         if role == "foreign" and (len(networks) != 1 or networks[0].prefixlen != 32
                                    or networks[0].network_address not in address.network):
             raise ValueError()
+        if role == "ru" and networks != [ipaddress.IPv4Network("0.0.0.0/0")]:
+            raise ValueError()
         if "Endpoint" in peer:
             ip, port = peer["Endpoint"].rsplit(":", 1)
             if not ipaddress.ip_address(ip).is_global or not 1 <= int(port) <= 65535:
@@ -194,8 +197,11 @@ class Node:
         if (not isinstance(request, dict) or set(request) != {"version", "node_id", "operation_id", "fence", "operation", "payload"}
                 or request["version"] != VERSION or type(request["fence"]) is not int or request["fence"] < 1):
             raise NodeError("invalid_request")
-        node_id, operation_id = str(uuid.UUID(request["node_id"])), str(uuid.UUID(request["operation_id"]))
-        if request["operation"] not in ("bootstrap", "configure_awg", "adopt_awg", "configure_agent", "status"):
+        # The controller inventory reserves this fixed alias for its own host.
+        # All remote/foreign nodes still require globally unique UUID identities.
+        node_id = "local" if request["node_id"] == "local" else str(uuid.UUID(request["node_id"]))
+        operation_id = str(uuid.UUID(request["operation_id"]))
+        if request["operation"] not in ("bootstrap", "configure_awg", "adopt_awg", "configure_agent", "status", "network_status", "probe_link"):
             raise NodeError("unsupported_operation")
         if not isinstance(request["payload"], dict):
             raise NodeError("invalid_request")
@@ -239,7 +245,15 @@ class Node:
                 if request["payload"]:
                     raise NodeError("invalid_request")
                 return {"version": VERSION, "node_id": node_id, "fence": owner[1],
-                        "capabilities": [REPORT_SOURCE_CAPABILITY]}
+                        "capabilities": [REPORT_SOURCE_CAPABILITY, LINK_SETUP_CAPABILITY]}
+            if request["operation"] == "network_status":
+                if request["payload"]:
+                    raise NodeError("invalid_request")
+                return {"node_id": node_id, "version": VERSION,
+                        "addresses": json.loads(self.runner.run(["ip", "-j", "address", "show"])),
+                        "routes": json.loads(self.runner.run(["ip", "-j", "route", "show", "table", "main"]))}
+            if request["operation"] == "probe_link":
+                return self.probe_link(node_id, request["payload"])
             payload_hash = digest(canonical({"operation": request["operation"], "payload": request["payload"]}))
             previous = db.execute("SELECT hash, state, result FROM operations WHERE id=?", (operation_id,)).fetchone()
             if previous and previous[0] != payload_hash:
@@ -338,7 +352,7 @@ class Node:
         if set(payload) != {"role", "config"} or payload["role"] not in ("link_a", "link_b"):
             raise NodeError("invalid_link")
         role = payload["role"]
-        settings = validate_config(payload["config"], "foreign")
+        settings = validate_config(payload["config"], "ru" if node_id == "local" else "foreign")
         name = "ac-" + role.replace("_", "-")
         config = self.state / "links" / (name + ".conf")
         checksum = digest(payload["config"].encode())
@@ -364,6 +378,8 @@ class Node:
         else:
             if self.runner.run(["ip", "link", "show", "dev", name], optional=True) is not None:
                 raise NodeError("foreign_interface_conflict")
+            if self.runner.run(["ss", "-H", "-lun", "sport = :" + str(settings["port"])]).strip():
+                raise NodeError("service_port_conflict")
             if config.exists() and digest(config.read_bytes()) != checksum:
                 raise NodeError("existing_link_config_mismatch")
             self.runner.run(["docker", "pull", IMAGE], timeout=900)
@@ -389,6 +405,39 @@ class Node:
                         "state": "configured_unverified", "public_key": public.strip()}
             time.sleep(1)
         raise NodeError("link_start_failed")
+
+    def probe_link(self, node_id, payload):
+        if set(payload) != {"role"} or payload["role"] not in ("link_a", "link_b"):
+            raise NodeError("invalid_link")
+        role = payload["role"]
+        name = "ac-" + role.replace("_", "-")
+        raw = self.runner.run(["docker", "inspect", "--type", "container", name], optional=True)
+        if not raw:
+            return {"role": role, "healthy": False, "reason": "container_missing"}
+        container = json.loads(raw)[0]
+        labels = container.get("Config", {}).get("Labels", {})
+        if labels.get("amnezia-control.node") != node_id or labels.get("amnezia-control.role") != role or container["Config"].get("Image") != IMAGE:
+            raise NodeError("foreign_container_conflict")
+        if not container.get("State", {}).get("Running"):
+            return {"role": role, "healthy": False, "reason": "container_stopped"}
+        path = self.path(STATE + "/links/" + name + ".conf")
+        config = path.read_text()
+        settings = validate_config(config, "ru" if node_id == "local" else "foreign")
+        compatible_mount = any(m.get("Source") == str(path) and m.get("Destination") == "/etc/awg/" + name + ".conf" and m.get("RW") is False
+                               for m in container.get("Mounts", []))
+        if (labels.get("amnezia-control.config") != digest(config.encode()) or not compatible_mount
+                or container["Config"].get("Entrypoint") != ["/bin/bash"]
+                or container["Config"].get("Cmd") != ["-ec", start_command(name, settings["address"])]
+                or container.get("HostConfig", {}).get("NetworkMode") != "host"):
+            raise NodeError("incompatible_managed_container")
+        interface = ipaddress.IPv4Interface(settings["address"])
+        peer = next(address for address in interface.network.hosts() if address != interface.ip)
+        result = self.runner.run(["docker", "exec", name, "ping", "-c", "1", "-W", "2", "-I", name, str(peer)], optional=True)
+        endpoints = self.runner.run(["docker", "exec", name, "awg", "show", name, "endpoints"], optional=True)
+        endpoint = endpoints.split()[1] if endpoints and len(endpoints.split()) == 2 else None
+        expected = next((line.split("=", 1)[1].strip() for line in config.splitlines() if line.startswith("Endpoint")), None)
+        return {"role": role, "interface": name, "healthy": result is not None and (expected is None or endpoint == expected),
+                "peer": str(peer), "endpoint": endpoint, "state": "transport_only"}
 
     def configure_agent(self, node_id, payload):
         fields = {"url", "private_key", "certificate", "ca_certificate", "key_password", "protected_exit"}

@@ -14,6 +14,8 @@ from .vault import SecretUnavailable, SecretVault, _read_private, create_key
 from .node_setup import enqueue_setup, preview_details, approve_setup, SetupError
 from .node_pki import initialize_controller
 from .node_agent_setup import enqueue_agent, revoke_agent, migrate as migrate_agent
+from .ssh import HostTrust, Target
+from .link_setup import enqueue_links, approve_links, preview_details as links_preview
 
 
 def main():
@@ -30,6 +32,16 @@ def main():
     operation = inventory.add_mutually_exclusive_group()
     operation.add_argument("--setup", action="store_true", help="prepare a new managed executor, after preview")
     operation.add_argument("--adopt", action="store_true", help="adopt a compatible managed executor, after preview")
+    ingress = commands.add_parser("init-ingress", help="prepare the controller host executor without Telegram access")
+    ingress.add_argument("--address", required=True)
+    ingress.add_argument("--username", required=True)
+    ingress.add_argument("--port", type=int, default=22)
+    ingress_method = ingress.add_mutually_exclusive_group(required=True)
+    ingress_method.add_argument("--password", action="store_true")
+    ingress_method.add_argument("--key-file")
+    ingress.add_argument("--ask-passphrase", action="store_true")
+    ingress.add_argument("--ask-sudo-password", action="store_true")
+    ingress.set_defaults(setup=True, adopt=False)
     status = commands.add_parser("status")
     status.add_argument("job_id")
     approve = commands.add_parser("approve")
@@ -47,6 +59,15 @@ def main():
     revoke.add_argument("node_id")
     inspect_backup = commands.add_parser("inspect-backup", help="validate a legacy archive without applying it or printing secrets")
     inspect_backup.add_argument("archive")
+    links = commands.add_parser("links", help="queue two independent AWG links after a network preview")
+    links.add_argument("node_id")
+    links.add_argument("--subnet-a", default="10.252.0.0/30")
+    links.add_argument("--subnet-b", default="10.252.0.4/30")
+    links.add_argument("--port-a", type=int, default=51821)
+    links.add_argument("--port-b", type=int, default=51822)
+    confirm_links = commands.add_parser("approve-links")
+    confirm_links.add_argument("job_id")
+    confirm_links.add_argument("--plan-hash", required=True)
     args = parser.parse_args()
     try:
         if args.command == "init-vault":
@@ -83,8 +104,16 @@ def main():
                 migrate_agent(store.conn)
                 revoke_agent(store.conn, str(uuid.UUID(args.node_id)))
                 print("Node reporting credentials revoked.")
-            elif args.command == "inventory":
-                node_id = str(uuid.UUID(args.node_id))
+            elif args.command == "links":
+                print(enqueue_links(store, configured_vault(), args.node_id, request_id=str(uuid.uuid4()),
+                                    subnet_a=args.subnet_a, subnet_b=args.subnet_b, port_a=args.port_a, port_b=args.port_b))
+            elif args.command == "approve-links":
+                approve_links(store, str(uuid.UUID(args.job_id)), args.plan_hash)
+                print("Link plan approved; transport verification will run independently of Telegram.")
+            elif args.command in ("inventory", "init-ingress"):
+                node_id = "local" if args.command == "init-ingress" else str(uuid.UUID(args.node_id))
+                if args.command == "init-ingress":
+                    HostTrust(store.conn).configure(node_id, Target(args.address, args.port, args.username))
                 if args.password:
                     if args.ask_passphrase:
                         raise ValueError("passphrase is for private keys only")
@@ -112,8 +141,9 @@ def main():
                     raise ValueError("unknown job")
                 print(json.dumps({key: job[key] for key in ("id", "node_id", "state", "step", "progress", "error_code")}))
                 if job["state"] == "waiting":
-                    print(json.dumps(preview_details(store, job["id"]) if job["step"] == "approve_setup"
-                                     else approval_details(store, job["id"])))
+                    details = (links_preview(store, job["id"]) if job["step"] == "approve_links" else
+                               preview_details(store, job["id"]) if job["step"] == "approve_setup" else approval_details(store, job["id"]))
+                    print(json.dumps(details))
             elif args.command == "approve-setup":
                 approve_setup(store, str(uuid.UUID(args.job_id)), args.plan_hash)
                 print("Setup plan approved; operation queued.")
