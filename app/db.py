@@ -74,6 +74,10 @@ def init_db():
     migrate_ssh(db)
     from .node_setup import migrate as migrate_setup
     migrate_setup(db)
+    from .node_reports import migrate as migrate_reports
+    migrate_reports(db)
+    from .node_agent_setup import migrate as migrate_agent
+    migrate_agent(db)
     db.commit()
 
 

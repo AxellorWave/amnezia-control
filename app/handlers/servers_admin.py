@@ -4,6 +4,8 @@ import functools
 import io
 import ipaddress
 import json
+import hashlib
+import os
 import uuid
 
 from aiogram import Bot, F, Router
@@ -19,6 +21,7 @@ from ..ssh import SSHUnavailable, Target
 from ..ui import btn, esc, kb, show
 from ..vault import SecretUnavailable
 from ..node_setup import enqueue_setup, preview_details, approve_setup
+from ..node_agent_setup import enqueue_agent, revoke_agent, migrate as migrate_agent
 
 
 router = Router()
@@ -78,6 +81,8 @@ def servers_view():
         for node in store.conn.execute("SELECT id, name, kind FROM nodes ORDER BY is_local DESC, created_at"):
             kind = {"legacy": "текущий локальный", "ingress": "российский вход", "foreign": "зарубежный"}[node["kind"]]
             lines.append(f"<p><b>{esc(node['name'])}</b> — {kind}<br/><code>{esc(node['id'])}</code></p>")
+            if node["kind"] == "foreign":
+                rows.append([btn(node["name"], f"srv:node:{node['id']}", icon="server")])
         jobs = store.conn.execute("SELECT id, state FROM server_jobs ORDER BY created_at DESC LIMIT 10").fetchall()
         if jobs:
             lines.append("<p>Последние 10 операций:</p>")
@@ -89,9 +94,93 @@ def servers_view():
     return _store_action(view)
 
 
+def _agent_target(store, node_id):
+    migrate_agent(store.conn)
+    node_id = str(uuid.UUID(node_id))
+    node = store.conn.execute("SELECT name FROM nodes WHERE id=? AND kind='foreign'", (node_id,)).fetchone()
+    if not node:
+        raise ValueError("unknown foreign node")
+    authority = store.conn.execute("SELECT hostname FROM controller_identity WHERE singleton=1").fetchone()
+    url = os.getenv("NODE_CONTROL_URL", "").strip()
+    if not url and authority:
+        url = f"https://{authority[0]}:18443"
+    service = store.conn.execute("SELECT state FROM node_services WHERE node_id=?", (node_id,)).fetchone()
+    certificate = store.conn.execute("SELECT id,state FROM node_certificates WHERE node_id=? ORDER BY created_at DESC LIMIT 1", (node_id,)).fetchone()
+    target = store.conn.execute("SELECT revision FROM ssh_hosts WHERE node_id=?", (node_id,)).fetchone()
+    # Confirmation is tied to the displayed URL, SSH revision and identity state.
+    confirmation = hashlib.sha256(json.dumps([node_id, url, list(target) if target else None,
+        list(certificate) if certificate else None]).encode()).hexdigest()[:12]
+    return node[0], url, bool(authority and service and service[0] == "ready"), confirmation
+
+
+def node_view(node_id, *, revoke=False):
+    def view(store):
+        name, url, ready, confirmation = _agent_target(store, node_id)
+        text = f"<h3>{esc(name)}</h3><p>Исходящая служебная связь Германия → РФ.</p>"
+        rows = []
+        if revoke:
+            text += "<p>Отозвать все служебные TLS-сертификаты этого узла? Отчёты будут отклоняться до нового подключения агента.</p>"
+            rows.append([btn("Отозвать сертификаты", f"srv:revoke:{node_id}:{confirmation}", icon="revoke")])
+        elif ready:
+            text += (f"<p>Контроллер: <code>{esc(url)}</code>.</p>"
+                     "<p>Установить или обновить агент? Через проверенный SSH будут переданы отдельный сертификат "
+                     "и фиксированная служба systemd. Агент отправляет только состояние адресов, без удалённых shell-команд.</p>"
+                     "<p>Готовность подтверждается реальным входящим TLS-отчётом. Это ещё не проверка VPN-канала или EXIT.</p>")
+            rows.append([btn("Подключить агент", f"srv:enroll:{node_id}:{confirmation}", icon="install")])
+            rows.append([btn("Отозвать доступ агента", f"srv:revask:{node_id}", icon="revoke")])
+        else:
+            text += "<p>Сначала подготовь служебный SSH-доступ и TLS-контроллер по docs/node-reporting.md.</p>"
+        report = store.conn.execute("SELECT seen_at,condition FROM node_reports WHERE node_id=?", (node_id,)).fetchone()
+        if report:
+            from datetime import datetime, timezone
+            stamp = datetime.fromtimestamp(report[0], timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+            text += f"<p>Последний отчёт: {stamp}.<br/>{esc(report[1])}</p>"
+        rows.append([btn("Серверы", "srv", icon="back")])
+        return text, kb(*rows)
+    return _store_action(view)
+
+
+@router.callback_query(F.data.startswith("srv:node:"))
+@router.callback_query(F.data.startswith("srv:revask:"))
+@private_admin
+async def cb_node(cb):
+    try:
+        await show(cb, *(await asyncio.to_thread(node_view, str(uuid.UUID(cb.data.split(":")[2])),
+                                                revoke=cb.data.startswith("srv:revask:"))))
+    except (ValueError, KeyError):
+        return await cb.answer("Узел не найден", show_alert=True)
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("srv:enroll:"))
+@router.callback_query(F.data.startswith("srv:revoke:"))
+@private_admin
+async def cb_agent(cb):
+    try:
+        _, action, node_id, confirmation = cb.data.split(":")
+        node_id = str(uuid.UUID(node_id))
+        def apply(store):
+            _, url, ready, current = _agent_target(store, node_id)
+            if confirmation != current:
+                raise ValueError("agent plan changed")
+            if action == "revoke":
+                revoke_agent(store.conn, node_id)
+                return None
+            if not ready:
+                raise ValueError("controller not ready")
+            return enqueue_agent(store, configured_vault(), node_id, url,
+                                 request_id=str(uuid.uuid5(uuid.UUID(node_id), "agent:" + confirmation)))
+        job_id = await asyncio.to_thread(_store_action, apply)
+        await show(cb, *(await asyncio.to_thread(job_view, job_id) if job_id else await asyncio.to_thread(node_view, node_id)))
+    except (ValueError, SecretUnavailable):
+        return await cb.answer("План изменился или контроллер не готов. Обнови карточку узла.", show_alert=True)
+    await cb.answer()
+
+
 STATE_NAMES = {"queued": "в очереди", "running": "выполняется", "waiting": "ждёт подтверждения",
                "succeeded": "готово", "failed": "ошибка", "cancelled": "отменена"}
 ERROR_NAMES = {
+    "agent_connection_unverified": "Исходящая TLS-связь агента не подтверждена. Проверь адрес контроллера, сертификаты и доступность TCP-порта управления (по умолчанию 18443).",
     "unsupported_platform": "Платформа не поддерживается установщиком. Нужен Debian 12+ или Ubuntu 22+ на amd64.",
     "root_privileges_required": "Не удалось получить root для установщика. Проверь права sudo именно на Python-исполнитель.",
     "compatible_installation_required": "Совместимая управляемая установка не найдена. Существующий пользовательский AWG сохраняется; выбери «Настроить новый» для отдельных служебных компонентов.",
@@ -144,7 +233,10 @@ def job_view(job_id):
         if job["error_code"]:
             text += f"<p>{esc(ERROR_NAMES.get(job['error_code'], 'Операция завершилась ошибкой; изменения не подтверждены.'))}</p>"
         if job["state"] == "succeeded" and job["operation"] in ("bootstrap", "adopt"):
-            text += "<p>Управляемый исполнитель установлен, служебный SSH-доступ проверен отдельным подключением.</p>"
+            if job["step"] == "verify_node_agent":
+                text += "<p>Агент подтвердил исходящую защищённую связь с российским контроллером.</p>"
+            else:
+                text += "<p>Управляемый исполнитель установлен, служебный SSH-доступ проверен отдельным подключением.</p>"
         report_row = store.conn.execute("SELECT data FROM node_inventory_reports WHERE job_id=?", (job["id"],)).fetchone()
         if report_row:
             report = json.loads(report_row[0])

@@ -9,6 +9,8 @@ from .jobs import JobStore, run_once
 from .server_inventory import cleanup_credentials, configured_vault, inventory_handler
 from .vault import SecretUnavailable
 from .node_setup import migrate as migrate_setup, setup_handler
+from .node_agent_setup import migrate as migrate_agent, schedule_rotations
+from .node_pki import renew_controller_if_needed
 
 
 def main():
@@ -24,14 +26,24 @@ def main():
         signal.signal(signum, lambda *_: stop.set())
     store = JobStore(path)
     migrate_setup(store.conn)
+    migrate_agent(store.conn)
     handlers = {"inventory": inventory_handler(), "bootstrap": setup_handler(), "adopt": setup_handler()}
     try:
+        rotation_checked = 0
         while not stop.is_set():
             processed = run_once(store, handlers)
             try:
-                cleanup_credentials(store, configured_vault())
+                vault = configured_vault()
+                cleanup_credentials(store, vault)
+                if store.clock() - rotation_checked > 3600:
+                    rotation_checked = store.clock()
+                    schedule_rotations(store, vault)
+                    if os.getenv("SERVER_TLS_DIR") and os.getenv("SERVER_TLS_PASSWORD_FILE"):
+                        renew_controller_if_needed(store.conn, vault, os.environ["SERVER_TLS_DIR"], os.environ["SERVER_TLS_PASSWORD_FILE"])
             except SecretUnavailable:
                 pass  # No secret exception text is emitted.
+            except Exception:
+                logging.getLogger(__name__).warning("Node certificate maintenance failed; retained the previous identity")
             if args.once:
                 break
             if not processed:

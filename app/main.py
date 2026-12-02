@@ -17,6 +17,7 @@ from .protocols import awg, hysteria
 from .protocols.awg import server_info
 from .traffic import traffic_loop
 from .ui import btn, em, kb, notify
+from .node_reports import notifications_loop as node_notifications_loop
 
 log = logging.getLogger("amnezia-bot")
 _bg: list[asyncio.Task] = []      # держим ссылки на фоновые задачи
@@ -79,6 +80,7 @@ async def main():
     await asyncio.to_thread(geo.refresh_location)
     log.info("Сервер %s: %s", geo.location()["ip"], geo.location()["country"] or "страна неизвестна")
     _bg.extend([asyncio.create_task(geo.geo_loop()),
+                asyncio.create_task(node_notifications_loop(bot)),
                 asyncio.create_task(traffic_loop()),
                 asyncio.create_task(detect.detect_loop()),
                 asyncio.create_task(hysteria.renew_loop()),

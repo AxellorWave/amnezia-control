@@ -20,6 +20,11 @@ import sys
 import tempfile
 import time
 import uuid
+import ssl
+import urllib.request
+import urllib.error
+import urllib.parse
+import pwd
 
 VERSION = 1
 IMAGE = "amneziavpn/amneziawg-go@sha256:e6ac67745f024e3e41a4897b8e72f090cd15c375e42c7e3e6f9c981e057edafd"
@@ -190,7 +195,7 @@ class Node:
                 or request["version"] != VERSION or type(request["fence"]) is not int or request["fence"] < 1):
             raise NodeError("invalid_request")
         node_id, operation_id = str(uuid.UUID(request["node_id"])), str(uuid.UUID(request["operation_id"]))
-        if request["operation"] not in ("bootstrap", "configure_awg", "adopt_awg", "status"):
+        if request["operation"] not in ("bootstrap", "configure_awg", "adopt_awg", "configure_agent", "status"):
             raise NodeError("unsupported_operation")
         if not isinstance(request["payload"], dict):
             raise NodeError("invalid_request")
@@ -250,6 +255,8 @@ class Node:
                 result = self.bootstrap(node_id, request["payload"])
             elif operation in ("configure_awg", "adopt_awg"):
                 result = self.configure_awg(node_id, request["payload"], adopt=operation == "adopt_awg")
+            elif operation == "configure_agent":
+                result = self.configure_agent(node_id, request["payload"])
             else:
                 if request["payload"]:
                     raise NodeError("invalid_request")
@@ -382,6 +389,125 @@ class Node:
             time.sleep(1)
         raise NodeError("link_start_failed")
 
+    def configure_agent(self, node_id, payload):
+        fields = {"url", "private_key", "certificate", "ca_certificate", "key_password"}
+        if set(payload) != fields or not all(isinstance(v, str) and 0 < len(v) < 32768 for v in payload.values()):
+            raise NodeError("invalid_agent_config")
+        parsed = urllib.parse.urlsplit(payload["url"])
+        if (parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password
+                or parsed.path not in ("", "/") or parsed.query or parsed.fragment):
+            raise NodeError("invalid_controller_url")
+        if not self.path("/run/systemd/system").is_dir():
+            raise NodeError("systemd_required")
+        unit_path = self.path("/etc/systemd/system/amnezia-control-agent.service")
+        library = self.path("/usr/lib/amnezia-control")
+        directory = self.path("/var/lib/amnezia-control/agent")
+        password = self.path("/etc/amnezia-control/agent-key-password")
+        ownership = self.state / "agent-installation.json"
+        if ownership.exists():
+            if ownership.is_symlink() or json.loads(ownership.read_text()).get("node_id") != node_id:
+                raise NodeError("agent_installation_conflict")
+        elif (unit_path.exists() or (library / "node.py").exists() or password.exists()
+              or directory.exists() and any(directory.iterdir())):
+            raise NodeError("agent_installation_conflict")
+        if unit_path.exists() and not unit_path.read_text().startswith("# managed amnezia-control node agent\n"):
+            raise NodeError("agent_service_conflict")
+        # Validate in root-owned staging before replacing a live identity. A bad
+        # rotation must leave the previous reporting files usable.
+        with tempfile.TemporaryDirectory(dir=self.state) as staging:
+            staged = Path(staging)
+            for name, value in (("ca.crt", payload["ca_certificate"]),
+                                ("agent.crt", payload["certificate"]), ("agent.key", payload["private_key"])):
+                write_private(staged / name, value.encode())
+            context = ssl.create_default_context(cafile=str(staged / "ca.crt"))
+            context.load_cert_chain(str(staged / "agent.crt"), str(staged / "agent.key"), password=payload["key_password"])
+        account = pwd.getpwnam(SERVICE_USER)
+        write_private(ownership, canonical({"version": VERSION, "node_id": node_id}))
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(directory, 0o700)
+        os.chown(directory, account.pw_uid, account.pw_gid, follow_symlinks=False)
+        files = {"agent.key": payload["private_key"], "agent.crt": payload["certificate"],
+                 "ca.crt": payload["ca_certificate"],
+                 "config.json": json.dumps({"node_id": node_id, "url": payload["url"], "version": VERSION})}
+        for name, value in files.items():
+            write_private(directory / name, value.encode())
+            os.chown(directory / name, account.pw_uid, account.pw_gid, follow_symlinks=False)
+        write_private(password, payload["key_password"].encode())
+        library.mkdir(mode=0o755, parents=True, exist_ok=True)
+        os.chmod(library, 0o755)
+        source = self.source if self.source is not None else Path(__file__).read_bytes()
+        write_private(library / "node.py", source.encode() if isinstance(source, str) else source, 0o644)
+        unit = ("# managed amnezia-control node agent\n[Unit]\nDescription=Managed node address reporting\n"
+                "After=network-online.target\nWants=network-online.target\n[Service]\nUser=amnezia-control\n"
+                "Group=amnezia-control\nExecStart=/usr/bin/python3 /usr/lib/amnezia-control/node.py --agent\n"
+                "LoadCredential=agent-password:/etc/amnezia-control/agent-key-password\n"
+                "Restart=always\nRestartSec=10\nNoNewPrivileges=yes\nProtectSystem=strict\nProtectHome=yes\n"
+                "PrivateTmp=yes\nPrivateDevices=yes\nCapabilityBoundingSet=\n"
+                "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK\n"
+                "ReadWritePaths=/var/lib/amnezia-control/agent\n[Install]\nWantedBy=multi-user.target\n")
+        write_private(unit_path, unit.encode(), 0o644)
+        self.runner.run(["systemctl", "daemon-reload"])
+        self.runner.run(["systemctl", "enable", "--now", "amnezia-control-agent.service"])
+        self.runner.run(["systemctl", "restart", "amnezia-control-agent.service"])
+        self.runner.run(["systemctl", "is-active", "--quiet", "amnezia-control-agent.service"])
+        return {"node_id": node_id, "agent": "started_unverified", "version": VERSION}
+
+
+def agent_report(directory=Path("/var/lib/amnezia-control/agent"), *, password_file=None, addresses=None):
+    directory = Path(directory)
+    config = json.loads((directory / "config.json").read_text())
+    node_id = str(uuid.UUID(config["node_id"]))
+    if addresses is None:
+        interfaces = json.loads(Runner().run(["ip", "-j", "address", "show"]))
+        addresses = []
+        for interface in interfaces:
+            for entry in interface.get("addr_info", []):
+                ip = ipaddress.ip_address(entry["local"])
+                if ip.version == 4 and ip.is_global and not ip.is_multicast:
+                    addresses.append(str(ip))
+    sequence_file = directory / "sequence"
+    sequence = int(sequence_file.read_text()) + 1 if sequence_file.exists() else 1
+    write_private(sequence_file, str(sequence).encode())
+    password_file = Path(password_file) if password_file else Path(os.environ["CREDENTIALS_DIRECTORY"]) / "agent-password"
+    context = ssl.create_default_context(cafile=str(directory / "ca.crt"))
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.load_cert_chain(str(directory / "agent.crt"), str(directory / "agent.key"), password=password_file.read_bytes())
+    body = {"version": VERSION, "node_id": node_id, "sequence": sequence,
+            "addresses": sorted(set(addresses)), "source": "interfaces"}
+    request = urllib.request.Request(config["url"].rstrip("/") + "/node/report", data=canonical(body),
+                                     headers={"Content-Type": "application/json"}, method="POST")
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=context), NoRedirect())
+    try:
+        with opener.open(request, timeout=10) as response:
+            result = json.loads(response.read(16385))
+            if result.get("accepted") is not True or result.get("sequence") != sequence:
+                raise NodeError("report_not_accepted")
+    except urllib.error.HTTPError as error:
+        try:
+            if error.code == 409:
+                result = json.loads(error.read(16385))
+                value = result.get("next_sequence")
+                if type(value) is int and sequence < value < 2 ** 62:
+                    write_private(sequence_file, str(value-1).encode())
+        finally:
+            error.close()
+        raise NodeError("report_unavailable") from None
+    return result
+
+
+def agent_loop():
+    delay = 15
+    while True:
+        try:
+            agent_report()
+            delay = 15
+        except Exception:
+            delay = min(300, max(15, delay * 2))
+        time.sleep(delay)
+
 
 def main():
     try:
@@ -406,4 +532,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:] == ["--agent"]:
+        agent_loop()
+    else:
+        main()
