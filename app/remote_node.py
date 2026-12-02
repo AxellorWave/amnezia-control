@@ -89,6 +89,18 @@ def vless_socks_port(role):
     return 10901 if role == "link_a" else 10902
 
 
+def tcp_listener_conflict(output, address):
+    """ss -H -lnt includes a wildcard peer even for address-bound listeners."""
+    for line in output.splitlines():
+        fields = line.split()
+        if len(fields) < 5:
+            raise NodeError("invalid_listener_inventory")
+        local = fields[3].rsplit(":", 1)[0].strip("[]")
+        if local in (address, "0.0.0.0", "::", "*"):
+            return True
+    return False
+
+
 def validate_vless_payload(payload, local):
     fields = {"role", "endpoints", "port", "uuid", "server_name", "ca_certificate"}
     if not local:
@@ -706,8 +718,7 @@ class Node:
             port = vless_socks_port(role) if local else payload["port"]
             occupied = self.runner.run(["ss", "-H", "-lnt", "sport", "=", str(port)])
             if occupied.strip():
-                if local or any(address in occupied or "0.0.0.0:" in occupied or "*:" in occupied
-                                for address in (payload["endpoints"][role],)):
+                if local or tcp_listener_conflict(occupied, payload["endpoints"][role]):
                     raise NodeError("vless_port_busy")
             if local and self.runner.run(["ip", "link", "show", "dev", name], optional=True) is not None:
                 raise NodeError("foreign_vless_interface")

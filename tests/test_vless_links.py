@@ -7,7 +7,7 @@ import uuid
 import pytest
 from cryptography import x509
 
-from app.remote_node import VLESS_IMAGE, VLESS_MARK, Node, NodeError, vless_config, validate_vless_payload
+from app.remote_node import VLESS_IMAGE, VLESS_MARK, Node, NodeError, vless_config, validate_vless_payload, tcp_listener_conflict
 from app.vless_links import create_identity, role_payload
 
 
@@ -17,6 +17,15 @@ def material():
                (('exit', '8.8.8.8'), ('link_a', '8.8.4.4'), ('link_b', '1.1.1.1'))},
                'parameters': {'link_a': {'port': 443}, 'link_b': {'port': 443}}}
     return desired, create_identity(node)
+
+
+def test_distinct_listener_addresses_can_share_a_port():
+    assert not tcp_listener_conflict('LISTEN 0 4096 8.8.4.4:443 0.0.0.0:*', '1.1.1.1')
+    assert tcp_listener_conflict('LISTEN 0 4096 1.1.1.1:443 0.0.0.0:*', '1.1.1.1')
+    for address in ('0.0.0.0', '[::]', '*'):
+        assert tcp_listener_conflict('LISTEN 0 4096 ' + address + ':443 *:*', '1.1.1.1')
+    with pytest.raises(NodeError):
+        tcp_listener_conflict('unrecognized format', '1.1.1.1')
 
 
 def test_service_configuration_separates_roles_and_has_no_direct_fallback():
