@@ -60,6 +60,11 @@ def inventory_dispatch(vault_factory=configured_vault):
 
 
 def enqueue_policy(store, identifier, confirmation, *, request_id, accept_wide=False):
+    identifier = prepare_policy(store, identifier, confirmation, accept_wide=accept_wide)
+    return store.enqueue("local", "apply_routes", request_id=request_id, parameters={"plan_ref": identifier})
+
+
+def prepare_policy(store, identifier, confirmation, *, accept_wide=False):
     server_routes.migrate(store.conn)
     identifier = str(uuid.UUID(identifier))
     with store._write():
@@ -81,7 +86,7 @@ def enqueue_policy(store, identifier, confirmation, *, request_id, accept_wide=F
         previous = store.conn.execute("SELECT digest FROM server_route_versions WHERE id=?", (current,)).fetchone()
         store.conn.execute("INSERT OR IGNORE INTO server_route_apply_plans VALUES (?,'local',?,?,?)",
                            (identifier, host["revision"], gateway[0], previous[0] if previous else None))
-    return store.enqueue("local", "apply_routes", request_id=request_id, parameters={"plan_ref": identifier})
+    return identifier
 
 
 async def _perform(store, job, vault_factory):
@@ -129,10 +134,15 @@ def routes_dispatch(vault_factory=configured_vault):
     def handle(store, job):
         server_routes.migrate(store.conn)
         identifier = json.loads(job["parameters"]).get("plan_ref")
-        if not store.conn.execute("SELECT 1 FROM server_route_apply_plans WHERE id=?", (identifier,)).fetchone():
+        grouped = store.conn.execute("SELECT 1 FROM server_route_group_plans WHERE id=?", (identifier,)).fetchone()
+        if not grouped and not store.conn.execute("SELECT 1 FROM server_route_apply_plans WHERE id=?", (identifier,)).fetchone():
             return legacy(store, job)
         try:
-            asyncio.run(_perform(store, job, vault_factory))
+            if grouped:
+                from .service_groups import perform
+                asyncio.run(perform(store, job, vault_factory))
+            else:
+                asyncio.run(_perform(store, job, vault_factory))
         except HostKeyChanged:
             store.finish(job["id"], job["lease_token"], error_code="host_key_changed")
         except SecretUnavailable:

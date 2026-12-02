@@ -104,6 +104,11 @@ class JobStore:
 
     @contextmanager
     def _write(self):
+        if self.conn.in_transaction:
+            from .inventory import _transaction
+            with _transaction(self.conn):
+                yield
+            return
         self.conn.execute("BEGIN IMMEDIATE")
         try:
             yield
