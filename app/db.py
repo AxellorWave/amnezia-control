@@ -70,6 +70,8 @@ def init_db():
     migrate(db)
     from .jobs import migrate as migrate_jobs
     migrate_jobs(db)
+    from .ssh import migrate as migrate_ssh
+    migrate_ssh(db)
     db.commit()
 
 

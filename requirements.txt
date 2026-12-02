@@ -3,3 +3,4 @@ qrcode[pil]
 cryptography
 python-dotenv
 maxminddb
+asyncssh[bcrypt]>=2.24.0,<3
