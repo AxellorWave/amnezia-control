@@ -34,13 +34,13 @@ def _transaction(conn):
         conn.execute(f"RELEASE {name}")
 
 
-def migrate(conn: sqlite3.Connection):
+def _migrate_initial(conn: sqlite3.Connection):
     """Apply inventory migrations once, without reimporting stale snapshots."""
     with _transaction(conn):
         conn.execute("""CREATE TABLE IF NOT EXISTS inventory_migrations (
             version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)""")
         versions = {r[0] for r in conn.execute("SELECT version FROM inventory_migrations")}
-        if versions - {1}:
+        if versions - {1, 2}:
             raise RuntimeError("inventory schema is newer than this application")
         if 1 in versions:
             return
@@ -138,6 +138,31 @@ def migrate(conn: sqlite3.Connection):
             SELECT ?, id, origin, container FROM protocols
             WHERE id IN ('awg', 'xray', 'hy2')""", (LOCAL_NODE,))
         conn.execute("INSERT INTO inventory_migrations VALUES (1, ?)", (_now(),))
+
+
+def migrate(conn: sqlite3.Connection):
+    with _transaction(conn):
+        _migrate_initial(conn)
+        versions = {row[0] for row in conn.execute("SELECT version FROM inventory_migrations")}
+        if 2 in versions:
+            return
+        conn.execute("DROP TRIGGER protect_exit_replace")
+        conn.execute("""CREATE TRIGGER protect_exit_replace BEFORE INSERT ON node_endpoints
+            WHEN EXISTS (SELECT 1 FROM node_endpoints WHERE node_id=NEW.node_id AND role='exit'
+                AND (NEW.role='exit' OR address=NEW.address))
+            BEGIN SELECT RAISE(ABORT, 'EXIT address is protected'); END""")
+        conn.execute("""CREATE TRIGGER protect_exit_conflict BEFORE UPDATE ON node_endpoints
+            WHEN OLD.role<>'exit' AND EXISTS (SELECT 1 FROM node_endpoints
+                WHERE node_id=NEW.node_id AND role='exit' AND address=NEW.address)
+            BEGIN SELECT RAISE(ABORT, 'EXIT address is protected'); END""")
+        conn.execute("DROP TRIGGER protect_node_replace")
+        conn.execute("""CREATE TRIGGER protect_node_replace BEFORE INSERT ON nodes
+            WHEN EXISTS (SELECT 1 FROM nodes WHERE id=NEW.id OR (NEW.is_local=1 AND is_local=1))
+            BEGIN SELECT RAISE(ABORT, 'node identity already exists'); END""")
+        conn.execute("""CREATE TRIGGER protect_node_identity BEFORE UPDATE ON nodes
+            WHEN NEW.id<>OLD.id OR NEW.is_local<>OLD.is_local
+            BEGIN SELECT RAISE(ABORT, 'node identity is immutable'); END""")
+        conn.execute("INSERT INTO inventory_migrations VALUES (2, ?)", (_now(),))
 
 
 class Inventory:

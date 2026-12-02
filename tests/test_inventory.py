@@ -1,5 +1,6 @@
 """Inventory migration and protected endpoint invariants, without network access."""
 import sqlite3
+import uuid
 
 import pytest
 
@@ -103,7 +104,7 @@ def test_migration_rollback_and_future_version(conn):
         migrate(conn)
     # No enclosing work is committed or discarded by the migration savepoint.
     assert conn.in_transaction
-    assert conn.execute("SELECT COUNT(*) FROM inventory_migrations").fetchone()[0] == 2
+    assert conn.execute("SELECT COUNT(*) FROM inventory_migrations").fetchone()[0] == 3
 
 
 def test_legacy_protocol_changes_stay_in_sync(conn):
@@ -138,3 +139,54 @@ def test_inventory_survives_reopen(tmp_path):
         migrate(reopened)
         assert Inventory(reopened).endpoint(node, "link_b")["address"] == "1.1.1.1"
         assert reopened.execute("SELECT COUNT(*) FROM endpoint_events").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("recursive", [0, 1])
+def test_conflicting_upserts_cannot_remove_exit(conn, recursive):
+    conn.execute(f"PRAGMA recursive_triggers={recursive}")
+    inventory = Inventory(conn)
+    node = inventory.add_foreign_node("Foreign")
+    inventory.assign_endpoint(node, "exit", "8.8.8.8", reason="initial")
+    inventory.assign_endpoint(node, "link_a", "1.1.1.1", reason="initial")
+    statements = (
+        ("INSERT OR REPLACE INTO node_endpoints VALUES (?, 'link_b', '8.8.8.8', 'candidate', 1, 'now')", (node,)),
+        ("UPDATE OR REPLACE node_endpoints SET address='8.8.8.8' WHERE node_id=? AND role='link_a'", (node,)),
+    )
+    for sql, args in statements:
+        with pytest.raises(sqlite3.IntegrityError, match="protected"):
+            conn.execute(sql, args)
+        assert inventory.endpoint(node, "exit")["address"] == "8.8.8.8"
+        assert inventory.endpoint(node, "link_a")["address"] == "1.1.1.1"
+        assert inventory.endpoint(node, "link_b") is None
+        assert conn.execute("SELECT COUNT(*) FROM endpoint_events").fetchone()[0] == 2
+
+
+def test_local_node_identity_survives_conflicting_upserts(conn):
+    inventory = Inventory(conn)
+    node = inventory.add_foreign_node("Foreign")
+    for sql, args in (
+        ("INSERT OR REPLACE INTO nodes VALUES (?, 'other local', 'legacy', 1, 'now')", (str(uuid.uuid4()),)),
+        ("UPDATE OR REPLACE nodes SET kind='legacy', is_local=1 WHERE id=?", (node,)),
+        ("UPDATE nodes SET id='renamed' WHERE id=?", (LOCAL_NODE,)),
+    ):
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(sql, args)
+    assert conn.execute("SELECT id FROM nodes WHERE is_local=1").fetchall() == [(LOCAL_NODE,)]
+
+
+def test_version_one_inventory_upgrades_without_losing_roles():
+    from app.inventory import _migrate_initial
+
+    with sqlite3.connect(":memory:") as conn:
+        conn.execute("CREATE TABLE protocols (id TEXT, origin TEXT, container TEXT)")
+        _migrate_initial(conn)
+        inventory = Inventory(conn)
+        node = inventory.add_foreign_node("Foreign")
+        inventory.assign_endpoint(node, "exit", "8.8.8.8", reason="original")
+        migrate(conn)
+        migrate(conn)
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("INSERT OR REPLACE INTO node_endpoints VALUES "
+                         "(?, 'link_a', '8.8.8.8', 'candidate', 1, 'now')", (node,))
+        assert inventory.endpoint(node, "exit")["revision"] == 1
+        assert conn.execute("SELECT COUNT(*) FROM endpoint_events").fetchone()[0] == 1
