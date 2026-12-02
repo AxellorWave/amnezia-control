@@ -14,7 +14,9 @@ from .. import backup
 from ..access import is_admin
 from ..progress import Progress
 from ..ui import btn, em, esc, kb, show
-from .admin import admin_only
+from .servers_admin import private_admin
+
+admin_only = private_admin
 
 log = logging.getLogger("amnezia-bot")
 router = Router()
@@ -77,9 +79,9 @@ async def _make_and_send(cb: CallbackQuery, bot: Bot, kind: str, include_token: 
         await send_backup(bot, cb.from_user.id, path,
                           backup.warning_caption(f"Резервная копия: {title}"))
     except Exception as e:
-        log.exception("backup %s failed", kind)
+        log.warning("backup %s failed (%s)", kind, type(e).__name__)
         return await show(cb, f"<p>{em('error')} Не получилось сделать копию: "
-                              f"<code>{esc(str(e)[:500])}</code></p>", kb([_back(back_pid)]))
+                              f"проверь доступность протоколов и свободное место.</p>", kb([_back(back_pid)]))
     await show(cb, f"<p>{em('ok')} Копия «{esc(title)}» готова ({size // 1024} КБ) и отправлена "
                    f"файлом. На сервере хранятся последние {backup.BACKUP_KEEP}.</p>",
                kb([_back(back_pid)]))
@@ -102,7 +104,7 @@ async def cb_restore_start(cb: CallbackQuery, state: FSMContext):
 
 @router.message(RestoreWait.file, F.document)
 async def restore_file(m: Message, state: FSMContext, bot: Bot):
-    if not is_admin(m.from_user.id):
+    if not is_admin(m.from_user.id) or m.chat.type != "private" or m.chat.id != m.from_user.id:
         return await state.clear()
     doc = m.document
     cancel = kb([btn("Отмена", "proto", icon="no")])
@@ -116,10 +118,12 @@ async def restore_file(m: Message, state: FSMContext, bot: Bot):
     try:
         await bot.download(doc, destination=archive)
         manifest = await asyncio.to_thread(backup.safe_extract, archive, os.path.join(d, "data"))
+        from ..restore_validation import inspect_restore
+        plan = await asyncio.to_thread(inspect_restore, os.path.join(d, "data"))
     except Exception as e:
         shutil.rmtree(d, ignore_errors=True)
         await _delete(wait)
-        msg = str(e) if isinstance(e, backup.BackupError) else f"не удалось прочитать файл: {e}"
+        msg = str(e) if isinstance(e, backup.BackupError) else "не удалось прочитать или проверить файл"
         return await show(m, f"<p>{em('error')} <b>Копия не подходит:</b> {esc(msg[:500])}</p>"
                              f"<p>На сервере ничего не изменилось. Пришли другой файл или нажми "
                              f"«Отмена».</p>", cancel)
@@ -127,6 +131,8 @@ async def restore_file(m: Message, state: FSMContext, bot: Bot):
     data_dir = os.path.join(d, "data")
     text = (f"<h3>{em('restore_backup')} Что будет восстановлено</h3>"
             + backup.describe(manifest, data_dir))
+    for warning in plan["warnings"]:
+        text += f"<p>{em('warn')} {esc(warning)}</p>"
     rows = []
     kind = manifest["type"]
     if kind == "amnezia-xray-archive":
@@ -142,20 +148,20 @@ async def restore_file(m: Message, state: FSMContext, bot: Bot):
                      f"</blockquote>")
         else:
             if kind == "full":
-                text += (f"<blockquote>{em('warn')} База бота будет заменена базой из копии "
-                         f"(пользователи, устройства, трафик). Затем протоколы поставятся по "
-                         f"очереди с ключами из копии — конфиги и подписки у людей останутся "
-                         f"прежними.</blockquote>")
+                text += (f"<blockquote>{em('warn')} Пользователи, устройства, трафик и списки будут взяты из копии. "
+                         f"Серверы и служебные ключи текущего контроллера сохранятся. Протоколы поставятся по "
+                         f"очереди с ключами из копии. Перед DNS-переходом потребуется проверка "
+                         f"неизменённых старых конфигов; сохранённая копия текущей базы нужна для отката.</blockquote>")
             rows.append([btn("Восстановить", "rsok", style="success", icon="restore_backup")])
     rows.append([btn("Отмена", "proto", icon="no")])
     await state.set_state(None)
-    await state.update_data(rs_dir=data_dir, rs_kind=kind)
+    await state.update_data(rs_dir=data_dir, rs_kind=kind, rs_confirmation=plan["confirmation"])
     await show(m, text, kb(*rows))
 
 
 @router.message(RestoreWait.file)
 async def restore_not_file(m: Message, state: FSMContext):
-    if not is_admin(m.from_user.id):
+    if not is_admin(m.from_user.id) or m.chat.type != "private" or m.chat.id != m.from_user.id:
         return await state.clear()
     if m.text and m.text.startswith("/"):
         await state.clear()
@@ -188,10 +194,11 @@ async def cb_restore_go(cb: CallbackQuery, state: FSMContext):
                                     f"{backup.TITLES.get(kind, kind)}")
         await prog.show()
         try:
-            done = await asyncio.to_thread(backup.restore, kind, d, prog)
+            done = await asyncio.to_thread(backup.restore, kind, d, prog, confirmation=data.get("rs_confirmation"))
         except Exception as e:
-            log.exception("restore failed")
-            return await prog.fail(e, kb([btn("Протоколы", "proto", icon="back")]))
+            log.warning("restore failed (%s)", type(e).__name__)
+            message = str(e) if isinstance(e, backup.BackupError) else "Восстановление не завершено. Проверь сохранённый журнал и snapshot; повторная установка поверх частичной не выполняется."
+            return await prog.fail(message, kb([btn("Протоколы", "proto", icon="back")]))
     log.info("restored %s: %s", kind, done)
     text, rows = await asyncio.to_thread(_reconcile_view, done)
     if kind == "full":

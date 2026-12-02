@@ -290,9 +290,8 @@ class Hysteria(Protocol):
         if not s.get("self_signed"):
             cert = os.path.join(certs_dir(), le_paths(s["domain"])[0])
             exp = cert_expiry(cert)
-            if not exp or exp < dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=3):
-                progress("Сертификат истёк или отсутствует — перевыпуск")
-                obtain_le(s["domain"])
+            if not exp or exp <= dt.datetime.now(dt.timezone.utc):
+                raise RuntimeError("Сертификат из копии отсутствует или истёк; сначала согласуй его обновление")
         progress(f"Скачивание образа {s.get('image', DEFAULT_IMAGE)}")
         docker("pull", s.get("image", DEFAULT_IMAGE), timeout=900)
         progress("Запись конфига")

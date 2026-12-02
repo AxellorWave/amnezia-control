@@ -550,7 +550,10 @@ def protocols_in(manifest: dict) -> list[str]:
 
 def conflicts(manifest: dict) -> list[str]:
     """Протоколы из копии, которые уже стоят на сервере (поверх не восстанавливаем)."""
-    res = [p for p in protocols_in(manifest) if detect.installed(p)]
+    # A full import replaces all protocol records, including those absent from
+    # the archive. Do not lose management of an unrelated installed protocol.
+    wanted = PROTOCOLS if manifest["type"] == "full" else protocols_in(manifest)
+    res = [p for p in wanted if detect.installed(p)]
     if "xray" in protocols_in(manifest) and detect.STATE.get("amnezia_xray"):
         # свой Xray можно ставить рядом только на свободный порт — проверит установка
         pass
@@ -559,9 +562,13 @@ def conflicts(manifest: dict) -> list[str]:
 
 # ============================================================== восстановление ===
 
-def restore(kind: str, d: str, progress, manifest: dict | None = None) -> list[str]:
+def restore(kind: str, d: str, progress, manifest: dict | None = None, *, confirmation=None) -> list[str]:
     """Восстановить протокол(ы) из распакованной копии. Возвращает восстановленные pid."""
-    manifest = manifest or _load_manifest(d)
+    from .restore_validation import inspect_restore
+    plan = inspect_restore(d, kind=kind)
+    if confirmation is not None and confirmation != plan["confirmation"]:
+        raise BackupError("Копия изменилась после предпросмотра; пришли её заново")
+    manifest = _load_manifest(d)  # Only the independently reverified manifest is used.
     if kind == "amnezia-xray-archive":
         raise BackupError("архив XRay от Amnezia хранится только для истории и не восстанавливается")
     busy = conflicts(manifest)
@@ -596,7 +603,6 @@ def restore_protocol(pid: str, d: str, progress, meta: dict | None = None) -> No
 def _restore_awg(d: str, progress) -> None:
     from .db import db, now
     from .protocols import awg_install
-    params = json.loads(_read(os.path.join(d, "container.json")) or b"{}")
     files = {}
     for name in awg_install.RESTORE_FILES:
         raw = _read(os.path.join(d, name))
@@ -604,8 +610,10 @@ def _restore_awg(d: str, progress) -> None:
             files["awg0.conf" if name == "wg0.conf" else name] = raw.decode()
     if "awg0.conf" not in files:
         raise BackupError("в копии нет awg0.conf")
-    from .protocols import awg
-    port = int(params.get("port") or awg.parse_server_conf(files["awg0.conf"])["port"])
+    from .restore_validation import validated_awg
+    normalized, _, _ = validated_awg({name: data.encode() for name, data in files.items()})
+    files["awg0.conf"] = normalized
+    port = int(normalized.split("ListenPort = ", 1)[1].splitlines()[0])
     r = awg_install.install(port, progress, restore_files=files)
     db.execute("INSERT OR REPLACE INTO protocols (id, origin, container, settings, installed_at) "
                "VALUES ('awg', 'bot', ?, ?, ?)",
@@ -619,12 +627,8 @@ def _restore_xray(d: str, progress) -> None:
     raw = _read(os.path.join(d, "settings.json"))
     if not raw:
         raise BackupError("в копии нет settings.json Xray")
-    s = json.loads(raw)
-    os.makedirs(xray.local_dir(), exist_ok=True)
-    cfg = _read(os.path.join(d, "config.json"))
-    if cfg:
-        with open(os.path.join(xray.local_dir(), "config.json"), "wb") as f:
-            f.write(cfg)
+    from .restore_validation import validated_settings
+    s = validated_settings("xray", raw)
     xray.XRAY.restore(s, progress)
 
 
@@ -633,6 +637,11 @@ def _restore_certs(d: str, links: dict, prefix: str) -> None:
     base = _certs_dir()
     if os.path.isdir(src):
         progress_copy(src, base)
+    _restore_certs_links(links, prefix)
+
+
+def _restore_certs_links(links: dict, prefix: str) -> None:
+    base = _certs_dir()
     for rel, target in (links or {}).items():
         if not _safe_name(rel) or not rel.startswith(prefix + "certs/"):
             continue
@@ -665,44 +674,67 @@ def _restore_hy2(d: str, progress, meta: dict) -> None:
     raw = _read(os.path.join(d, "settings.json"))
     if not raw:
         raise BackupError("в копии нет settings.json Hysteria 2")
-    s = json.loads(raw)
+    from .restore_validation import validated_settings, validated_certbot
+    from .remote_node import write_private
+    s = validated_settings("hy2", raw)
     local = hy.local_dir()
     os.makedirs(local, exist_ok=True)
     fdir = os.path.join(d, "files")
     if os.path.isdir(fdir):
-        for n in os.listdir(fdir):
-            shutil.copyfile(os.path.join(fdir, n), os.path.join(local, n))
-            os.chmod(os.path.join(local, n), 0o600 if n.endswith(".pem") and "key" in n else 0o644)
+        for n in ("cert.pem", "key.pem") if s["self_signed"] else ():
+            write_private(os.path.join(local, n), _read(os.path.join(fdir, n)))
     prefix = meta.get("_prefix", "")
-    _restore_certs(d, meta.get("links") or {}, prefix)
+    if not s["self_signed"]:
+        selected = {}
+        for root, _, names in os.walk(os.path.join(d, "certs")):
+            for name in names:
+                path = os.path.join(root, name)
+                selected[os.path.relpath(path, d).replace(os.sep, "/")] = _read(path)
+        for name, data in validated_certbot(selected, s["domain"]).items():
+            write_private(os.path.join(_certs_dir(), name[len("certs/"):]), data)
+        # Certificate links are limited to this lineage; other archived links and
+        # certbot configuration cannot become executable renewal hooks.
+        links = {name: target for name, target in (meta.get("links") or {}).items()
+                 if re.fullmatch(re.escape(prefix + f"certs/live/{s['domain']}/") + r"(?:cert|chain|fullchain|privkey)\.pem", name)
+                 and re.fullmatch(re.escape(f"../../archive/{s['domain']}/") + r"(?:cert|chain|fullchain|privkey)[0-9]+\.pem", target)}
+        _restore_certs_links(links, prefix)
     hy.HY2.restore(s, progress)
 
 
 def restore_full(d: str, progress, manifest: dict) -> list[str]:
-    """База — сразу (backup API в живое подключение), потом протоколы по очереди.
+    """Проверенные данные старого бота — атомарно, инфраструктура РФ сохраняется.
+    Перед изменением сохраняется SQLite snapshot текущего состояния.
     Список оставшихся протоколов — в restore_pending.json: если бот перезапустится
     посреди восстановления, resume_pending() продолжит."""
     progress("Проверка базы из копии")
-    snap = os.path.join(d, "bot.db")
-    try:
-        src = sqlite3.connect(f"file:{snap}?mode=ro", uri=True)
-        ok = src.execute("PRAGMA integrity_check").fetchone()[0]
-    except sqlite3.Error as e:
-        raise BackupError(f"база в копии повреждена: {e}") from e
-    if ok != "ok":
-        src.close()
-        raise BackupError(f"база в копии повреждена: {ok}")
+    from .restore_validation import trusted_database, inspect_restore, apply_legacy_data
+    plan = inspect_restore(d, kind="full")
     protos = protocols_in(manifest)
-    _write_pending({"dir": d, "protocols": protos, "done": [], "started": time.time()})
-    progress("Замена базы бота")
     from . import db as dbm
     from . import traffic
-    with traffic.traffic_lock:
+    # Keep the rollback snapshot outside the extracted archive and never overwrite
+    # an earlier snapshot. The application owns this SQL schema, not the archive.
+    fd, rollback = tempfile.mkstemp(prefix="before-restore-", suffix=".db", dir=os.path.dirname(d))
+    os.close(fd)
+    with trusted_database(os.path.join(d, "bot.db")) as prepared, traffic.traffic_lock:
+        previous = sqlite3.connect(rollback)
         try:
-            src.backup(dbm.db)
+            dbm.db.backup(previous)
         finally:
-            src.close()
-        dbm.init_db()                         # миграции схемы, если копия старее бота
+            previous.close()
+        _write_pending({"dir": d, "protocols": protos, "done": [], "started": time.time(),
+                        "rollback_db": rollback, "rollback_hash": sha256(_read(rollback)),
+                        "confirmation": plan["confirmation"]})
+        progress("Сохранена копия текущей базы; перенос проверенных данных с сохранением узлов")
+        database_path = next(row[2] for row in dbm.db.execute("PRAGMA database_list") if row[1] == "main")
+        if not database_path:
+            raise BackupError("Восстановление требует файловую SQLite-базу")
+        writer = sqlite3.connect(database_path, timeout=30)
+        try:
+            writer.execute("PRAGMA foreign_keys=ON")
+            apply_legacy_data(prepared, writer)
+        finally:
+            writer.close()
     done = []
     for pid in protos:
         meta = dict((manifest.get("protocols") or {}).get(pid) or {})
@@ -711,16 +743,16 @@ def restore_full(d: str, progress, manifest: dict) -> list[str]:
         progress(f"Восстановление: {TITLES[pid]}")
         restore_protocol(pid, os.path.join(d, pid), progress, meta)
         done.append(pid)
-        _write_pending({"dir": d, "protocols": protos, "done": done, "started": time.time()})
+        _write_pending({"dir": d, "protocols": protos, "done": done, "started": time.time(),
+                        "rollback_db": rollback, "rollback_hash": sha256(_read(rollback)),
+                        "confirmation": plan["confirmation"]})
     _clear_pending()
     return done
 
 
 def _write_pending(data: dict) -> None:
-    tmp = PENDING + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(data, f)
-    os.replace(tmp, PENDING)
+    from .remote_node import write_private
+    write_private(PENDING, json.dumps(data).encode())
 
 
 def _clear_pending() -> None:
@@ -740,15 +772,21 @@ async def resume_pending(bot) -> None:
             p = json.load(f)
         d = p["dir"]
         manifest = _load_manifest(d)
+        from .restore_validation import inspect_restore
+        plan = await asyncio.to_thread(inspect_restore, d, kind="full")
+        if p.get("confirmation") != plan["confirmation"]:
+            raise BackupError("План восстановления не подтверждён или изменился; требуется новый предпросмотр")
     except Exception as e:
-        log.warning("restore_pending.json unreadable: %s", e)
-        _clear_pending()
+        log.warning("restore_pending.json validation failed (%s)", type(e).__name__)
         return
     left = [x for x in p.get("protocols", []) if x not in p.get("done", [])]
     results = []
+    failed = False
+    done = list(p.get("done", []))
     for pid in left:
         if detect.installed(pid):
-            results.append(f"{em('warn')} {TITLES[pid]}: уже установлен, пропущен")
+            failed = True
+            results.append(f"{em('warn')} {TITLES[pid]}: найден частично установленный протокол; требуется проверка перед продолжением")
             continue
         meta = dict((manifest.get("protocols") or {}).get(pid) or {})
         meta["links"] = manifest.get("links") or {}
@@ -757,10 +795,15 @@ async def resume_pending(bot) -> None:
             await asyncio.to_thread(restore_protocol, pid, os.path.join(d, pid),
                                     lambda s: log.info("resume restore: %s", s), meta)
             results.append(f"{em('ok')} {TITLES[pid]}: восстановлен")
+            done.append(pid)
+            p["done"] = done
+            _write_pending(p)
         except Exception as e:
-            log.exception("resume restore %s failed", pid)
-            results.append(f"{em('error')} {TITLES[pid]}: <code>{esc(str(e)[:300])}</code>")
-    _clear_pending()
+            failed = True
+            log.warning("resume restore %s failed (%s)", pid, type(e).__name__)
+            results.append(f"{em('error')} {TITLES[pid]}: восстановление не подтверждено; журнал сохранён")
+    if not failed:
+        _clear_pending()
     for admin in ADMIN_IDS:
         await notify(bot, admin, f"<h3>{em('restore_backup')} Восстановление продолжено после "
                                  f"перезапуска</h3><p>" + ("<br>".join(results) or "Нечего делать.")
