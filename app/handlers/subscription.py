@@ -49,11 +49,6 @@ def ru_blocked_protocols() -> list[str]:
     return res
 
 
-HOW_TO_SPLIT = ("«Списки сервисов» → «Российские сервисы» → отметь нужное (или «Все сайты "
-                ".ru / .рф / .su») → режим «Всё через VPN, кроме выбранных» → «Получить файлы» → "
-                "своё приложение")
-
-
 def ru_notice() -> str:
     """Предупреждение про российские сайты для экранов подписки."""
     blocked = ru_blocked_protocols()
@@ -63,11 +58,9 @@ def ru_notice() -> str:
         return (f"<blockquote>{w}{w}{w} <b>На {esc(names)} российские сайты ЗАБЛОКИРОВАНЫ!</b> "
                 f"{w}{w}{w}<br>Банки, Госуслуги, Яндекс, VK, маркетплейсы и другие российские "
                 f"сайты через {'эти протоколы' if len(blocked) > 1 else 'этот протокол'} "
-                f"<b>не откроются</b>. Обязательно настрой раздельное туннелирование, чтобы "
-                f"они шли напрямую: {HOW_TO_SPLIT}.</blockquote>")
-    return (f"<blockquote>{em('idea')} Желательно настроить раздельное туннелирование: "
-            f"российские сайты пойдут напрямую — быстрее и без проблем с банками и "
-            f"Госуслугами. {HOW_TO_SPLIT}.</blockquote>")
+                f"<b>не откроются</b>. Сообщи администратору: это ограничение нужно "
+                f"исправить на сервере.</blockquote>")
+    return ""
 
 
 def sub_view(uid: int) -> tuple[str, InlineKeyboardMarkup]:
@@ -99,9 +92,6 @@ def sub_view(uid: int) -> tuple[str, InlineKeyboardMarkup]:
             [btn("v2RayTun", url=sub_server.open_url("v2raytun", t), icon="play"),
              btn("Hiddify", url=sub_server.open_url("hiddify", t), icon="play")],
             [btn("QR-код", "sub:qr", icon="qr"), btn("Как подключиться", "sg", icon="help")],
-            [btn("Списки сервисов", "routes", icon="globe",
-                 style="danger" if ru_blocked_protocols() else "primary"),
-             btn("Раздельное туннелирование", "sgs", icon="ip_change")],
             [btn("Устройства подписки", "subdev", icon="sub_devices")],
             [btn("Перевыпустить ссылку", "sub:reissue", icon="refresh"),
              btn("Не работает VPN", "sos", icon="sos")],
@@ -134,9 +124,6 @@ def devices_view(uid: int) -> tuple[str, InlineKeyboardMarkup]:
 
 def _with_notice(view: tuple[str, InlineKeyboardMarkup]) -> tuple[str, InlineKeyboardMarkup]:
     text, markup = view
-    markup.inline_keyboard.insert(0, [btn("Списки сервисов", "routes", icon="globe",
-                                          style="danger" if ru_blocked_protocols()
-                                          else "primary")])
     return text + ru_notice(), markup
 
 
