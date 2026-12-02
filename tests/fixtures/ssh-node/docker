@@ -1,0 +1,7 @@
+#!/bin/sh
+# Read-only Docker stand-in: this fixture tests real SSH/users/sudo, not Docker.
+if [ "$1" = info ]; then
+    printf '"fixture-docker"\n'
+    exit 0
+fi
+exit 1

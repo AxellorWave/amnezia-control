@@ -181,13 +181,17 @@ async def discover_host_key(target: Target):
 async def connect(target: Target, trusted_key: str, credentials: dict):
     if not trusted_key:
         raise HostKeyUnconfirmed("SSH host key needs administrator confirmation")
-    expected = public_key_text(asyncssh.import_public_key(trusted_key))
+    expected_key = asyncssh.import_public_key(trusted_key)
+    expected = public_key_text(expected_key)
 
     class PinnedClient(asyncssh.SSHClient):
         def validate_host_public_key(self, host, addr, port, key):
             return hmac.compare_digest(expected, public_key_text(key))
 
     options = _options(target)
+    # Also constrain algorithm negotiation. A server may legitimately have RSA,
+    # ECDSA and Ed25519 keys; a pinned Ed25519 key must not select another one.
+    options["known_hosts"] = ([expected_key], [], [])
     if bool(credentials.get("password")) == bool(credentials.get("private_key")):
         raise SSHUnavailable("provide either password or private key")
     try:

@@ -161,7 +161,9 @@ class Node:
 
     def probe(self):
         os_info = {}
-        for line in self.path("/etc/os-release").read_text().splitlines():
+        # /etc/os-release is normally a distro-owned symlink to /usr/lib/os-release.
+        # It is a fixed read-only input, unlike managed secret/output paths.
+        for line in (self.prefix / "etc/os-release").read_text().splitlines():
             key, _, value = line.partition("=")
             if key in ("ID", "VERSION_ID"):
                 os_info[key] = value.strip('"')
@@ -296,7 +298,7 @@ class Node:
             if len(fields) != 7 or fields[5] != home or fields[6] != "/bin/sh":
                 raise NodeError("service_account_conflict")
         else:
-            self.runner.run(["useradd", "--system", "--home-dir", home, "--shell", "/bin/sh", SERVICE_USER])
+            self.runner.run(["useradd", "--system", "--password", "*", "--home-dir", home, "--shell", "/bin/sh", SERVICE_USER])
         home_path = self.path(home)
         home_path.mkdir(parents=True, mode=0o755, exist_ok=True)
         os.chmod(home_path, 0o755)

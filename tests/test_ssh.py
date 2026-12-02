@@ -155,3 +155,21 @@ def test_live_local_ssh_discovery_password_key_and_changed_host(caplog):
     asyncio.run(scenario())
     for secret in ("test-only-password", "test-only-passphrase", "invalid-secret", "test-only-sudo", "wrong-sudo"):
         assert secret not in caplog.text
+
+
+def test_pinned_key_selects_its_algorithm_on_a_multikey_server():
+    async def scenario():
+        expected = asyncssh.generate_private_key("ssh-ed25519")
+        alternate = asyncssh.generate_private_key("ecdsa-sha2-nistp256")
+        class Server(asyncssh.SSHServer):
+            def begin_auth(self, username):
+                return False
+        listener = await asyncssh.create_server(Server, "127.0.0.1", 0, server_host_keys=[alternate, expected])
+        try:
+            async with connect(Target("127.0.0.1", listener.get_port(), "root"),
+                               public_key_text(expected), {"password": "unused-test-password"}) as connection:
+                assert public_key_text(connection.get_server_host_key()) == public_key_text(expected)
+        finally:
+            listener.close()
+            await listener.wait_closed()
+    asyncio.run(scenario())
