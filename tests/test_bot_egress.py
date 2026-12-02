@@ -252,9 +252,14 @@ def test_unavailable_group_keeps_current_policy_and_queue_failure_is_atomic(depl
 
 
 @pytest.mark.parametrize('healthy', [True, False])
-def test_vless_prepare_and_activation_prove_both_protocols_and_preserve_credentials(deployment, monkeypatch, healthy):
+@pytest.mark.parametrize('fresh', [True, False])
+def test_vless_prepare_and_activation_prove_both_protocols_and_preserve_credentials(deployment, monkeypatch, healthy, fresh):
     from app import vless_links, link_checks
     store, node, vault, _, _ = deployment
+    if fresh:
+        with store.conn:
+            store.conn.execute('DELETE FROM gateway_state')
+            store.conn.execute('DELETE FROM gateway_links')
     link_checks.migrate(store.conn)
     monkeypatch.setattr(vless_links, 'connect', egress.connect)
     configured = []
@@ -292,6 +297,8 @@ def test_vless_prepare_and_activation_prove_both_protocols_and_preserve_credenti
     assert run_once(store, handlers)
     assert store.get(activate)['state'] == 'succeeded'
     assert vless_links.active_transport(store.conn, node) == 'vless'
+    check = link_checks.enqueue_check(store, node, request_id=str(uuid.uuid4()))
+    store.cancel(check)
     # A runtime channel change must not depend on SSH to the old foreign LINK.
     @asynccontextmanager
     async def local_only(target, trusted, credentials):

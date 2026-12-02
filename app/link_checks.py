@@ -24,10 +24,9 @@ def migrate(conn):
 def enqueue_check(store, node_id, *, request_id):
     migrate(store.conn)
     node_id, request_id = str(uuid.UUID(node_id)), str(uuid.UUID(request_id))
-    gateway = store.conn.execute("SELECT parameters FROM gateway_state WHERE singleton=1 AND node_id=?", (node_id,)).fetchone()
-    if not gateway:
-        raise ValueError("connection is not configured")
-    desired = _desired(store.conn, node_id, json.loads(gateway[0])["parameters"])
+    from .bot_egress import _snapshot
+    desired = _snapshot(store.conn, node_id, 'link_a')
+    desired.pop('active')
     identifier = str(uuid.uuid5(uuid.UUID(request_id), "check-links"))
     with store._write():
         store.conn.execute("INSERT OR IGNORE INTO link_check_plans VALUES (?,?,?)", (identifier, node_id, json.dumps(desired, sort_keys=True)))
