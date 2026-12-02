@@ -63,7 +63,7 @@ def test_callbacks_exist():
 def test_required_clients():
     assert {"happ", "incy"} <= set(guides.SUB_CLIENTS)
     for c in guides.SUB_CLIENTS.values():
-        assert c["split"] and c["links"]
+        assert c["add"] and c["connect"] and c["links"]
 
 
 def test_incy_deeplink_registered():
