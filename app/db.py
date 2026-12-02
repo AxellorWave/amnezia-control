@@ -72,6 +72,8 @@ def init_db():
     migrate_jobs(db)
     from .ssh import migrate as migrate_ssh
     migrate_ssh(db)
+    from .node_setup import migrate as migrate_setup
+    migrate_setup(db)
     db.commit()
 
 

@@ -18,6 +18,7 @@ from ..server_inventory import (approval_details, approve_inventory, configured_
 from ..ssh import SSHUnavailable, Target
 from ..ui import btn, esc, kb, show
 from ..vault import SecretUnavailable
+from ..node_setup import enqueue_setup, preview_details, approve_setup
 
 
 router = Router()
@@ -28,6 +29,7 @@ class AddServer(StatesGroup):
     address = State()
     port = State()
     username = State()
+    mode = State()
     authentication = State()
     password = State()
     key = State()
@@ -90,6 +92,12 @@ def servers_view():
 STATE_NAMES = {"queued": "в очереди", "running": "выполняется", "waiting": "ждёт подтверждения",
                "succeeded": "готово", "failed": "ошибка", "cancelled": "отменена"}
 ERROR_NAMES = {
+    "unsupported_platform": "Платформа не поддерживается установщиком. Нужен Debian 12+ или Ubuntu 22+ на amd64.",
+    "root_privileges_required": "Не удалось получить root для установщика. Проверь права sudo именно на Python-исполнитель.",
+    "compatible_installation_required": "Совместимая управляемая установка не найдена. Существующий пользовательский AWG сохраняется; выбери «Настроить новый» для отдельных служебных компонентов.",
+    "node_identity_mismatch": "Идентичность удалённого узла не совпала. Требуется проверка администратора.",
+    "node_busy": "На узле ещё выполняется другая операция. Дождись её завершения и повтори проверку.",
+    "node_setup_failed": "Не удалось подготовить узел. Сохранившийся план можно проверить и повторить с новыми SSH-данными; чужие ресурсы не удаляются.",
     "host_key_changed": "Host key изменился. Проверь сервер через независимый канал.",
     "credential_unavailable": "Учётные данные отсутствуют или истёк срок их хранения. Запусти мастер заново.",
     "ssh_unavailable": "Не удалось подключиться или выполнить проверку по SSH. Проверь доступ и права.",
@@ -103,10 +111,21 @@ def job_view(job_id):
         job = store.get(str(uuid.UUID(job_id)))
         if not job:
             raise ValueError("unknown operation")
-        text = (f"<h3>Проверка сервера</h3><p>{STATE_NAMES[job['state']]} · {job['progress']}%</p>"
+        text = (f"<h3>{'Проверка сервера' if job['operation']=='inventory' else 'Подготовка сервера'}</h3><p>{STATE_NAMES[job['state']]} · {job['progress']}%</p>"
                 f"<p>Попытка {job['attempts']}. Шаг: <code>{esc(job['step'])}</code></p>")
         rows = []
-        if job["state"] == "waiting":
+        if job["state"] == "waiting" and job["step"] == "approve_setup":
+            details = preview_details(store, job["id"])
+            packages = ', '.join(details['missing_packages']) or 'уже установлены'
+            text += (f"<p>ОС: {esc(details['os'].get('ID','?'))} {esc(details['os'].get('VERSION_ID','?'))}. "
+                     f"Архитектура: {esc(details['architecture'])}.</p>"
+                     f"<p>Пакеты: {esc(packages)}.</p>"
+                     "<p>План: установить управляемый исполнитель, создать отдельную служебную учётную запись "
+                     "и SSH-ключ с принудительной командой, проверить доступ этим ключом.</p>"
+                     f"<p>Fingerprint служебного ключа: <code>{esc(details['service_fingerprint'])}</code>.</p>"
+                     "<p>Пользовательские контейнеры сохраняются. Настройка AWG и маршрутов будет отдельным шагом.</p>")
+            rows.append([btn("Применить план", f"srv:apply:{job['id']}:{details['confirmation']}", icon="install")])
+        elif job["state"] == "waiting":
             try:
                 details = approval_details(store, job["id"])
             except ValueError:
@@ -124,6 +143,8 @@ def job_view(job_id):
             text += "<p>Задачу выполняет отдельная служба. Если статус не меняется, проверь запуск worker на VPS.</p>"
         if job["error_code"]:
             text += f"<p>{esc(ERROR_NAMES.get(job['error_code'], 'Операция завершилась ошибкой; изменения не подтверждены.'))}</p>"
+        if job["state"] == "succeeded" and job["operation"] in ("bootstrap", "adopt"):
+            text += "<p>Управляемый исполнитель установлен, служебный SSH-доступ проверен отдельным подключением.</p>"
         report_row = store.conn.execute("SELECT data FROM node_inventory_reports WHERE job_id=?", (job["id"],)).fetchone()
         if report_row:
             report = json.loads(report_row[0])
@@ -195,8 +216,12 @@ async def cb_auth(cb, state: FSMContext):
 async def _queue(target, state):
     data = await state.get_data()
     try:
-        job_id = await asyncio.to_thread(_store_action, lambda store: enqueue_inventory(
-            store, data["node_id"], data["credential_ref"], request_id=data["request_id"]))
+        def enqueue(store):
+            if data.get("operation", "inventory") == "inventory":
+                return enqueue_inventory(store, data["node_id"], data["credential_ref"], request_id=data["request_id"])
+            return enqueue_setup(store, data["node_id"], data["credential_ref"], request_id=data["request_id"],
+                                 adopt=data["operation"] == "adopt")
+        job_id = await asyncio.to_thread(_store_action, enqueue)
     except Exception:
         return await show(target, "<p>Не удалось создать задачу. Отмени мастер и начни заново.</p>",
                           kb([btn("Отмена", "srv:cancel", icon="no")]))
@@ -236,6 +261,7 @@ async def _delete_message(message):
 @router.message(AddServer.address)
 @router.message(AddServer.port)
 @router.message(AddServer.username)
+@router.message(AddServer.mode)
 @router.message(AddServer.password)
 @router.message(AddServer.key)
 @router.message(AddServer.passphrase)
@@ -270,15 +296,15 @@ async def server_input(message, state: FSMContext, bot: Bot):
             target = Target(data["address"], data["port"], (text or "").strip())
             node_id = await asyncio.to_thread(_store_action, lambda store: register_target(store, data["node_id"], target))
             await state.update_data(node_id=node_id, username=target.username)
-            await state.set_state(AddServer.authentication)
-            return await show(message, "<p>Выбери способ SSH-доступа.</p>"
-                              "<p>Личный диалог с ботом не имеет сквозного шифрования. "
-                              "Попробую удалить сообщение с секретом, но это не гарантирует удаления всех копий. "
-                              "Для ввода непосредственно на VPS используй инструкцию docs/server-onboarding.md.</p>"
-                              f"<p>ID сервера: <code>{esc(node_id)}</code>.</p>",
-                              kb([btn("Пароль", "srv:password", icon="key"),
-                                  btn("Файл ключа", "srv:key", icon="file")],
+            await state.set_state(AddServer.mode)
+            return await show(message, "<p>Выбери действие. Сначала будут проверены fingerprint и состояние сервера; "
+                              "перед изменениями появится конкретный план.</p>",
+                              kb([btn("Настроить новый", "srv:mode:bootstrap", icon="install")],
+                                 [btn("Подключить существующий", "srv:mode:adopt", icon="server")],
+                                 [btn("Только проверить", "srv:mode:inventory", icon="status")],
                                  [btn("Отмена", "srv:cancel", icon="no")]))
+        if current == AddServer.mode.state:
+            return await show(message, "<p>Выбери действие кнопкой.</p>")
         if current == AddServer.authentication.state:
             return await show(message, "<p>Выбери пароль или файл ключа кнопкой.</p>")
         if current == AddServer.sudo_choice.state:
@@ -353,4 +379,35 @@ async def cb_cancel_job(cb):
         await show(cb, *(await asyncio.to_thread(job_view, job_id)))
     except ValueError:
         return await cb.answer("Операция уже запущена или завершена", show_alert=True)
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("srv:mode:"))
+@private_admin
+async def cb_mode(cb, state: FSMContext):
+    operation = cb.data[9:]
+    if await state.get_state() != AddServer.mode.state or operation not in ("inventory", "bootstrap", "adopt"):
+        return await cb.answer("Этот шаг уже устарел", show_alert=True)
+    await state.update_data(operation=operation)
+    await state.set_state(AddServer.authentication)
+    data = await state.get_data()
+    await show(cb, "<p>Выбери способ SSH-доступа.</p>"
+               "<p>Личный диалог с ботом не имеет сквозного шифрования. Попробую удалить сообщение "
+               "с секретом, но это не гарантирует удаления всех копий. Для ввода непосредственно "
+               "на VPS используй инструкцию docs/server-onboarding.md.</p>"
+               f"<p>ID сервера: <code>{esc(data['node_id'])}</code>.</p>",
+               kb([btn("Пароль", "srv:password", icon="key"), btn("Файл ключа", "srv:key", icon="file")],
+                  [btn("Отмена", "srv:cancel", icon="no")]))
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("srv:apply:"))
+@private_admin
+async def cb_apply_setup(cb):
+    try:
+        job_id, confirmation = cb.data[10:].split(":", 1)
+        await asyncio.to_thread(_store_action, lambda store: approve_setup(store, job_id, confirmation))
+        await show(cb, *(await asyncio.to_thread(job_view, job_id)))
+    except ValueError:
+        return await cb.answer("План изменился или подтверждение устарело", show_alert=True)
     await cb.answer()

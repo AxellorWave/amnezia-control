@@ -167,9 +167,21 @@ class Node:
                 os_info[key] = value.strip('"')
         arch = self.runner.run(["uname", "-m"]).strip()
         docker = self.runner.run(["docker", "info", "--format", "{{json .ServerVersion}}"], optional=True) if shutil.which("docker") else None
+        managed_node = None
+        managed_fence = 0
+        journal = self.state / "journal.db"
+        if journal.is_file() and not journal.is_symlink():
+            with sqlite3.connect("file:" + str(journal) + "?mode=ro", uri=True) as db:
+                row = db.execute("SELECT node_id, fence FROM owner").fetchone()
+                managed_node = row[0] if row else None
+                managed_fence = row[1] if row else 0
+        missing = [package for command, package in (("docker", "docker.io"), ("sudo", "sudo"), ("ip", "iproute2"), ("nft", "nftables"))
+                   if not shutil.which(command)]
         return {"os": os_info, "architecture": arch, "docker": bool(docker),
                 "free_bytes": shutil.disk_usage(self.prefix).free,
-                "machine": digest(self.path("/etc/machine-id").read_bytes()), "version": VERSION}
+                "machine": digest(self.path("/etc/machine-id").read_bytes()), "version": VERSION,
+                "uid": os.geteuid(), "missing_packages": missing, "managed_node": managed_node,
+                "managed_fence": managed_fence}
 
     def execute(self, request):
         if (not isinstance(request, dict) or set(request) != {"version", "node_id", "operation_id", "fence", "operation", "payload"}
@@ -273,6 +285,8 @@ class Node:
             source = source.encode()
         helper = self.path(HELPER)
         if helper.exists() and helper.read_bytes() != source:
+            if not helper.read_bytes().startswith(b'"""Standalone managed-node executor'):
+                raise NodeError("helper_path_conflict")
             write_private(self.state / "backups" / (digest(helper.read_bytes()) + ".py"), helper.read_bytes())
         write_private(helper, source, 0o755)
         account = self.runner.run(["getent", "passwd", SERVICE_USER], optional=True)
@@ -324,6 +338,13 @@ class Node:
             labels = existing.get("Config", {}).get("Labels", {})
             if labels.get("amnezia-control.node") != node_id or labels.get("amnezia-control.role") != role:
                 raise NodeError("foreign_container_conflict")
+            expected_command = ["-ec", start_command(name, settings["address"])]
+            compatible_mount = any(m.get("Source") == str(config) and m.get("Destination") == "/etc/awg/" + name + ".conf"
+                                   and m.get("RW") is False for m in existing.get("Mounts", []))
+            if (existing["Config"].get("Image") != IMAGE or existing["Config"].get("Entrypoint") != ["/bin/bash"]
+                    or existing["Config"].get("Cmd") != expected_command
+                    or existing.get("HostConfig", {}).get("NetworkMode") != "host" or not compatible_mount):
+                raise NodeError("incompatible_managed_container")
             if labels.get("amnezia-control.config") != checksum or not config.is_file() or digest(config.read_bytes()) != checksum:
                 raise NodeError("existing_link_config_mismatch")
             # Keep a private local adoption snapshot before recording ownership.
