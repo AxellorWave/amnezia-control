@@ -66,6 +66,8 @@ def init_db():
     # last_seen — когда человек последний раз был в сети именно в этом протоколе
     if "last_seen" not in [r[1] for r in db.execute("PRAGMA table_info(traffic)")]:
         db.execute("ALTER TABLE traffic ADD COLUMN last_seen TEXT")
+    from .inventory import migrate
+    migrate(db)
     db.commit()
 
 
