@@ -1,0 +1,157 @@
+import base64
+import json
+import os
+from pathlib import Path
+import sqlite3
+import uuid
+import fcntl
+import multiprocessing
+import signal
+import sys
+import time
+
+import pytest
+
+from app.remote_node import Node, NodeError, canonical, digest, validate_config
+from app.tunnels import create_pair
+
+
+class FakeRunner:
+    def __init__(self):
+        self.calls = []
+        self.existing = None
+        self.public = base64.b64encode(os.urandom(32)).decode()
+
+    def run(self, argv, **kwargs):
+        self.calls.append(argv)
+        if argv[:3] == ["getent", "passwd", "amnezia-control"]:
+            return None
+        if argv[:3] == ["docker", "inspect", "--type"]:
+            return json.dumps([self.existing]) if self.existing else None
+        if argv[:3] == ["ip", "link", "show"]:
+            return None
+        if argv[:2] == ["docker", "exec"]:
+            return self.public + "\n"
+        return "ok"
+
+
+@pytest.fixture
+def node(tmp_path, monkeypatch):
+    runner = FakeRunner()
+    node = Node(prefix=tmp_path, runner=runner, source=b"trusted-source")
+    node.probe = lambda: {"machine": "machine", "architecture": "x86_64", "os": {"ID": "debian", "VERSION_ID": "13"},
+                         "free_bytes": 2 * 1024 ** 3}
+    monkeypatch.setattr("app.remote_node.shutil.which", lambda command: "/usr/bin/" + command)
+    return node, runner
+
+
+def request(node_id, operation, payload, fence=1, operation_id=None):
+    return {"version": 1, "node_id": node_id, "operation_id": operation_id or str(uuid.uuid4()),
+            "fence": fence, "operation": operation, "payload": payload}
+
+
+def bootstrap(node):
+    node_id = str(uuid.uuid4())
+    key = "ssh-ed25519 " + base64.b64encode(b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20" + os.urandom(32)).decode()
+    req = request(node_id, "bootstrap", {"public_key": key, "machine": "machine", "install_packages": False})
+    node.execute(req)
+    return node_id, req
+
+
+def test_bootstrap_is_idempotent_and_forced_command_only(node):
+    executor, runner = node
+    node_id, req = bootstrap(executor)
+    calls = len(runner.calls)
+    assert executor.execute(req)["node_id"] == node_id
+    assert len(runner.calls) == calls
+    auth = executor.path("/var/lib/amnezia-control/service/.ssh/authorized_keys").read_text()
+    assert auth.startswith('restrict,command="sudo -n /usr/bin/python3 ')
+    assert "--stdio" in auth
+    helper = executor.path("/opt/amnezia-control/node/helper.py")
+    assert helper.read_bytes() == b"trusted-source"
+    assert helper.stat().st_mode & 0o777 == 0o755
+    journal = executor.state / "journal.db"
+    assert journal.stat().st_mode & 0o777 == 0o600
+
+
+def test_stale_fence_wrong_node_and_changed_operation_are_rejected(node):
+    executor, _ = node
+    node_id, req = bootstrap(executor)
+    with pytest.raises(NodeError, match="identity_mismatch"):
+        executor.execute(request(str(uuid.uuid4()), "status", {}, fence=2))
+    with pytest.raises(NodeError, match="stale"):
+        executor.execute(request(node_id, "configure_awg", {}, fence=1))
+    changed = dict(req, payload=dict(req["payload"], machine="other"))
+    with pytest.raises(NodeError, match="operation_identity"):
+        executor.execute(changed)
+
+
+def test_configs_forbid_hooks_paths_and_wireguard_substitution():
+    pair = create_pair("8.8.8.8")
+    assert validate_config(pair["foreign"], "foreign")["port"] == 51821
+    for modified in (pair["foreign"].replace("Table = off", "Table = auto"),
+                     pair["foreign"].replace("[Peer]", "PostUp = arbitrary shell\n[Peer]"),
+                     pair["foreign"].replace("HeaderProtectionKey", "UnexpectedKey")):
+        with pytest.raises(NodeError):
+            validate_config(modified, "foreign")
+
+
+def test_configure_and_adopt_preserve_keys_and_foreign_containers(node):
+    executor, runner = node
+    node_id, _ = bootstrap(executor)
+    config = create_pair("8.8.8.8")["foreign"]
+    result = executor.execute(request(node_id, "configure_awg", {"role": "link_a", "config": config}, fence=2))
+    assert result["state"] == "configured_unverified"
+    assert any(call[:2] == ["docker", "run"] for call in runner.calls)
+    runner.existing = {"Config": {"Labels": {"amnezia-control.node": "someone-else"}}, "State": {"Running": True}}
+    with pytest.raises(NodeError, match="foreign_container"):
+        executor.execute(request(node_id, "adopt_awg", {"role": "link_a", "config": config}, fence=3))
+    assert not any(call[:2] == ["docker", "rm"] for call in runner.calls)
+    runner.existing["Config"]["Labels"] = {"amnezia-control.node": node_id, "amnezia-control.role": "link_a",
+                                           "amnezia-control.config": digest(config.encode())}
+    previous_runs = sum(call[:2] == ["docker", "run"] for call in runner.calls)
+    executor.execute(request(node_id, "adopt_awg", {"role": "link_a", "config": config}, fence=4))
+    assert sum(call[:2] == ["docker", "run"] for call in runner.calls) == previous_runs
+    assert (executor.state / "backups" / ("ac-link-a-" + digest(config.encode()) + ".conf")).read_text() == config
+    assert "PrivateKey" not in " ".join(executor.runner.calls[-1])
+
+
+def test_command_keeps_node_lock_when_executor_is_killed(tmp_path):
+    marker = tmp_path / "child.pid"
+    node_id = str(uuid.uuid4())
+    command = "import os,time,pathlib;pathlib.Path(" + repr(str(marker)) + ").write_text(str(os.getpid()));time.sleep(2)"
+
+    def run():
+        class WaitingNode(Node):
+            def bootstrap(self, node_id, payload):
+                self.runner.run([sys.executable, "-c", command])
+                return {}
+        WaitingNode(prefix=tmp_path).execute(request(node_id, "bootstrap", {}))
+
+    process = multiprocessing.get_context("fork").Process(target=run)
+    process.start()
+    try:
+        deadline = time.monotonic() + 5
+        while not marker.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert marker.exists()
+        os.kill(process.pid, signal.SIGKILL)
+        process.join(timeout=2)
+        fd = os.open(tmp_path / "var/lib/amnezia-control/node/operation.lock", os.O_RDWR)
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            deadline = time.monotonic() + 5
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    assert time.monotonic() < deadline
+                    time.sleep(0.05)
+        finally:
+            os.close(fd)
+    finally:
+        if process.is_alive():
+            process.kill()
+        process.join(timeout=2)
