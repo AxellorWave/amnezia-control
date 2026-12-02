@@ -78,6 +78,7 @@ class SecretVault:
             raise SecretUnavailable("key path must not contain symlinks")
         _private_directory(key_file.parent)
         self.directory = _private_directory(directory)
+        self.key_file = key_file
         try:
             self.cipher = Fernet(_read_private(key_file, 1024).strip())
         except (ValueError, TypeError):
