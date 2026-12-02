@@ -16,6 +16,7 @@ from .node_pki import initialize_controller
 from .node_agent_setup import enqueue_agent, revoke_agent, migrate as migrate_agent
 from .ssh import HostTrust, Target
 from .link_setup import enqueue_links, approve_links, preview_details as links_preview
+from .bot_egress import enqueue_egress, approve_egress, preview_details as egress_preview
 
 
 def main():
@@ -68,6 +69,12 @@ def main():
     confirm_links = commands.add_parser("approve-links")
     confirm_links.add_argument("job_id")
     confirm_links.add_argument("--plan-hash", required=True)
+    egress = commands.add_parser("bot-egress", help="prepare a marked, guarded Bot API route through the foreign EXIT")
+    egress.add_argument("node_id")
+    egress.add_argument("--active", choices=("link_a", "link_b"), default="link_a")
+    confirm_egress = commands.add_parser("approve-bot-egress")
+    confirm_egress.add_argument("job_id")
+    confirm_egress.add_argument("--plan-hash", required=True)
     args = parser.parse_args()
     try:
         if args.command == "init-vault":
@@ -107,6 +114,11 @@ def main():
             elif args.command == "links":
                 print(enqueue_links(store, configured_vault(), args.node_id, request_id=str(uuid.uuid4()),
                                     subnet_a=args.subnet_a, subnet_b=args.subnet_b, port_a=args.port_a, port_b=args.port_b))
+            elif args.command == "bot-egress":
+                print(enqueue_egress(store, args.node_id, request_id=str(uuid.uuid4()), active=args.active))
+            elif args.command == "approve-bot-egress":
+                approve_egress(store, str(uuid.UUID(args.job_id)), args.plan_hash)
+                print("Bot API egress approved; external EXIT verification will run before success.")
             elif args.command == "approve-links":
                 approve_links(store, str(uuid.UUID(args.job_id)), args.plan_hash)
                 print("Link plan approved; transport verification will run independently of Telegram.")
@@ -141,7 +153,8 @@ def main():
                     raise ValueError("unknown job")
                 print(json.dumps({key: job[key] for key in ("id", "node_id", "state", "step", "progress", "error_code")}))
                 if job["state"] == "waiting":
-                    details = (links_preview(store, job["id"]) if job["step"] == "approve_links" else
+                    details = (egress_preview(store, job["id"]) if job["step"] == "approve_bot_egress" else
+                               links_preview(store, job["id"]) if job["step"] == "approve_links" else
                                preview_details(store, job["id"]) if job["step"] == "approve_setup" else approval_details(store, job["id"]))
                     print(json.dumps(details))
             elif args.command == "approve-setup":

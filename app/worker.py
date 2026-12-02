@@ -12,6 +12,7 @@ from .node_setup import migrate as migrate_setup, setup_handler
 from .node_agent_setup import migrate as migrate_agent, schedule_rotations
 from .node_pki import renew_controller_if_needed
 from .link_setup import migrate as migrate_links, links_handler
+from .bot_egress import migrate as migrate_egress, egress_handler
 
 
 def main():
@@ -29,8 +30,9 @@ def main():
     migrate_setup(store.conn)
     migrate_agent(store.conn)
     migrate_links(store.conn)
+    migrate_egress(store.conn)
     handlers = {"inventory": inventory_handler(), "bootstrap": setup_handler(), "adopt": setup_handler(),
-                "configure_links": links_handler()}
+                "configure_links": links_handler(), "apply_routes": egress_handler()}
     try:
         rotation_checked = 0
         while not stop.is_set():

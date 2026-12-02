@@ -23,6 +23,7 @@ from ..vault import SecretUnavailable
 from ..node_setup import enqueue_setup, preview_details, approve_setup, SetupError
 from ..node_agent_setup import enqueue_agent, revoke_agent, migrate as migrate_agent
 from ..link_setup import enqueue_links, approve_links, preview_details as links_preview
+from ..bot_egress import enqueue_egress, approve_egress, preview_details as egress_preview
 
 
 router = Router()
@@ -127,6 +128,9 @@ def node_view(node_id, *, revoke=False):
         local_service = store.conn.execute("SELECT state FROM node_services WHERE node_id='local'").fetchone()
         if ready and local_service and local_service[0] == "ready" and len(endpoints) == 3:
             rows.append([btn("Подготовить AWG-каналы", f"srv:links:{node_id}", icon="link")])
+            links = store.conn.execute("SELECT COUNT(*) FROM gateway_links WHERE node_id=? AND state IN ('configured','transport_verified')", (node_id,)).fetchone()[0]
+            if links == 2:
+                rows.append([btn("Telegram через EXIT", f"srv:egress:{node_id}", icon="link")])
         if revoke:
             text += "<p>Отозвать все служебные TLS-сертификаты этого узла? Отчёты будут отклоняться до нового подключения агента.</p>"
             rows.append([btn("Отозвать сертификаты", f"srv:revoke:{node_id}:{confirmation}", icon="revoke")])
@@ -191,6 +195,8 @@ async def cb_agent(cb):
 STATE_NAMES = {"queued": "в очереди", "running": "выполняется", "waiting": "ждёт подтверждения",
                "succeeded": "готово", "failed": "ошибка", "cancelled": "отменена"}
 ERROR_NAMES = {
+    "egress_setup_failed": "Не удалось настроить выход бота. Проверь версии исполнителей, конфликты firewall и наличие EXIT. Прямой обход не включается.",
+    "verification_failed": "Фактический выход через EXIT не подтверждён. Готовность не заявлена.",
     "link_setup_failed": "Не удалось подготовить AWG-каналы. Проверь конфликты портов, интерфейсов и версию исполнителей. Чужие ресурсы не удаляются.",
     "link_verification_failed": "Реальный обмен по одному из служебных AWG-каналов не подтверждён. Проверь UDP-порты и firewall провайдера; готовность выхода не заявлена.",
     "node_update_required": "Версия исполнителя узла требует обновления через SSH-мастер и новый предпросмотр плана.",
@@ -217,7 +223,12 @@ def job_view(job_id):
         text = (f"<h3>{'Проверка сервера' if job['operation']=='inventory' else 'Подготовка сервера'}</h3><p>{STATE_NAMES[job['state']]} · {job['progress']}%</p>"
                 f"<p>Попытка {job['attempts']}. Шаг: <code>{esc(job['step'])}</code></p>")
         rows = []
-        if job["state"] == "waiting" and job["step"] == "approve_links":
+        if job["state"] == "waiting" and job["step"] == "approve_bot_egress":
+            details = egress_preview(store, job["id"])
+            text += (f"<p>Telegram Bot API через {esc(details['active'].upper())}, выход <code>{esc(details['endpoints']['exit']['address'])}</code>.</p>"
+                     "<p>Установить отдельный маршрут бота и запрет прямого выхода через РФ? После настройки проверяется фактический EXIT. Пользовательские списки этим шагом ещё не применяются.</p>")
+            rows.append([btn("Настроить выход бота", f"srv:egrok:{job['id']}:{details['confirmation']}", icon="install")])
+        elif job["state"] == "waiting" and job["step"] == "approve_links":
             details = links_preview(store, job["id"])
             text += "<p>План: два отдельных AWG-канала с разными служебными ключами. После установки проверяется реальный обмен по каждому.</p>"
             for role in ("link_a", "link_b"):
@@ -261,6 +272,8 @@ def job_view(job_id):
                 text += "<p>Управляемый исполнитель установлен, служебный SSH-доступ проверен отдельным подключением.</p>"
         if job["state"] == "succeeded" and job["operation"] == "configure_links":
             text += "<p>По обоим AWG-интерфейсам подтверждён реальный обмен. Пользовательский выход через EXIT этим шагом ещё не проверяется.</p>"
+        if job["state"] == "succeeded" and job["operation"] == "apply_routes":
+            text += "<p>Маршрут бота настроен; внешний адрес проверен из РФ и совпал с EXIT. Запуск polling с этим маршрутом требует compose.egress overlay.</p>"
         report_row = store.conn.execute("SELECT data FROM node_inventory_reports WHERE job_id=?", (job["id"],)).fetchone()
         if report_row:
             report = json.loads(report_row[0])
@@ -294,6 +307,24 @@ async def cb_links(cb):
         await show(cb, *(await asyncio.to_thread(job_view, job_id)))
     except (ValueError, KeyError, IndexError, SecretUnavailable):
         return await cb.answer("Параметры изменились или исполнители не готовы. Обнови карточку и проверь подготовку РФ и Германии.", show_alert=True)
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("srv:egress:"))
+@router.callback_query(F.data.startswith("srv:egrok:"))
+@private_admin
+async def cb_egress(cb):
+    try:
+        values = cb.data.split(":")
+        if values[1] == "egress":
+            job_id = await asyncio.to_thread(_store_action, lambda store: enqueue_egress(
+                store, str(uuid.UUID(values[2])), request_id=str(uuid.uuid4())))
+        else:
+            job_id = str(uuid.UUID(values[2]))
+            await asyncio.to_thread(_store_action, lambda store: approve_egress(store, job_id, values[3]))
+        await show(cb, *(await asyncio.to_thread(job_view, job_id)))
+    except (ValueError, KeyError, IndexError, SecretUnavailable):
+        return await cb.answer("План изменился или оба AWG-канала ещё не настроены. Обнови карточку.", show_alert=True)
     await cb.answer()
 
 

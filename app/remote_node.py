@@ -15,6 +15,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -28,6 +29,8 @@ import pwd
 VERSION = 1
 REPORT_SOURCE_CAPABILITY = "report-sources-v1"
 LINK_SETUP_CAPABILITY = "awg-links-v1"
+BOT_EGRESS_CAPABILITY = "bot-egress-v1"
+BOT_MARK = 44050
 IMAGE = "amneziavpn/amneziawg-go@sha256:e6ac67745f024e3e41a4897b8e72f090cd15c375e42c7e3e6f9c981e057edafd"
 SERVICE_USER = "amnezia-control"
 HELPER = "/opt/amnezia-control/node/helper.py"
@@ -153,7 +156,10 @@ def validate_config(text, role):
                 raise ValueError()
         if "PersistentKeepalive" in peer and not 0 <= int(peer["PersistentKeepalive"]) <= 120:
             raise ValueError()
-        return {"port": int(interface["ListenPort"]), "address": str(address)}
+        mark = int(interface["FwMark"])
+        if not 1 <= mark <= 65535:
+            raise ValueError()
+        return {"port": int(interface["ListenPort"]), "address": str(address), "mark": mark}
     except (ValueError, KeyError, configparser.Error):
         raise NodeError("invalid_awg_config") from None
 
@@ -189,7 +195,8 @@ class Node:
                 row = db.execute("SELECT node_id, fence FROM owner").fetchone()
                 managed_node = row[0] if row else None
                 managed_fence = row[1] if row else 0
-        missing = [package for command, package in (("docker", "docker.io"), ("sudo", "sudo"), ("ip", "iproute2"), ("nft", "nftables"))
+        missing = [package for command, package in (("docker", "docker.io"), ("sudo", "sudo"), ("ip", "iproute2"), ("nft", "nftables"),
+                                                    ("iptables", "iptables"), ("sysctl", "procps"))
                    if not shutil.which(command)]
         return {"os": os_info, "architecture": arch, "docker": bool(docker),
                 "free_bytes": shutil.disk_usage(self.prefix).free,
@@ -205,7 +212,7 @@ class Node:
         # All remote/foreign nodes still require globally unique UUID identities.
         node_id = "local" if request["node_id"] == "local" else str(uuid.UUID(request["node_id"]))
         operation_id = str(uuid.UUID(request["operation_id"]))
-        if request["operation"] not in ("bootstrap", "configure_awg", "adopt_awg", "configure_agent", "status", "network_status", "probe_link"):
+        if request["operation"] not in ("bootstrap", "configure_awg", "adopt_awg", "configure_agent", "configure_bot_egress", "probe_bot_egress", "status", "network_status", "probe_link"):
             raise NodeError("unsupported_operation")
         if not isinstance(request["payload"], dict):
             raise NodeError("invalid_request")
@@ -249,7 +256,7 @@ class Node:
                 if request["payload"]:
                     raise NodeError("invalid_request")
                 return {"version": VERSION, "node_id": node_id, "fence": owner[1],
-                        "capabilities": [REPORT_SOURCE_CAPABILITY, LINK_SETUP_CAPABILITY]}
+                        "capabilities": [REPORT_SOURCE_CAPABILITY, LINK_SETUP_CAPABILITY, BOT_EGRESS_CAPABILITY]}
             if request["operation"] == "network_status":
                 if request["payload"]:
                     raise NodeError("invalid_request")
@@ -258,6 +265,8 @@ class Node:
                         "routes": json.loads(self.runner.run(["ip", "-j", "route", "show", "table", "main"]))}
             if request["operation"] == "probe_link":
                 return self.probe_link(node_id, request["payload"])
+            if request["operation"] == "probe_bot_egress":
+                return self.probe_bot_egress(node_id, request["payload"])
             payload_hash = digest(canonical({"operation": request["operation"], "payload": request["payload"]}))
             previous = db.execute("SELECT hash, state, result FROM operations WHERE id=?", (operation_id,)).fetchone()
             if previous and previous[0] != payload_hash:
@@ -276,6 +285,8 @@ class Node:
                 result = self.configure_awg(node_id, request["payload"], adopt=operation == "adopt_awg")
             elif operation == "configure_agent":
                 result = self.configure_agent(node_id, request["payload"])
+            elif operation == "configure_bot_egress":
+                result = self.configure_bot_egress(node_id, request["payload"])
             else:
                 if request["payload"]:
                     raise NodeError("invalid_request")
@@ -442,6 +453,194 @@ class Node:
         expected = next((line.split("=", 1)[1].strip() for line in config.splitlines() if line.startswith("Endpoint")), None)
         return {"role": role, "interface": name, "healthy": result is not None and (expected is None or endpoint == expected),
                 "peer": str(peer), "endpoint": endpoint, "state": "transport_only"}
+
+    def _iptables_rule(self, table, chain, rule):
+        prefix = ["iptables", "-w", "5", "-t", table]
+        if self.runner.run(prefix + ["-C", chain] + rule, optional=True) is None:
+            self.runner.run(prefix + ["-I", chain, "1"] + rule)
+
+    def _owned_chain(self, table, name, rules):
+        previous = self.runner.run(["iptables", "-w", "5", "-t", table, "-S", name], optional=True)
+        if previous is not None:
+            if any(line.startswith("-A ") and "amnezia-control-egress" not in line for line in previous.splitlines()):
+                raise NodeError("foreign_firewall_chain")
+            if not self.path(STATE + "/bot-egress.json").exists():
+                raise NodeError("foreign_firewall_chain")
+        else:
+            self.runner.run(["iptables", "-w", "5", "-t", table, "-N", name])
+        lines = ["*" + table, "-F " + name]
+        lines += ["-A " + name + " " + rule + " -m comment --comment amnezia-control-egress" for rule in rules]
+        self.runner.run(["iptables-restore", "--wait", "5", "--noflush"], data=("\n".join(lines) + "\nCOMMIT\n").encode())
+
+    def _egress_baseline(self, mode):
+        if mode == "local":
+            self._iptables_rule("filter", "OUTPUT", ["-m", "mark", "--mark", str(BOT_MARK), "-m", "comment", "--comment", "amnezia-control-egress-fallback", "-j", "DROP"])
+        else:
+            for name in ("ac-link-a", "ac-link-b"):
+                self._iptables_rule("filter", "FORWARD", ["-i", name, "-m", "comment", "--comment", "amnezia-control-egress-fallback", "-j", "DROP"])
+
+    def _egress_context(self, node_id, payload, *, validate_public=True):
+        if set(payload) != {"exit", "link_a", "link_b", "active"} or payload["active"] not in ("link_a", "link_b"):
+            raise NodeError("invalid_egress_policy")
+        for role in ("exit", "link_a", "link_b"):
+            if not isinstance(payload[role], str):
+                raise NodeError("invalid_egress_policy")
+            address = ipaddress.IPv4Address(payload[role])
+            if not address.is_global or address.is_multicast:
+                raise NodeError("invalid_egress_policy")
+        if len({payload[role] for role in ("exit", "link_a", "link_b")}) != 3:
+            raise NodeError("invalid_egress_policy")
+        mode = "local" if node_id == "local" else "foreign"
+        links = {}
+        for role in ("link_a", "link_b"):
+            name = "ac-" + role.replace("_", "-")
+            config = self.path(STATE + "/links/" + name + ".conf").read_text()
+            settings = validate_config(config, "ru" if mode == "local" else "foreign")
+            address = ipaddress.IPv4Interface(settings["address"])
+            if mode == "local" and f"Endpoint = {payload[role]}:{settings['port']}" not in config.splitlines():
+                raise NodeError("endpoint_identity_mismatch")
+            links[role] = {"name": name, "local": str(address.ip),
+                           "ru": str(address.ip if mode == "local" else next(ip for ip in address.network.hosts() if ip != address.ip)),
+                           "port": settings["port"], "mark": settings["mark"]}
+            if settings["mark"] != (44001 if role == "link_a" else 44002):
+                raise NodeError("invalid_transport_mark")
+        routes = json.loads(self.runner.run(["ip", "-j", "route", "show", "default"]))
+        defaults = sorted((route for route in routes if route.get("dst") == "default"), key=lambda route: route.get("metric", 0))
+        if (not defaults or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,14}", defaults[0].get("dev", ""))
+                or defaults[0]["dev"] in ("ac-link-a", "ac-link-b")):
+            raise NodeError("unsupported_public_route")
+        if mode == "foreign" and validate_public:
+            interfaces = json.loads(self.runner.run(["ip", "-j", "address", "show"]))
+            present = {entry["local"] for interface in interfaces for entry in interface.get("addr_info", []) if entry.get("family") == "inet"}
+            if payload["exit"] not in present:
+                raise NodeError("protected_exit_missing")
+        return mode, links, defaults[0]["dev"]
+
+    def _apply_egress(self, node_id, payload, *, activate):
+        mode, links, public = self._egress_context(node_id, payload)
+        self._egress_baseline(mode)
+        if mode == "local":
+            self._owned_chain("filter", "AC_BOT_GUARD", ["-o ac-link-a -j RETURN", "-o ac-link-b -j RETURN", "-j DROP"])
+            self._iptables_rule("filter", "OUTPUT", ["-m", "mark", "--mark", str(BOT_MARK), "-j", "AC_BOT_GUARD"])
+            rules = json.loads(self.runner.run(["ip", "-j", "rule", "show"]))
+            matches = [rule for rule in rules if rule.get("priority") == 1050]
+            if any(str(rule.get("table")) != str(BOT_MARK) or int(str(rule.get("fwmark", "0")), 0) != BOT_MARK for rule in matches):
+                raise NodeError("foreign_policy_rule")
+            if not matches:
+                self.runner.run(["ip", "rule", "add", "priority", "1050", "fwmark", str(BOT_MARK), "lookup", str(BOT_MARK)])
+            self.runner.run(["ip", "route", "replace", "unreachable", "default", "metric", "32760", "table", str(BOT_MARK)])
+            if activate:
+                chosen = links[payload["active"]]
+                for link in links.values():
+                    self.runner.run(["sysctl", "-w", "net.ipv4.conf." + link["name"] + ".rp_filter=2"])
+                self.runner.run(["ip", "route", "replace", "default", "dev", chosen["name"], "src", chosen["local"], "metric", "10", "table", str(BOT_MARK)])
+            self.runner.run(["iptables", "-w", "5", "-D", "OUTPUT", "-m", "mark", "--mark", str(BOT_MARK), "-m", "comment", "--comment", "amnezia-control-egress-fallback", "-j", "DROP"], optional=True)
+            write_private(self.path(STATE + "/bot-egress-ready.json"), canonical({"boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(), "mark": BOT_MARK, "guarded": True}))
+        else:
+            self.runner.run(["sysctl", "-w", "net.ipv4.ip_forward=1"])
+            nat, forward, tagging = [], [], []
+            for role, link in links.items():
+                # The userspace tunnel can otherwise reply from the main IP,
+                # causing peer roaming from LINK-B to LINK-A. Only marked outer
+                # UDP is bound here; decrypted traffic has a different mark.
+                nat.append(f"-m mark --mark {link['mark']} -p udp --sport {link['port']} -o {public} -j SNAT --to-source {payload[role]}")
+                tagging.append(f"-i {link['name']} -s {link['ru']}/32 -j MARK --set-mark 44150")
+                nat.append(f"-m mark --mark 44150 -s {link['ru']}/32 -o {public} -j SNAT --to-source {payload['exit']}")
+                forward += [f"-i {link['name']} -s {link['ru']}/32 -o {public} -j ACCEPT",
+                            f"-o {link['name']} -d {link['ru']}/32 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT"]
+            forward += ["-i ac-link-a -j DROP", "-i ac-link-b -j DROP"]
+            self._owned_chain("mangle", "AC_DE_TAG", tagging)
+            self._iptables_rule("mangle", "PREROUTING", ["-j", "AC_DE_TAG"])
+            self._owned_chain("nat", "AC_DE_NAT", nat)
+            self._iptables_rule("nat", "POSTROUTING", ["-j", "AC_DE_NAT"])
+            self._owned_chain("filter", "AC_DE_FWD", forward)
+            self._iptables_rule("filter", "FORWARD", ["-j", "AC_DE_FWD"])
+            for link in links.values():
+                self.runner.run(["iptables", "-w", "5", "-D", "FORWARD", "-i", link["name"], "-m", "comment", "--comment", "amnezia-control-egress-fallback", "-j", "DROP"], optional=True)
+
+    def configure_bot_egress(self, node_id, payload):
+        mode, _, _ = self._egress_context(node_id, payload)
+        path = self.path(STATE + "/bot-egress.json")
+        if path.exists():
+            previous = json.loads(path.read_text())
+            if previous.get("node_id") != node_id or previous.get("policy", {}).get("exit") != payload["exit"]:
+                raise NodeError("protected_exit_conflict")
+        else:
+            chains = (("filter", "AC_BOT_GUARD"),) if mode == "local" else (("nat", "AC_DE_NAT"), ("filter", "AC_DE_FWD"), ("mangle", "AC_DE_TAG"))
+            for table, chain in chains:
+                if self.runner.run(["iptables", "-w", "5", "-t", table, "-S", chain], optional=True) is not None:
+                    raise NodeError("foreign_firewall_chain")
+            if mode == "local":
+                rules = json.loads(self.runner.run(["ip", "-j", "rule", "show"]))
+                tables = json.loads(self.runner.run(["ip", "-j", "route", "show", "table", "all"]))
+                routes = [route for route in tables if str(route.get("table")) == str(BOT_MARK)]
+                if any(rule.get("priority") == 1050 for rule in rules) or routes:
+                    raise NodeError("foreign_policy_rule")
+        units = {}
+        for phase in ("guard", "routes"):
+            name = "amnezia-control-egress-" + phase
+            unit = ("# managed amnezia-control egress\n[Unit]\nDescription=Managed VPN egress " + phase + "\n"
+                    "Wants=network-online.target\nAfter=network-online.target\n" +
+                    ("Before=docker.service\n" if phase == "guard" else "After=docker.service amnezia-control-egress-guard.service\nRequires=amnezia-control-egress-guard.service\n") +
+                    "[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/usr/bin/python3 " + HELPER + " --egress-" + phase + " " + mode +
+                    "\n[Install]\nWantedBy=multi-user.target\n")
+            target = self.path("/etc/systemd/system/" + name + ".service")
+            if target.exists() and not target.read_text().startswith("# managed amnezia-control egress\n"):
+                raise NodeError("foreign_egress_service")
+            units[target] = unit
+        write_private(path, canonical({"version": 1, "node_id": node_id, "policy": payload}))
+        self._apply_egress(node_id, payload, activate=True)
+        for target, unit in units.items():
+            write_private(target, unit.encode(), 0o644)
+        self.runner.run(["systemctl", "daemon-reload"])
+        self.runner.run(["systemctl", "enable", "amnezia-control-egress-guard.service", "amnezia-control-egress-routes.service"])
+        return {"node_id": node_id, "state": "configured_unverified", "mark": BOT_MARK}
+
+    def restore_egress(self, mode, *, activate):
+        self._egress_baseline(mode)
+        configuration = json.loads(self.path(STATE + "/bot-egress.json").read_text())
+        if (configuration["node_id"] == "local") != (mode == "local"):
+            raise NodeError("node_identity_mismatch")
+        if activate and mode == "local":
+            for _ in range(30):
+                if all(self.runner.run(["ip", "link", "show", "dev", name], optional=True) is not None for name in ("ac-link-a", "ac-link-b")):
+                    break
+                time.sleep(1)
+        self._apply_egress(configuration["node_id"], configuration["policy"], activate=activate)
+
+    def probe_bot_egress(self, node_id, payload):
+        if node_id != "local" or payload:
+            raise NodeError("invalid_egress_probe")
+        try:
+            ready = json.loads(self.path(STATE + "/bot-egress-ready.json").read_text())
+        except (OSError, ValueError):
+            raise NodeError("egress_guard_unavailable") from None
+        if ready != {"boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(), "mark": BOT_MARK, "guarded": True}:
+            raise NodeError("egress_guard_unavailable")
+        def marked_connection(address, timeout, source_address=None):
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                sock.settimeout(timeout)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, BOT_MARK)
+                sock.connect(address)
+                return sock
+            except BaseException:
+                sock.close()
+                raise
+        connection = http.client.HTTPSConnection("api.ipify.org", timeout=10, context=ssl.create_default_context())
+        connection._create_connection = marked_connection
+        try:
+            connection.request("GET", "/")
+            response = connection.getresponse()
+            body = response.read(65)
+            if response.status != 200 or len(body) > 64:
+                raise NodeError("egress_probe_failed")
+            address = str(ipaddress.IPv4Address(body.decode().strip()))
+            return {"address": address, "mark": BOT_MARK}
+        except (OSError, ValueError, UnicodeError, http.client.HTTPException):
+            raise NodeError("egress_probe_failed") from None
+        finally:
+            connection.close()
 
     def configure_agent(self, node_id, payload):
         fields = {"url", "private_key", "certificate", "ca_certificate", "key_password", "protected_exit"}
@@ -619,5 +818,9 @@ def main():
 if __name__ == "__main__":
     if sys.argv[1:] == ["--agent"]:
         agent_loop()
+    elif len(sys.argv) == 3 and sys.argv[1] in ("--egress-guard", "--egress-routes") and sys.argv[2] in ("local", "foreign"):
+        if os.geteuid() != 0:
+            raise SystemExit("root required")
+        Node().restore_egress(sys.argv[2], activate=sys.argv[1] == "--egress-routes")
     else:
         main()
