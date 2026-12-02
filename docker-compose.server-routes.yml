@@ -4,5 +4,8 @@ services:
     environment:
       SERVER_MANAGEMENT_MARK: "44060"
   worker:
+    # Socket marks must be assigned in the host namespace; veth crossings scrub
+    # them, which would otherwise let user destination rules capture SSH repair.
+    network_mode: host
     environment:
       SERVER_MANAGEMENT_MARK: "44060"
