@@ -194,3 +194,58 @@ def test_refresh_reports_partial_failure_and_retains_last_good_source(deployment
     retained = store.conn.execute("SELECT networks,error_code FROM server_route_sources WHERE url='https://bad.example/ip'").fetchone()
     assert json.loads(retained[0]) == ['1.1.1.1/32']
     assert retained[1] == 'fetch_failed'
+
+
+@pytest.mark.parametrize('bad_source', [False, True])
+def test_group_selection_fetches_and_applies_without_preview(deployment, monkeypatch, bad_source):
+    from app import routes, server_route_jobs, service_groups
+    store, _, vault, _, _ = deployment
+    monkeypatch.setattr(routes, 'SERVICES', {'one': {'title': 'One', 'cidrs': ['8.8.8.0/24']},
+                                          'two': {'title': 'Two', 'sources': [('cidr', 'https://example.com/ip')]}})
+    monkeypatch.setattr(service_groups, 'fetch_ips', lambda url: b'broken' if bad_source else b'126.0.0.0/7\n::1')
+    monkeypatch.setattr(server_route_jobs, 'connect', egress.connect)
+    applied = []
+    async def rpc(logical, request, **kwargs):
+        if request['operation'] == 'status':
+            return {'node_id': 'local', 'version': 1, 'fence': 50, 'capabilities': ['user-policy-v1']}
+        assert request['operation'] == 'apply_user_policy'
+        applied.append(request['payload']['policy'])
+        return {'state': 'applied', 'digest': request['payload']['digest']}
+    monkeypatch.setattr(server_route_jobs, 'remote_call', rpc)
+    with store.conn:
+        store.conn.execute('UPDATE server_route_settings SET manual_foreign=?,manual_direct=?', ('["1.1.1.1/32"]', '["4.4.4.4/32"]'))
+    first_request = str(uuid.uuid4())
+    first = service_groups.enqueue_change(store, ['one'], 'enable', request_id=first_request)
+    assert service_groups.enqueue_change(store, ['one'], 'enable', request_id=first_request) == first
+    with pytest.raises(ValueError):
+        service_groups.enqueue_change(store, ['two'], 'enable', request_id=first_request)
+    last = service_groups.enqueue_change(store, ['two'], 'enable', request_id=str(uuid.uuid4()))
+    assert service_groups.requested(store.conn) == ['one', 'two']
+    handlers = {'apply_routes': server_route_jobs.routes_dispatch(lambda: vault)}
+    assert run_once(store, handlers)
+    assert store.get(first)['state'] == 'succeeded' and not applied  # Superseded, not applied.
+    assert run_once(store, handlers)
+    assert store.get(last)['state'] == 'succeeded'
+    expected = ['1.1.1.1/32', '8.8.8.0/24'] + ([] if bad_source else ['126.0.0.0/8'])
+    assert applied == [{'foreign': expected, 'direct': ['4.4.4.4/32'], 'mode': 'selected_foreign', 'ipv6': 'blocked'}]
+    latest = store.conn.execute('SELECT unavailable,applied_version FROM server_route_group_plans ORDER BY revision DESC LIMIT 1').fetchone()
+    assert json.loads(latest[0]) == (['two'] if bad_source else []) and latest[1]
+
+
+def test_unavailable_group_keeps_current_policy_and_queue_failure_is_atomic(deployment, monkeypatch):
+    from app import routes, server_route_jobs, service_groups
+    store, _, vault, _, _ = deployment
+    monkeypatch.setattr(routes, 'SERVICES', {'empty': {'title': 'Empty', 'sources': [('cidr', 'https://example.com/ip')]}})
+    monkeypatch.setattr(service_groups, 'fetch_ips', lambda url: b'broken')
+    previous = tuple(store.conn.execute('SELECT * FROM server_route_settings').fetchone())
+    identifier = service_groups.enqueue_change(store, ['empty'], 'toggle', request_id=str(uuid.uuid4()))
+    assert run_once(store, {'apply_routes': server_route_jobs.routes_dispatch(lambda: vault)})
+    assert store.get(identifier)['state'] == 'failed'
+    assert tuple(store.conn.execute('SELECT * FROM server_route_settings').fetchone()) == previous
+    def broken(*args, **kwargs):
+        raise RuntimeError('queue unavailable')
+    monkeypatch.setattr(store, 'enqueue', broken)
+    with pytest.raises(RuntimeError):
+        service_groups.enqueue_change(store, ['empty'], 'disable', request_id=str(uuid.uuid4()))
+    assert service_groups.requested(store.conn) == ['empty']
+    assert store.conn.execute('SELECT count(*) FROM server_route_group_plans').fetchone()[0] == 1

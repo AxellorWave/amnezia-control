@@ -33,3 +33,39 @@ def test_manual_ip_editor_preserves_existing_entries(monkeypatch):
         state.update_data.assert_not_awaited()
         assert "Список не изменён" in show.call_args.args[1]
     asyncio.run(scenario())
+
+
+def test_category_selection_queues_application_and_shows_groups_with_ips(monkeypatch, tmp_path):
+    from app import routes
+    from app.db import init_db
+    from app.jobs import JobStore
+    from app.service_groups import requested
+    path = tmp_path / 'bot.db'
+    store = JobStore(path)
+    init_db(store.conn)
+    monkeypatch.setattr(ui, 'DB_PATH', str(path))
+    monkeypatch.setattr(routes, 'SERVICES', {'one': {'title': 'First'}, 'two': {'title': 'Second'}})
+    monkeypatch.setattr(routes, 'TOPICS', [('topic', 'Topic', ['one', 'two'])])
+    monkeypatch.setattr(routes, 'TOPIC_OF', {'one': 'topic', 'two': 'topic'})
+    monkeypatch.setattr(ui, 'show', AsyncMock())
+    watched = []
+    monkeypatch.setattr(ui, 'watch', lambda *args: watched.append(args))
+    async def scenario():
+        state = AsyncMock()
+        state.get_data.return_value = {}
+        cb = SimpleNamespace(from_user=SimpleNamespace(id=1), message=SimpleNamespace(chat=SimpleNamespace(id=1, type='private')),
+                             answer=AsyncMock(), data='sp:all:topic')
+        await ui.callback(cb, state, AsyncMock())
+        assert requested(store.conn) == ['one', 'two']
+        assert watched and len(watched) == 1
+        current = ui.selection()
+        text, _ = ui.ips_view(current, 'foreign')
+        assert 'First' in text and 'Second' in text
+        assert store.conn.execute("SELECT count(*) FROM server_jobs WHERE operation='apply_routes' AND state='queued'").fetchone()[0] == 1
+        cb.data = 'sp:none:topic'
+        await ui.callback(cb, state, AsyncMock())
+        assert requested(store.conn) == []
+    try:
+        asyncio.run(scenario())
+    finally:
+        store.close()

@@ -1,5 +1,6 @@
 """Private admin controls for the shared server-side destination policy."""
 import asyncio
+import ipaddress
 import json
 import uuid
 from datetime import datetime, timezone
@@ -14,7 +15,8 @@ from ..access import is_admin
 from ..config import DB_PATH
 from ..jobs import JobStore
 from ..job_progress import watch
-from ..server_route_jobs import enqueue_policy, enqueue_refresh
+from ..server_route_jobs import enqueue_policy
+from ..service_groups import requested, enqueue_change, build_candidate
 from ..ui import btn, em, esc, kb, kv, show
 from .servers_admin import private_admin
 
@@ -38,7 +40,7 @@ def store_action(action):
 def selection():
     def load(store):
         row = store.conn.execute("SELECT * FROM server_route_settings WHERE singleton=1").fetchone()
-        return {key: json.loads(row[key]) for key in ("services", "manual_foreign", "manual_direct")}
+        return {"services": requested(store.conn), **{key: json.loads(row[key]) for key in ("manual_foreign", "manual_direct")}}
     return store_action(load)
 
 
@@ -59,7 +61,8 @@ def home_view(current=None):
                       ("Подсетей через Германию", str(len(actual["foreign"]))),
                       ("Исключений через Россию", str(len(actual["direct"]))),
                       ("Групп в выбранном списке", str(len(chosen["services"])))])
-                + "<p>Изменения вступят в силу после предпросмотра и нажатия «Применить».</p>")
+                + "<p>Группы применяются автоматически при выборе. Ручные IP — после предпросмотра и нажатия «Применить».</p>")
+        text += group_status()
         return text, kb([btn("IP через Германию", "sp:ips:foreign", icon="globe")],
                         [btn("Группы сервисов", "sp:groups", icon="group")],
                         [btn("Дополнительные настройки", "sp:advanced", icon="edit")],
@@ -78,22 +81,55 @@ def ips_view(chosen, mode):
     text = (f"<h2>{em('globe')} {title}</h2><pre>{esc(shown)}</pre>"
             f"<p>Ручных записей: {len(values)}. Дополнительно учитываются выбранные группы.</p>"
             "<p>Принимаются IPv4 и подсети CIDR. Можно прислать текст или файл .txt.</p>")
+    if mode == 'foreign':
+        names = ', '.join(routes.SERVICES[key]['title'] for key in chosen['services'] if key in routes.SERVICES) or 'не выбраны'
+        text += f"<p><b>Выбранные группы:</b> {esc(names)}.</p><p>Группы добавляются к ручным IP и применяются автоматически. Статус применения — в разделе групп.</p>"
     return text, kb([btn("Добавить IP / файл", f"sp:add:{mode}", style="primary", icon="add")],
                     [btn("Заменить ручной список", f"sp:replace:{mode}", icon="edit")],
                     [btn("Очистить ручной список", f"sp:clear:{mode}", icon="trash")],
                     [btn("Маршрутизация", "sp", icon="back")])
 
 
-def groups_view(chosen, topic=None):
+def groups_view(chosen, topic=None, job_id=None):
+    status = group_status(job_id)
     if topic:
-        group = next(item for item in routes.TOPICS if item[0] == topic)
+        group = next((item for item in routes.TOPICS if item[0] == topic), None)
+        if not group:
+            raise ValueError('unknown topic')
         rows = [[btn(routes.SERVICES[key]["title"], f"sp:toggle:{key}", icon="online" if key in chosen["services"] else "offline"),
                  btn("Источники IP", f"sp:source:{key}")] for key in group[2]]
-        rows += [[btn("Обновить IP выбранных групп", "sp:refresh", icon="refresh")], [btn("Все группы", "sp:groups", icon="back")]]
-        return f"<h2>{em('group')} {esc(group[1])}</h2><p>Отметь группы, которые должны идти через Германию.</p>", kb(*rows)
-    return f"<h2>{em('group')} Группы сервисов</h2><p>Выбрано: {len(chosen['services'])}</p>", kb(
+        rows += [[btn("Выбрать все", f"sp:all:{topic}", icon="ok"), btn("Снять все", f"sp:none:{topic}", icon="trash")],
+                 [btn("Обновить IP выбранных групп", "sp:refresh", icon="refresh")], [btn("Все группы", "sp:groups", icon="back")]]
+        return (f"<h2>{em('group')} {esc(group[1])}</h2><p>Отметь группы для Германии. IP загрузятся и применятся автоматически. Общие сети CDN могут затронуть другие сайты.</p>" + status), kb(*rows)
+    return (f"<h2>{em('group')} Группы сервисов</h2><p>Выбрано: {len(chosen['services'])}. Выбор применяется автоматически.</p>" + status), kb(
         *[[btn(title, f"sp:topic:{key}", icon="group")] for key, title, _ in routes.TOPICS],
         [btn("Маршрутизация", "sp", icon="back")])
+
+
+def group_status(job_id=None):
+    def view(store):
+        row = store.conn.execute('''SELECT p.services,p.unavailable,p.applied_version,j.state,j.progress,j.error_code
+            FROM server_route_group_plans p JOIN server_jobs j ON json_extract(j.parameters,'$.plan_ref')=p.id
+            WHERE (? IS NULL OR j.id=?) ORDER BY p.revision DESC LIMIT 1''', (job_id, job_id)).fetchone()
+        if not row:
+            return ''
+        if row['state'] in ('queued', 'running'):
+            text = f"<p><b>Загружаем IP и применяем выбор · {row['progress']}%</b></p>"
+        elif row['applied_version']:
+            text = '<p><b>Доступные группы применены к серверной маршрутизации.</b></p>'
+            applied = store.conn.execute('SELECT policy FROM server_route_versions WHERE id=?', (row['applied_version'],)).fetchone()
+            wide = [value for value in json.loads(applied[0])['foreign'] if ipaddress.IPv4Network(value).prefixlen < 16]
+            if wide:
+                text += '<p>Широкие сети: ' + esc(', '.join(wide[:8])) + f' (всего {len(wide)}). Они могут направлять через Германию и другие сайты.</p>'
+        elif row['state'] == 'succeeded':
+            text = '<p>Выбор обновлён следующей задачей.</p>'
+        else:
+            text = '<p><b>Применить выбор не удалось. Предыдущие маршруты сохранены.</b></p>'
+        missing = [routes.SERVICES[key]['title'] for key in json.loads(row['unavailable']) if key in routes.SERVICES]
+        if missing:
+            text += '<p>Пока нет доступных IPv4: ' + esc(', '.join(missing)) + '. Эти группы ещё не направлены через Германию. Проверь их источники или добавь IP вручную.</p>'
+        return text
+    return store_action(view)
 
 
 def source_view(key):
@@ -110,6 +146,9 @@ def source_view(key):
             if cached and cached[2]:
                 text += " Последняя попытка не удалась; сохранены прежние корректные IP."
             text += "</p>"
+            filtered = store.conn.execute('SELECT ignored_ipv6,excluded FROM server_route_source_filters WHERE service=? AND url=?', (key, url)).fetchone()
+            if filtered and (filtered[0] or json.loads(filtered[1])):
+                text += f"<p>Пропущено IPv6: {filtered[0]}. Исключены служебные диапазоны: {esc(', '.join(json.loads(filtered[1])) or 'нет')}.</p>"
         if not sources:
             text += "<p>Внешних IPv4-источников нет. Используются встроенные IP; адреса можно добавить вручную.</p>"
         text += "<p>Доменные списки и автоматическое определение сайта не используются. Общие сети CDN могут затронуть другие сайты.</p>"
@@ -119,6 +158,7 @@ def source_view(key):
 
 def preview_view(chosen, rollback=False):
     def view(store):
+        unavailable = []
         if rollback:
             row = store.conn.execute("""SELECT previous.* FROM server_route_settings s
                 JOIN server_route_versions current ON current.id=s.current_version
@@ -130,7 +170,7 @@ def preview_view(chosen, rollback=False):
                          "manual_foreign": selected["manual_foreign"], "origins": json.loads(row["origins"]),
                          "warnings": [], "conflicts": [], "wide_networks": [], "added": [], "removed": []}
         else:
-            candidate = policy.build_preview(store.conn, routes.SERVICES, **chosen)
+            candidate, unavailable = build_candidate(store.conn, **chosen)
         identifier, digest = policy.save_draft(store.conn, candidate)
         text = (f"<h2>{em('edit')} {'Откат правил' if rollback else 'Изменения маршрутов'}</h2>"
                 + kv([("Подсетей через Германию", str(len(candidate["policy"]["foreign"]))),
@@ -138,6 +178,8 @@ def preview_view(chosen, rollback=False):
                       ("Добавлено / удалено", f"{len(candidate['added'])} / {len(candidate['removed'])}")]))
         if candidate["conflicts"]:
             text += "<p>Есть пересечения. Явные исключения через Россию имеют приоритет.</p>"
+        if unavailable:
+            text += '<p>Нет доступных IPv4 для групп: ' + esc(', '.join(routes.SERVICES[key]['title'] for key in unavailable)) + '. Доступные группы включены в план.</p>'
         if candidate["warnings"]:
             text += "<p>Часть источников недоступна или устарела. Сохранены последние корректные IP; ручные записи не удаляются.</p>"
         if not candidate["policy"]["foreign"]:
@@ -165,7 +207,7 @@ def job_view(identifier):
             text += f"<p>Источников: {summary[0]}. Обновлено: {summary[1]}. С ошибкой: {summary[2]}.</p>"
             if summary[2]:
                 text += "<p>Неудачные источники не очищают сохранённые IP.</p>"
-            if job['state'] == 'succeeded':
+            if job['state'] == 'succeeded' and job['operation'] == 'inventory':
                 text += "<p>Для применения обновлённых IP открой «Предпросмотр и применение».</p>"
         if job["error_code"]:
             text += "<p>Применение не подтверждено. Проверь связь с сервером и повтори действие. Прямой обход через РФ не включается.</p>"
@@ -180,6 +222,7 @@ async def callback(cb: CallbackQuery, state: FSMContext, bot: Bot):
     await cb.answer()
     await state.set_state(None)
     chosen = await draft(state)
+    chosen['services'] = await asyncio.to_thread(store_action, lambda store: requested(store.conn))
     values = cb.data.split(":")
     action = values[1] if len(values) > 1 else "home"
     try:
@@ -199,15 +242,21 @@ async def callback(cb: CallbackQuery, state: FSMContext, bot: Bot):
             result = ips_view(chosen, values[2])
         elif action == "ips":
             result = ips_view(chosen, values[2])
-        elif action in ("groups", "topic", "toggle"):
+        elif action in ("groups", "topic", "toggle", "all", "none"):
             topic = values[2] if action == "topic" else None
-            if action == "toggle":
-                key = values[2]
-                if key not in routes.SERVICES:
-                    raise ValueError("Группа не найдена.")
-                chosen["services"] = sorted(set(chosen["services"]) ^ {key})
-                topic = routes.TOPIC_OF[key]
-            result = groups_view(chosen, topic)
+            if action in ('toggle', 'all', 'none'):
+                if action == 'toggle':
+                    key = values[2]
+                    topic, keys, mode = routes.TOPIC_OF[key], [key], 'toggle'
+                else:
+                    topic = values[2]
+                    keys = next((item[2] for item in routes.TOPICS if item[0] == topic), None)
+                    if keys is None:
+                        raise ValueError('unknown topic')
+                    mode = 'enable' if action == 'all' else 'disable'
+                identifier = await asyncio.to_thread(store_action, lambda store: enqueue_change(store, keys, mode, request_id=str(uuid.uuid4())))
+                chosen['services'] = await asyncio.to_thread(store_action, lambda store: requested(store.conn))
+            result = await asyncio.to_thread(groups_view, chosen, topic, identifier if action in ('toggle', 'all', 'none') else None)
         elif action == "source":
             result = await asyncio.to_thread(source_view, values[2])
         elif action in ("preview", "rollback"):
@@ -216,7 +265,7 @@ async def callback(cb: CallbackQuery, state: FSMContext, bot: Bot):
             identifier = await asyncio.to_thread(store_action, lambda store: enqueue_policy(store, values[2], values[3], request_id=str(uuid.uuid5(uuid.UUID(values[2]), "apply-policy")), accept_wide=action == "wide"))
             result = await asyncio.to_thread(job_view, identifier)
         elif action == "refresh":
-            identifier = await asyncio.to_thread(store_action, lambda store: enqueue_refresh(store, chosen["services"], request_id=str(uuid.uuid4())))
+            identifier = await asyncio.to_thread(store_action, lambda store: enqueue_change(store, chosen["services"], 'refresh', request_id=str(uuid.uuid4())))
             result = await asyncio.to_thread(job_view, identifier)
         elif action == "job":
             result = await asyncio.to_thread(job_view, values[2])
@@ -233,6 +282,8 @@ async def callback(cb: CallbackQuery, state: FSMContext, bot: Bot):
         await show(cb, *result)
         if action in ("ok", "wide", "refresh", "job"):
             watch(cb.message, values[2] if action == "job" else identifier, job_view)
+        elif action in ('toggle', 'all', 'none'):
+            watch(cb.message, identifier, lambda job: groups_view(chosen, topic, job))
     except (ValueError, KeyError, IndexError) as error:
         messages = {"service_has_no_ipv4": "В выбранной группе пока нет IPv4. Обнови IP групп или добавь адреса вручную.",
                     "choose service groups": "Сначала выбери группы сервисов.",
