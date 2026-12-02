@@ -1,0 +1,8 @@
+# Add when enabling the shared server policy, along with managed bot egress.
+services:
+  bot:
+    environment:
+      SERVER_MANAGEMENT_MARK: "44060"
+  worker:
+    environment:
+      SERVER_MANAGEMENT_MARK: "44060"

@@ -6,7 +6,9 @@ Only fixed, read-only inspection commands are exposed here.
 import asyncio
 import hmac
 import ipaddress
+import os
 import re
+import socket
 import sqlite3
 import time
 from contextlib import asynccontextmanager
@@ -156,6 +158,27 @@ def _options(target):
                 connect_timeout=10, login_timeout=15)
 
 
+async def management_socket(target):
+    """Keep controller SSH independent of destination-based user routes."""
+    mark = os.getenv("SERVER_MANAGEMENT_MARK", "0")
+    if mark == "0":
+        return None
+    if mark != "44060":
+        raise SSHUnavailable("invalid management socket mark")
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, 44060)
+        sock.setblocking(False)
+        await asyncio.wait_for(asyncio.get_running_loop().sock_connect(sock, (target.address, target.port)), 10)
+        return sock
+    except (OSError, asyncio.TimeoutError):
+        sock.close()
+        raise SSHUnavailable("marked management connection failed") from None
+    except BaseException:
+        sock.close()
+        raise
+
+
 async def discover_host_key(target: Target):
     """Read an UNTRUSTED key without offering any credentials or accepting it."""
     found = []
@@ -165,8 +188,13 @@ async def discover_host_key(target: Target):
             found.append(key)
             return False
 
+    sock = None
     try:
-        async with asyncssh.connect(**_options(target), client_factory=DiscoveryClient,
+        sock = await management_socket(target)
+        options = _options(target)
+        if sock is not None:
+            options["sock"] = sock
+        async with asyncssh.connect(**options, client_factory=DiscoveryClient,
                                     password_auth=False, public_key_auth=False):
             pass
     except asyncssh.HostKeyNotVerifiable:
@@ -174,6 +202,9 @@ async def discover_host_key(target: Target):
             return found[0]
     except (asyncssh.Error, OSError, asyncio.TimeoutError):
         pass
+    finally:
+        if sock is not None:
+            sock.close()
     raise SSHUnavailable("unable to discover SSH host key")
 
 
@@ -194,21 +225,37 @@ async def connect(target: Target, trusted_key: str, credentials: dict):
     options["known_hosts"] = ([expected_key], [], [])
     if bool(credentials.get("password")) == bool(credentials.get("private_key")):
         raise SSHUnavailable("provide either password or private key")
+    sock = None
     try:
         if credentials.get("private_key"):
             options["client_keys"] = [asyncssh.import_private_key(
                 credentials["private_key"], passphrase=credentials.get("passphrase"))]
         options["password"] = credentials.get("password")
+        sock = await management_socket(target)
+        if sock is not None:
+            options["sock"] = sock
         connection = await asyncssh.connect(**options, client_factory=PinnedClient)
     except asyncssh.HostKeyNotVerifiable:
+        if sock is not None:
+            sock.close()
         raise HostKeyChanged("SSH host key changed; connection refused") from None
     except (asyncssh.Error, OSError, asyncio.TimeoutError, ValueError):
+        if sock is not None:
+            sock.close()
         raise SSHUnavailable("SSH authentication or connection failed") from None
+    except BaseException:
+        if sock is not None:
+            sock.close()
+        raise
     try:
         yield connection
     finally:
         connection.close()
-        await connection.wait_closed()
+        try:
+            await connection.wait_closed()
+        finally:
+            if sock is not None:
+                sock.close()
 
 
 # No substitutions from Telegram or archived files are used in these commands.
