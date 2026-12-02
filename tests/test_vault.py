@@ -102,7 +102,8 @@ def test_record_symlink_and_hardlink_rejected(vault, tmp_path):
 def test_invalid_credential_inputs(vault):
     store, _, _ = vault
     for credentials in ({}, {"password": "a", "private_key": "b"},
-                        {"password": "a", "passphrase": "b"}, {"shell": "command"}):
+                        {"password": "a", "passphrase": "b"}, {"shell": "command"},
+                        {"password": "a", "sudo_password": "first\nsecond"}):
         with pytest.raises(ValueError):
             store.put("node", "ssh_bootstrap", credentials)
     with pytest.raises(ValueError):

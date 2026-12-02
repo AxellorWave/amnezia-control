@@ -22,6 +22,7 @@ def main():
     method.add_argument("--password", action="store_true", help="prompt locally without echo")
     method.add_argument("--key-file", help="read a private local file with restricted permissions")
     inventory.add_argument("--ask-passphrase", action="store_true")
+    inventory.add_argument("--ask-sudo-password", action="store_true")
     status = commands.add_parser("status")
     status.add_argument("job_id")
     approve = commands.add_parser("approve")
@@ -56,6 +57,8 @@ def main():
                     credentials = {"private_key": _read_private(Path(args.key_file), 65536).decode()}
                     if args.ask_passphrase:
                         credentials["passphrase"] = getpass.getpass("SSH key passphrase: ")
+                if args.ask_sudo_password:
+                    credentials["sudo_password"] = getpass.getpass("Sudo password: ")
                 vault = configured_vault()
                 reference = vault.put(node_id, "ssh_bootstrap", credentials)
                 try:

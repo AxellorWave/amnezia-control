@@ -96,6 +96,15 @@ def test_live_local_ssh_discovery_password_key_and_changed_host(caplog):
 
         async def handler(process):
             commands.append(process.command)
+            if process.command == "sudo -S -p '' -- id -u":
+                supplied = await process.stdin.readline()
+                if supplied == "test-only-sudo\n":
+                    process.stdout.write("0\n")
+                    process.exit(0)
+                else:
+                    process.stderr.write("authentication failed\n")
+                    process.exit(1)
+                return
             if process.command == "id -u":
                 process.stdout.write("0\n")
             elif process.command == "cat /etc/os-release":
@@ -116,6 +125,12 @@ def test_live_local_ssh_discovery_password_key_and_changed_host(caplog):
                 assert result["stdout"] == "0\n" and result["exit_status"] == 0
                 with pytest.raises(ValueError):
                     await inspect(conn, "arbitrary shell")
+                with pytest.raises(ValueError):
+                    await inspect(conn, "identity", password="test-only-sudo")
+                with pytest.raises(ValueError):
+                    await inspect(conn, "sudo_with_password")
+                assert (await inspect(conn, "sudo_with_password", password="test-only-sudo"))["stdout"] == "0\n"
+                assert (await inspect(conn, "sudo_with_password", password="wrong-sudo"))["exit_status"] == 1
                 with pytest.raises(SSHUnavailable, match="limit"):
                     await inspect(conn, "ports")
             encrypted = client_key.export_private_key(passphrase="test-only-passphrase").decode()
@@ -131,11 +146,12 @@ def test_live_local_ssh_discovery_password_key_and_changed_host(caplog):
             with pytest.raises(SSHUnavailable):
                 async with connect(target, public_key_text(discovered), {"password": "invalid-secret"}):
                     pytest.fail("wrong password was accepted")
-            assert commands == ["id -u", "ss -H -lntu", "cat /etc/os-release"]
+            assert commands == ["id -u", "sudo -S -p '' -- id -u", "sudo -S -p '' -- id -u",
+                                "ss -H -lntu", "cat /etc/os-release"]
         finally:
             listener.close()
             await listener.wait_closed()
 
     asyncio.run(scenario())
-    for secret in ("test-only-password", "test-only-passphrase", "invalid-secret"):
+    for secret in ("test-only-password", "test-only-passphrase", "invalid-secret", "test-only-sudo", "wrong-sudo"):
         assert secret not in caplog.text

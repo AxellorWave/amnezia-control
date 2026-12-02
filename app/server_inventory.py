@@ -136,7 +136,13 @@ def summarize(results):
             fields = line.split()
             if len(fields) >= 5 and fields[0] in ("tcp", "udp"):
                 ports.append({"transport": fields[0], "local": _text(fields[4])})
-    return {"os": os_info, "uid": uid, "passwordless_sudo": results["sudo"]["exit_status"] == 0,
+    sudo_with_password = results.get("sudo_with_password")
+    sudo_verified = (sudo_with_password["exit_status"] == 0 and sudo_with_password["stdout"].strip() == "0"
+                     if sudo_with_password else None)
+    passwordless_sudo = results["sudo"]["exit_status"] == 0
+    return {"os": os_info, "uid": uid, "passwordless_sudo": passwordless_sudo,
+            "sudo_with_password": sudo_verified,
+            "privileged": uid == 0 or passwordless_sudo or sudo_verified is True,
             "available_kib": available_kib,
             "docker_available": results["docker"]["exit_status"] == 0,
             "containers": containers, "public_ipv4": sorted(set(public_ipv4)),
@@ -171,6 +177,14 @@ async def _perform(store, job, vault_factory):
             store.checkpoint(job["id"], job["lease_token"], step="inspect_" + operation,
                              progress=10 + index * 8)
             results[operation] = await inspect(connection, operation)
+        if results["identity"]["stdout"].strip() != "0" and credentials.get("sudo_password"):
+            store.checkpoint(job["id"], job["lease_token"], step="inspect_sudo_password", progress=92)
+            results["sudo_with_password"] = await inspect(connection, "sudo_with_password",
+                                                          password=credentials["sudo_password"])
+            if (results["sudo_with_password"]["exit_status"] == 0
+                    and results["sudo_with_password"]["stdout"].strip() == "0"):
+                results["firewall_with_password"] = await inspect(connection, "firewall_with_password",
+                                                                  password=credentials["sudo_password"])
     report = summarize(results)
     # Recheck ownership and target revision before accepting the observation.
     with store._write():

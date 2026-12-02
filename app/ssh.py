@@ -212,20 +212,27 @@ INSPECTIONS = {
     "os": "cat /etc/os-release",
     "identity": "id -u",
     "sudo": "sudo -n true",
+    "sudo_with_password": "sudo -S -p '' -- id -u",
     "disk": "df -Pk /",
     "docker": "docker version --format '{{json .}}'",
     "containers": "docker ps -a --format '{{json .}}'",
     "addresses": "ip -j address show",
     "routes": "ip -j route show table all",
     "ports": "ss -H -lntu",
-    "firewall": "sudo -n nft -j list ruleset",
+    "firewall": 'if [ "$(id -u)" -eq 0 ]; then nft -j list ruleset; else sudo -n nft -j list ruleset; fi',
+    "firewall_with_password": "sudo -S -p '' -- nft -j list ruleset",
 }
 
 
-async def inspect(connection, operation):
+async def inspect(connection, operation, *, password=None):
     """Bounded read-only command output. Raw results are never logged here."""
     if operation not in INSPECTIONS:
         raise ValueError("unsupported inspection")
+    if operation.endswith("_with_password"):
+        if not isinstance(password, str) or not password or len(password) > 4096 or any(c in password for c in "\r\n\x00"):
+            raise ValueError("sudo password must be a nonempty single line")
+    elif password is not None:
+        raise ValueError("this operation does not accept a password")
     process = None
 
     async def bounded_read(reader):
@@ -242,6 +249,10 @@ async def inspect(connection, operation):
     try:
         async with asyncio.timeout(20):
             process = await connection.create_process(INSPECTIONS[operation], encoding="utf-8", errors="replace")
+            if password is not None:
+                process.stdin.write(password + "\n")
+                await process.stdin.drain()
+            process.stdin.write_eof()
             async with asyncio.TaskGroup() as tasks:
                 stdout_task = tasks.create_task(bounded_read(process.stdout))
                 stderr_task = tasks.create_task(bounded_read(process.stderr))

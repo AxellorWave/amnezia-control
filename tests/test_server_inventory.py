@@ -148,3 +148,14 @@ def test_worker_starts_without_telegram_credentials(tmp_path):
     result = subprocess.run([sys.executable, "-m", "app.worker", "--once"], env=env,
                             capture_output=True, text=True, timeout=15)
     assert result.returncode == 0, result.stderr
+
+
+def test_sudo_requires_a_verified_root_identity():
+    results = {name: {"exit_status": 1, "stdout": "", "stderr": ""} for name in INSPECTIONS}
+    results["identity"] = {"exit_status": 0, "stdout": "1000", "stderr": ""}
+    results["sudo_with_password"] = {"exit_status": 0, "stdout": "", "stderr": ""}
+    assert not summarize(results)["privileged"]
+    results["sudo_with_password"]["stdout"] = "0\n"
+    report = summarize(results)
+    assert report["privileged"] and report["sudo_with_password"]
+    assert not report["passwordless_sudo"]
