@@ -37,6 +37,12 @@ async def touch_middleware(handler, event, data):
 
 async def main():
     logging.basicConfig(level=logging.INFO)
+    from .controller_migration import standby
+    if standby():
+        log.info('Controller standby: polling, notifications and automatic maintenance are disabled')
+        await sub_server.start()
+        await asyncio.Event().wait()
+        return
     st = await asyncio.to_thread(detect.refresh)  # бот стартует и на пустом сервере
     if not st["docker"]:
         log.warning("Docker недоступен: %s", st["error"])

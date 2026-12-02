@@ -31,6 +31,12 @@ def main():
     stop = threading.Event()
     for signum in (signal.SIGTERM, signal.SIGINT):
         signal.signal(signum, lambda *_: stop.set())
+    from .controller_migration import standby
+    if standby():
+        logging.info('Controller standby: queued management and certificate maintenance are disabled')
+        if not args.once:
+            stop.wait()
+        return
     store = JobStore(path)
     migrate_setup(store.conn)
     migrate_agent(store.conn)
