@@ -126,7 +126,9 @@ async def deliver_notifications(conn, bot, admin_ids, *, send=None):
     admin_ids = sorted(set(admin_ids))
     if not admin_ids:
         return
-    titles = {"agent_online": "Узел установил защищённую служебную связь",
+    titles = {"resource_high": "Высокая нагрузка на сервер: три последовательных замера выше 90%",
+              "resource_recovered": "Нагрузка сервера вернулась ниже 80%",
+              "agent_online": "Узел установил защищённую служебную связь",
               "addresses_changed": "Назначение адресов узла изменилось",
               "exit_missing": "Настроенный EXIT не обнаружен на интерфейсах узла. Автоматическая замена EXIT запрещена",
               "replacement_candidate": "Обнаружен кандидат на замену LINK. Он ещё не проверен и не принят в резерв",
@@ -138,9 +140,15 @@ async def deliver_notifications(conn, bot, admin_ids, *, send=None):
         for admin_id in admin_ids:
             if conn.execute("SELECT 1 FROM node_event_deliveries WHERE event_id=? AND admin_id=?", (event["id"], admin_id)).fetchone():
                 continue
+            details = event['details']
+            if event['kind'] in ('resource_high', 'resource_recovered'):
+                data = json.loads(details)
+                metric = {'cpu': 'Процессор', 'memory': 'Память', 'disk': 'Диск'}.get(data['metric'], 'Ресурс')
+                node = conn.execute('SELECT name FROM nodes WHERE id=?', (event['node_id'],)).fetchone()
+                details = (node[0] if node else 'Сервер') + ' · ' + metric + f": {data['percent']:.1f}%"
             text = (f"<h3>{esc(titles.get(event['kind'], 'Событие управляемого узла'))}</h3>"
                     f"<p>Узел: <code>{esc(event['node_id'])}</code></p>"
-                    f"<p>{esc(event['details'])}</p>")
+                    f"<p>{esc(details)}</p>")
             try:
                 sent = await send(bot, admin_id, text)
             except Exception:

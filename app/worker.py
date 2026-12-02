@@ -17,6 +17,7 @@ from .link_checks import migrate as migrate_checks
 from .server_routes import migrate as migrate_routes
 from .server_route_jobs import routes_dispatch, inventory_dispatch
 from .vless_links import migrate as migrate_vless, links_dispatch
+from .node_resources import start_sampler
 
 
 def main():
@@ -38,6 +39,7 @@ def main():
     migrate_checks(store.conn)
     migrate_routes(store.conn)
     migrate_vless(store.conn)
+    sampler = start_sampler(path, stop) if not args.once else None
     handlers = {"inventory": inventory_dispatch(), "bootstrap": setup_handler(), "adopt": setup_handler(),
                 "configure_links": links_dispatch(), "apply_routes": routes_dispatch()}
     try:
@@ -61,6 +63,9 @@ def main():
             if not processed:
                 stop.wait(1)
     finally:
+        stop.set()
+        if sampler:
+            sampler.join(timeout=3)
         store.close()
 
 

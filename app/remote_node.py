@@ -36,6 +36,7 @@ VLESS_IMAGE = "ghcr.io/sagernet/sing-box@sha256:c1e01e2d32bfae60218f9678e7367ed7
 VLESS_MARK = 44061
 VLESS_PORT = 443
 VLESS_HEALTH_PORT = 19090
+RESOURCE_CAPABILITY = "resources-v1"
 BOT_MARK = 44050
 USER_MARK = 44051
 IMAGE = "amneziavpn/amneziawg-go@sha256:e6ac67745f024e3e41a4897b8e72f090cd15c375e42c7e3e6f9c981e057edafd"
@@ -71,6 +72,28 @@ def canonical(value):
 
 def digest(value):
     return hashlib.sha256(value).hexdigest()
+
+
+def resource_snapshot(proc=Path('/proc'), sysfs=Path('/sys'), root=Path('/')):
+    """Fixed, bounded host counters; never enumerate processes or credentials."""
+    cpu = [int(value) for value in (proc / 'stat').read_text().splitlines()[0].split()[1:9]]
+    memory = {}
+    for line in (proc / 'meminfo').read_text().splitlines():
+        key, value = line.split(':', 1)
+        if key in ('MemTotal', 'MemAvailable'):
+            memory[key] = int(value.split()[0]) * 1024
+    traffic = {}
+    for line in (proc / 'net/dev').read_text().splitlines()[2:]:
+        name, values = line.split(':', 1)
+        name, fields = name.strip(), values.split()
+        if name != 'lo' and (sysfs / 'class/net' / name / 'device').exists():
+            traffic[name] = {'rx': int(fields[0]), 'tx': int(fields[8])}
+    disk = shutil.disk_usage(root)
+    return {'version': 1, 'boot_id': (proc / 'sys/kernel/random/boot_id').read_text().strip(),
+            'uptime': float((proc / 'uptime').read_text().split()[0]), 'cpu_total': sum(cpu),
+            'cpu_idle': cpu[3] + cpu[4], 'cores': os.cpu_count() or 1,
+            'memory_total': memory['MemTotal'], 'memory_available': memory['MemAvailable'],
+            'disk_total': disk.total, 'disk_available': disk.free, 'traffic': traffic}
 
 
 def vless_interface(role):
@@ -394,7 +417,7 @@ class Node:
         # All remote/foreign nodes still require globally unique UUID identities.
         node_id = "local" if request["node_id"] == "local" else str(uuid.UUID(request["node_id"]))
         operation_id = str(uuid.UUID(request["operation_id"]))
-        if request["operation"] not in ("bootstrap", "configure_awg", "adopt_awg", "configure_agent", "configure_vless_link", "activate_vless_links", "probe_vless_link", "probe_awg_link", "configure_bot_egress", "apply_user_policy", "probe_bot_egress", "status", "network_status", "probe_link"):
+        if request["operation"] not in ("bootstrap", "configure_awg", "adopt_awg", "configure_agent", "configure_vless_link", "activate_vless_links", "probe_vless_link", "probe_awg_link", "configure_bot_egress", "apply_user_policy", "probe_bot_egress", "status", "network_status", "probe_link", "resources"):
             raise NodeError("unsupported_operation")
         if not isinstance(request["payload"], dict):
             raise NodeError("invalid_request")
@@ -438,7 +461,11 @@ class Node:
                 if request["payload"]:
                     raise NodeError("invalid_request")
                 return {"version": VERSION, "node_id": node_id, "fence": owner[1],
-                        "capabilities": [REPORT_SOURCE_CAPABILITY, LINK_SETUP_CAPABILITY, BOT_EGRESS_CAPABILITY, USER_POLICY_CAPABILITY, VLESS_LINK_CAPABILITY]}
+                        "capabilities": [REPORT_SOURCE_CAPABILITY, LINK_SETUP_CAPABILITY, BOT_EGRESS_CAPABILITY, USER_POLICY_CAPABILITY, VLESS_LINK_CAPABILITY, RESOURCE_CAPABILITY]}
+            if request['operation'] == 'resources':
+                if request['payload']:
+                    raise NodeError('invalid_request')
+                return resource_snapshot()
             if request["operation"] == "network_status":
                 if request["payload"]:
                     raise NodeError("invalid_request")
