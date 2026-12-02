@@ -96,3 +96,30 @@ def test_changed_endpoint_invalidates_egress_approval(deployment):
     with pytest.raises(ValueError):
         egress.approve_egress(store, job, preview["confirmation"])
     assert not any(operation == "configure_bot_egress" for _, operation in calls)
+
+
+@pytest.mark.parametrize("reserve_healthy", [True, False])
+def test_read_only_link_check_reports_failures_without_reconfiguration(deployment, monkeypatch, reserve_healthy):
+    from app import link_checks
+    from app.node_setup import SetupError
+    store, node, vault, calls, _ = deployment
+    monkeypatch.setattr(link_checks, "connect", egress.connect)
+    async def rpc(logical, request, **kwargs):
+        operation = request["operation"]
+        calls.append((logical, operation))
+        assert logical == "local"
+        if operation == "status":
+            return {"node_id": "local", "version": 1, "capabilities": ["awg-links-v1"]}
+        if operation == "probe_link":
+            return {"healthy": True if request["payload"]["role"] == "link_a" else reserve_healthy}
+        if operation == "probe_bot_egress":
+            raise SetupError("external_service_unavailable")
+        pytest.fail("a read-only check must not configure the server")
+    monkeypatch.setattr(link_checks, "remote_call", rpc)
+    job = link_checks.enqueue_check(store, node, request_id=str(uuid.uuid4()))
+    assert store.get(job)["step"] == "check_connection"
+    assert run_once(store, {"inventory": link_checks.inventory_dispatch(lambda: vault)})
+    assert store.get(job)["state"] == "succeeded"
+    result = store.conn.execute("SELECT paths,exit_state FROM link_check_results WHERE job_id=?", (job,)).fetchone()
+    assert json.loads(result[0]) == {"link_a": True, "link_b": reserve_healthy}
+    assert result[1] == "unknown"
