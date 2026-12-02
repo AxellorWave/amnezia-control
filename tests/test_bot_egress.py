@@ -123,3 +123,28 @@ def test_read_only_link_check_reports_failures_without_reconfiguration(deploymen
     result = store.conn.execute("SELECT paths,exit_state FROM link_check_results WHERE job_id=?", (job,)).fetchone()
     assert json.loads(result[0]) == {"link_a": True, "link_b": reserve_healthy}
     assert result[1] == "unknown"
+
+
+def test_user_policy_queue_applies_only_reviewed_snapshot(deployment, monkeypatch):
+    from app import server_routes, server_route_jobs
+    store, node, vault, calls, _ = deployment
+    preview = server_routes.build_preview(store.conn, {}, [], manual_foreign=["1.1.1.1"])
+    identifier, digest = server_routes.save_draft(store.conn, preview)
+    with pytest.raises(ValueError):
+        server_route_jobs.enqueue_policy(store, identifier, "stale", request_id=str(uuid.uuid4()))
+    monkeypatch.setattr(server_route_jobs, "connect", egress.connect)
+    async def rpc(logical, request, **kwargs):
+        assert logical == "local"
+        if request["operation"] == "status":
+            return {"node_id": "local", "version": 1, "fence": 50, "capabilities": ["user-policy-v1"]}
+        assert request["operation"] == "apply_user_policy" and request["fence"] > 50
+        assert request["payload"]["policy"] == preview["policy"]
+        assert request["payload"]["expected_previous"] is None
+        assert request["payload"]["expected_exit"] == "8.8.8.8"
+        return {"state": "applied", "digest": digest}
+    monkeypatch.setattr(server_route_jobs, "remote_call", rpc)
+    job = server_route_jobs.enqueue_policy(store, identifier, digest[:16], request_id=str(uuid.uuid4()))
+    assert store.conn.execute("SELECT current_version FROM server_route_settings").fetchone()[0] is None
+    assert run_once(store, {"apply_routes": server_route_jobs.routes_dispatch(lambda: vault)})
+    assert store.get(job)["state"] == "succeeded"
+    assert store.conn.execute("SELECT current_version FROM server_route_settings").fetchone()[0] == identifier

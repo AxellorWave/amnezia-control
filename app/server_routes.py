@@ -72,6 +72,10 @@ def migrate(conn):
             services TEXT NOT NULL, manual_foreign TEXT NOT NULL, manual_direct TEXT NOT NULL,
             current_version TEXT REFERENCES server_route_versions(id))""")
         conn.execute("INSERT OR IGNORE INTO server_route_settings VALUES (1,'[]','[]','[]',NULL)")
+        conn.execute("""CREATE TABLE IF NOT EXISTS server_route_apply_plans (
+            id TEXT PRIMARY KEY REFERENCES server_route_versions(id), node_id TEXT NOT NULL,
+            host_revision INTEGER NOT NULL, expected_exit TEXT NOT NULL, expected_previous TEXT)""")
+        conn.execute("CREATE TABLE IF NOT EXISTS server_route_refresh_plans (id TEXT PRIMARY KEY, services TEXT NOT NULL)")
 
 
 def record_source(conn, service, url, *, raw=None, error=None, clock=time.time):
