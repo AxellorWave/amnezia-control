@@ -19,6 +19,33 @@ ROUTE_SCHEMAS = (
         mode TEXT NOT NULL DEFAULT 'include', services TEXT NOT NULL DEFAULT '[]', updated TEXT)""",
 )
 
+# These tables were originally created by runtime modules. They also belong to
+# the supported legacy backup schema, including inactive block-check history.
+LEGACY_SCHEMAS = (
+    """CREATE TABLE IF NOT EXISTS broadcasts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, admin_id INTEGER, status TEXT,
+        created TEXT, options TEXT, target INTEGER, scheduled_at REAL, started_at REAL,
+        finished_at REAL, progress_chat INTEGER, progress_msg INTEGER,
+        total INTEGER NOT NULL DEFAULT 0, emoji_fallback INTEGER NOT NULL DEFAULT 0)""",
+    """CREATE TABLE IF NOT EXISTS bc_items (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, bc_id INTEGER, chat_id INTEGER, message_id INTEGER,
+        media_group_id TEXT, kind TEXT, meta TEXT)""",
+    """CREATE TABLE IF NOT EXISTS bc_queue (
+        bc_id INTEGER, chat_id INTEGER, status TEXT NOT NULL DEFAULT 'pending',
+        message_ids TEXT, error TEXT, sent_at REAL, PRIMARY KEY(bc_id, chat_id))""",
+    """CREATE TABLE IF NOT EXISTS conversations (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER, direction TEXT, admin_id INTEGER,
+        ts TEXT, summary TEXT, src_chat INTEGER, src_msg INTEGER, bc_id INTEGER)""",
+    """CREATE TABLE IF NOT EXISTS incidents (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, started_at REAL, closed_at REAL,
+        old_ip TEXT, dns_ip TEXT, protocols TEXT, new_ip TEXT, notified_dns TEXT,
+        notified_bad_ip TEXT, wrong_dns TEXT, last_check REAL, details TEXT)""",
+    """CREATE TABLE IF NOT EXISTS incident_notified (incident_id INTEGER,
+        chat_id INTEGER, PRIMARY KEY(incident_id, chat_id))""",
+    """CREATE TABLE IF NOT EXISTS block_checks (target TEXT PRIMARY KEY,
+        blocked INTEGER, checked_at REAL, details TEXT)""",
+)
+
 
 def init_db(connection=None):
     """Initialize a supplied staging connection without touching the live DB."""
@@ -81,8 +108,10 @@ def _initialize(db):
     # last_seen — когда человек последний раз был в сети именно в этом протоколе
     if "last_seen" not in [r[1] for r in db.execute("PRAGMA table_info(traffic)")]:
         db.execute("ALTER TABLE traffic ADD COLUMN last_seen TEXT")
-    for sql in ROUTE_SCHEMAS:
+    for sql in (*ROUTE_SCHEMAS, *LEGACY_SCHEMAS):
         db.execute(sql)
+    if "bc_id" not in [row[1] for row in db.execute("PRAGMA table_info(conversations)")]:
+        db.execute("ALTER TABLE conversations ADD COLUMN bc_id INTEGER")
     from .inventory import migrate
     migrate(db)
     from .jobs import migrate as migrate_jobs
