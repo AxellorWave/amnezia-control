@@ -9,10 +9,17 @@ from .inventory import _transaction
 from .node_pki import issue_agent
 from .node_reports import migrate as migrate_reports
 from .node_setup import remote_call, SetupError
-from .remote_node import VERSION, SERVICE_USER
+from .remote_node import VERSION, SERVICE_USER, REPORT_SOURCE_CAPABILITY
 from .server_inventory import configured_vault
 from .ssh import HostKeyChanged, HostTrust, Target, connect, SSHUnavailable
 from .vault import SecretUnavailable
+
+
+def _reporting_exit(conn, node_id):
+    endpoint = conn.execute("SELECT address FROM node_endpoints WHERE node_id=? AND role='exit'", (node_id,)).fetchone()
+    if not endpoint:
+        raise ValueError("configure the protected EXIT before agent enrollment")
+    return endpoint[0]
 
 
 def migrate(conn):
@@ -45,9 +52,10 @@ def enqueue_agent(store, vault, node_id, url, *, request_id):
         raise ValueError("agent URL must match the initialized controller TLS hostname")
     _ = parsed.port  # Validate the optional numeric port before creating an identity.
     host = HostTrust(store.conn).get(node_id)
-    service = store.conn.execute("SELECT state FROM node_services WHERE node_id=?", (node_id,)).fetchone()
-    if not host or not host["trusted_key"] or not service or service[0] != "ready":
+    service = store.conn.execute("SELECT * FROM node_services WHERE node_id=?", (node_id,)).fetchone()
+    if not host or not host["trusted_key"] or not service or service["state"] != "ready":
         raise ValueError("verified service SSH access is required")
+    _reporting_exit(store.conn, node_id)
     previous = store.conn.execute("SELECT * FROM node_agent_plans WHERE id=?", (plan_id,)).fetchone()
     if previous:
         if (previous["node_id"], previous["target_revision"], previous["url"]) != (node_id, host["revision"], url):
@@ -77,6 +85,7 @@ async def _perform(store, job, vault_factory):
     service = store.conn.execute("SELECT * FROM node_services WHERE node_id=? AND state='ready'", (job["node_id"],)).fetchone()
     if not service:
         raise ValueError("service SSH unavailable")
+    protected_exit = _reporting_exit(store.conn, job["node_id"])
     vault = vault_factory()
     certificate = store.conn.execute("SELECT state FROM node_certificates WHERE id=?", (plan["identity_ref"],)).fetchone()
     if not certificate or certificate[0] == "revoked":
@@ -92,6 +101,9 @@ async def _perform(store, job, vault_factory):
         status = await remote_call(connection, request, tick=tick)
         if status["node_id"] != job["node_id"]:
             raise SetupError("node_identity_mismatch")
+        capabilities = status.get("capabilities")
+        if status.get("version") != VERSION or not isinstance(capabilities, list) or REPORT_SOURCE_CAPABILITY not in capabilities:
+            raise SetupError("node_update_required")
         if status["fence"] >= job["fence"]:
             with store._write():
                 store._owned(job["id"], job["lease_token"], store.clock())
@@ -99,7 +111,7 @@ async def _perform(store, job, vault_factory):
                 store.conn.execute("UPDATE node_fences SET value=? WHERE node_id=?", (value, job["node_id"]))
                 store.conn.execute("UPDATE server_jobs SET fence=? WHERE id=?", (value, job["id"]))
                 request["fence"] = value
-        await remote_call(connection, dict(request, operation="configure_agent", payload=dict(identity, url=plan["url"])), tick=tick)
+        await remote_call(connection, dict(request, operation="configure_agent", payload=dict(identity, url=plan["url"], protected_exit=protected_exit)), tick=tick)
     deadline = asyncio.get_running_loop().time() + 45
     while True:
         store.checkpoint(job["id"], job["lease_token"], step="verify_node_agent", progress=90)
@@ -124,7 +136,10 @@ def agent_handler(vault_factory=configured_vault):
             store.finish(job["id"], job["lease_token"], error_code="credential_unavailable")
         except HostKeyChanged:
             store.finish(job["id"], job["lease_token"], error_code="host_key_changed")
-        except (SetupError, SSHUnavailable):
+        except SetupError as error:
+            code = "node_update_required" if str(error) == "node_update_required" else "agent_connection_unverified"
+            store.finish(job["id"], job["lease_token"], error_code=code, retry=code != "node_update_required")
+        except SSHUnavailable:
             store.finish(job["id"], job["lease_token"], error_code="agent_connection_unverified", retry=True)
         except (ValueError, KeyError, TypeError):
             store.finish(job["id"], job["lease_token"], error_code="validation_failed")
