@@ -14,7 +14,7 @@ from ..access import device_limit, has_access, is_admin, own_device
 from ..config import (ADMIN_IDS, ANDROID_URL, DESKTOP_SITE_URL, DESKTOP_URL, IOS_URL)
 from ..db import (db, devices_count, get_device, get_user, now, set_user, sub_devices,
                   user_devices)
-from ..geo import server_location_html
+from ..geo import public_server_row
 
 from ..protocols.awg import (add_peer, amnezia_key, client_conf, peer_stats, qr_png, remove_peer, server_info,
                              server_peers, wg_lock)
@@ -64,7 +64,7 @@ def main_menu(uid: int) -> tuple[str, InlineKeyboardMarkup]:
     elif st or subs:
         info.append((f"{em('devices')} Устройств", f"<b>{n}{limit}</b>"))
     info += [(f"{em('traffic')} Трафик", fmt_traffic(*user_traffic(uid))),
-             (f"{em('globe')} Сервер", server_location_html())]
+             public_server_row(db)]
     about = ("Здесь можно выпустить конфиг для каждого устройства" if st else "")
     if subs:
         about += (" или взять одну ссылку-подписку на все устройства" if about
@@ -135,7 +135,7 @@ def device_card(d, viewer: int) -> tuple[str, InlineKeyboardMarkup]:
     info = [("Статус", status)]
     if d["rx_total"] or d["tx_total"]:
         info.append((f"{em('traffic')} Трафик", fmt_traffic(d["rx_total"], d["tx_total"])))
-    info.append((f"{em('globe')} Сервер", server_location_html()))
+    info.append(public_server_row(db))
     if is_admin(viewer):
         info.append((f"{em('pin')} IP в VPN", f"<code>{d['ip']}</code>"))
     info.append((f"{em('calendar')} Создано", created))
