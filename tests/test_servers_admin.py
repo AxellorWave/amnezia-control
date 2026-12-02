@@ -54,7 +54,7 @@ def test_password_never_enters_fsm_or_error_output(monkeypatch, tmp_path, caplog
     async def scenario():
         state = AsyncMock()
         state.get_state.return_value = handler.AddServer.password.state
-        state.get_data.return_value = {"node_id": node_id}
+        state.get_data.return_value = {"node_id": node_id, "username": "root"}
         message = SimpleNamespace(from_user=SimpleNamespace(id=1), chat=SimpleNamespace(id=1, type="private"),
                                   text="private-test-password", delete=AsyncMock())
         await handler.server_input(message, state, AsyncMock())

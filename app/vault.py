@@ -103,6 +103,10 @@ class SecretVault:
             raise ValueError("provide either password or private key")
         if credentials.get("passphrase") and not credentials.get("private_key"):
             raise ValueError("passphrase requires a private key")
+        sudo_password = credentials.get("sudo_password")
+        if sudo_password is not None and (not sudo_password or len(sudo_password) > 4096
+                                         or any(c in sudo_password for c in "\r\n\x00")):
+            raise ValueError("sudo password must be a nonempty single line")
         if purpose == "ssh_bootstrap" and ttl is None:
             raise ValueError("bootstrap credentials must expire")
         if ttl is not None and (type(ttl) is not int or not 1 <= ttl <= 86400):
