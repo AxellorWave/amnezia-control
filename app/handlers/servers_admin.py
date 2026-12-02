@@ -22,7 +22,7 @@ from ..job_progress import watch
 from ..server_inventory import (approval_details, approve_inventory, configured_vault,
                                 enqueue_inventory, register_target)
 from ..ssh import SSHUnavailable, Target
-from ..ui import btn, em, esc, kb, kv, show
+from ..ui import btn, em, esc, kb, kv, show, fmt_bytes
 from ..vault import SecretUnavailable
 from ..node_setup import enqueue_setup, preview_details, approve_setup, SetupError
 from ..node_agent_setup import enqueue_agent, revoke_agent, migrate as migrate_agent
@@ -100,7 +100,8 @@ def servers_view():
             text += f"<p>Вход VPN и прямой выход: <code>{esc(ingress[0])}</code></p>"
         if not protocols:
             text += "<p>VPN-протоколы ещё не установлены.</p>"
-        rows = [[btn("Протоколы", "proto", icon="protocols")]]
+        rows = [[btn("Протоколы", "proto", icon="protocols")],
+                [btn("Нагрузка серверов", "srv:load", icon="status")]]
         for node in nodes:
             text += _connection_summary(store, node["id"])
             rows.append([btn("Германия · состояние и настройки", f"srv:node:{node['id']}", icon="server")])
@@ -111,6 +112,49 @@ def servers_view():
         rows.append([btn("Админка", "adm", icon="back")])
         return text, kb(*rows)
     return _store_action(view)
+
+
+def resources_view():
+    from ..node_resources import migrate, STALE_AFTER
+    def view(store):
+        migrate(store.conn)
+        text = f"<h2>{em('status')} Нагрузка серверов</h2>"
+        for node in store.conn.execute('SELECT id,name,kind FROM nodes ORDER BY kind DESC,name'):
+            label = '🇷🇺 Россия' if node['kind'] == 'ingress' else '🇩🇪 ' + esc(node['name'])
+            # The fixed controller identity is also used by legacy inventory.
+            if node['id'] == 'local':
+                label = '🇷🇺 Россия'
+            text += f'<h3>{label}</h3>'
+            row = store.conn.execute('SELECT sample,measured_at,error FROM node_resources WHERE node_id=?', (node['id'],)).fetchone()
+            if not row or not row[0]:
+                text += '<p>Замеров пока нет. Нужен готовый служебный доступ; после настройки первый замер появится в течение минуты.</p>'
+                continue
+            sample = json.loads(row[0])
+            age = time.time() - row[1]
+            if row[2] or not 0 <= age <= STALE_AFTER:
+                text += '<p>⚠️ Свежий замер недоступен. Ниже последние полученные данные.</p>'
+            cpu = f"{sample['cpu_percent']:.1f}%" if sample['cpu_percent'] is not None else 'ожидаем второй замер'
+            memory = f"{fmt_bytes(sample['memory_used'])} / {fmt_bytes(sample['memory_total'])} ({100 * sample['memory_used'] / sample['memory_total']:.0f}%)"
+            disk = f"{fmt_bytes(sample['disk_used'])} / {fmt_bytes(sample['disk_total'])} ({100 * sample['disk_used'] / sample['disk_total']:.0f}%)"
+            speed = ('ожидаем второй замер' if sample['rx_bps'] is None else
+                     f"↓ {sample['rx_bps'] / 1e6:.2f} · ↑ {sample['tx_bps'] / 1e6:.2f} Мбит/с")
+            counters = (f"↓ {fmt_bytes(sample['rx_bytes'])} · ↑ {fmt_bytes(sample['tx_bytes'])}"
+                        if sample['rx_bytes'] is not None else 'недоступно')
+            text += kv([('Процессор', cpu + f" · ядер: {sample['cores']}"), ('Память', memory),
+                        ('Диск /', disk), ('Сеть · средняя скорость', speed), ('Трафик с запуска ОС', counters)])
+            stamp = datetime.fromtimestamp(row[1], timezone.utc).strftime('%d.%m %H:%M:%S UTC')
+            window = f" · окно {sample['window_seconds']:.0f} с" if sample['window_seconds'] is not None else ''
+            text += f'<footer>Замер {stamp}{window}</footer>'
+        text += '<p>Обновление в фоне примерно раз в 30 секунд. Скорость включает весь обмен физического интерфейса; это не тест пропускной способности и не счётчик тарифа.</p>'
+        return text, kb([btn('Обновить экран', 'srv:load', icon='refresh')], [btn('Серверы', 'srv', icon='back')])
+    return _store_action(view)
+
+
+@router.callback_query(F.data == 'srv:load')
+@private_admin
+async def cb_resources(cb):
+    await show(cb, *(await asyncio.to_thread(resources_view)))
+    await cb.answer()
 
 
 def _checked_label(healthy, stamp):

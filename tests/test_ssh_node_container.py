@@ -81,6 +81,10 @@ def test_real_bootstrap_and_forced_service_command(tmp_path):
                 request = {"version": 1, "node_id": node_id, "operation_id": str(uuid.uuid4()),
                            "fence": job["fence"], "operation": "status", "payload": {}}
                 assert (await remote_call(conn, request))["node_id"] == node_id
+                from app.node_resources import validate
+                resource = await remote_call(conn, dict(request, operation='resources'))
+                assert validate(resource)['memory_total'] > 0
+                assert resource['disk_total'] > 0
             assert subprocess.run(["docker", "exec", name, "test", "-e", "/tmp/arbitrary-command-ran"],
                                   capture_output=True, timeout=5).returncode != 0
             store.finish(job_id, job["lease_token"])
