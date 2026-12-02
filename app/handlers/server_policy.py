@@ -1,0 +1,228 @@
+"""Private admin controls for the shared server-side destination policy."""
+import asyncio
+import json
+import uuid
+
+from aiogram import Bot, F, Router
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import BufferedInputFile, CallbackQuery, Message
+
+from .. import routes, server_routes as policy
+from ..access import is_admin
+from ..config import DB_PATH
+from ..jobs import JobStore
+from ..server_route_jobs import enqueue_policy, enqueue_refresh
+from ..ui import btn, em, esc, kb, kv, show
+from .servers_admin import private_admin
+
+
+router = Router()
+
+
+class EditPolicy(StatesGroup):
+    entries = State()
+
+
+def store_action(action):
+    store = JobStore(DB_PATH)
+    try:
+        policy.migrate(store.conn)
+        return action(store)
+    finally:
+        store.close()
+
+
+def selection():
+    def load(store):
+        row = store.conn.execute("SELECT * FROM server_route_settings WHERE singleton=1").fetchone()
+        return {key: json.loads(row[key]) for key in ("services", "manual_foreign", "manual_direct")}
+    return store_action(load)
+
+
+async def draft(state):
+    data = await state.get_data()
+    return data.get("policy_draft") or await asyncio.to_thread(selection)
+
+
+def home_view(current=None):
+    def view(store):
+        settings = store.conn.execute("SELECT * FROM server_route_settings WHERE singleton=1").fetchone()
+        applied = store.conn.execute("SELECT policy,applied_at FROM server_route_versions WHERE id=?", (settings["current_version"],)).fetchone()
+        actual = json.loads(applied[0]) if applied else {"foreign": [], "direct": []}
+        chosen = current or {key: json.loads(settings[key]) for key in ("services", "manual_foreign", "manual_direct")}
+        text = (f"<h2>{em('globe')} Маршрутизация</h2>"
+                "<p>Адреса из германского списка идут через Германию. Остальные — через российский сервер.</p>"
+                + kv([("Состояние", "Правила применены" if applied else "Правила ещё не применены"),
+                      ("Подсетей через Германию", str(len(actual["foreign"]))),
+                      ("Исключений через Россию", str(len(actual["direct"]))),
+                      ("Групп в выбранном списке", str(len(chosen["services"])))])
+                + "<p>Изменения вступят в силу после предпросмотра и нажатия «Применить».</p>")
+        return text, kb([btn("IP через Германию", "sp:ips:foreign", icon="globe")],
+                        [btn("Группы сервисов", "sp:groups", icon="group")],
+                        [btn("Исключения через Россию", "sp:ips:direct", icon="edit")],
+                        [btn("Обновить IP групп", "sp:refresh", icon="refresh")],
+                        [btn("Посмотреть изменения", "sp:preview", style="primary", icon="ok")],
+                        [btn("Скачать действующий список", "sp:export", icon="download")],
+                        [btn("Откатить предыдущие правила", "sp:rollback", icon="history")],
+                        [btn("Админка", "adm", icon="back")])
+    return store_action(view)
+
+
+def ips_view(chosen, mode):
+    values = chosen["manual_" + mode]
+    title = "IP через Германию" if mode == "foreign" else "Исключения через Россию"
+    shown = "\n".join(values[:25]) or "Ручной список пуст"
+    text = (f"<h2>{em('globe')} {title}</h2><pre>{esc(shown)}</pre>"
+            f"<p>Ручных записей: {len(values)}. Дополнительно учитываются выбранные группы.</p>"
+            "<p>Принимаются IPv4 и подсети CIDR. Можно прислать текст или файл .txt.</p>")
+    return text, kb([btn("Добавить IP / файл", f"sp:add:{mode}", style="primary", icon="add")],
+                    [btn("Заменить ручной список", f"sp:replace:{mode}", icon="edit")],
+                    [btn("Очистить ручной список", f"sp:clear:{mode}", icon="trash")],
+                    [btn("Маршрутизация", "sp", icon="back")])
+
+
+def groups_view(chosen, topic=None):
+    if topic:
+        group = next(item for item in routes.TOPICS if item[0] == topic)
+        rows = [[btn(routes.SERVICES[key]["title"], f"sp:toggle:{key}", icon="online" if key in chosen["services"] else "offline")] for key in group[2]]
+        rows += [[btn("Обновить IP выбранных групп", "sp:refresh", icon="refresh")], [btn("Все группы", "sp:groups", icon="back")]]
+        return f"<h2>{em('group')} {esc(group[1])}</h2><p>Отметь группы, которые должны идти через Германию.</p>", kb(*rows)
+    return f"<h2>{em('group')} Группы сервисов</h2><p>Выбрано: {len(chosen['services'])}</p>", kb(
+        *[[btn(title, f"sp:topic:{key}", icon="group")] for key, title, _ in routes.TOPICS],
+        [btn("Маршрутизация", "sp", icon="back")])
+
+
+def preview_view(chosen, rollback=False):
+    def view(store):
+        if rollback:
+            row = store.conn.execute("""SELECT previous.* FROM server_route_settings s
+                JOIN server_route_versions current ON current.id=s.current_version
+                JOIN server_route_versions previous ON previous.id=current.parent_id WHERE s.singleton=1""").fetchone()
+            if not row:
+                raise ValueError("Предыдущей применённой версии пока нет.")
+            selected = json.loads(row["selection"])
+            candidate = {"policy": json.loads(row["policy"]), "services": selected["services"],
+                         "manual_foreign": selected["manual_foreign"], "origins": json.loads(row["origins"]),
+                         "warnings": [], "conflicts": [], "wide_networks": [], "added": [], "removed": []}
+        else:
+            candidate = policy.build_preview(store.conn, routes.SERVICES, **chosen)
+        identifier, digest = policy.save_draft(store.conn, candidate)
+        text = (f"<h2>{em('edit')} {'Откат правил' if rollback else 'Изменения маршрутов'}</h2>"
+                + kv([("Подсетей через Германию", str(len(candidate["policy"]["foreign"]))),
+                      ("Исключений через Россию", str(len(candidate["policy"]["direct"]))),
+                      ("Добавлено / удалено", f"{len(candidate['added'])} / {len(candidate['removed'])}")]))
+        if candidate["conflicts"]:
+            text += "<p>Есть пересечения. Явные исключения через Россию имеют приоритет.</p>"
+        if candidate["warnings"]:
+            text += "<p>Часть источников недоступна или устарела. Сохранены последние корректные IP; ручные записи не удаляются.</p>"
+        if not candidate["policy"]["foreign"]:
+            text += "<p><b>Германский список пуст: пользовательский IPv4-трафик будет идти через Россию.</b></p>"
+        wide = candidate["wide_networks"]
+        if wide:
+            text += "<p><b>Широкие сети:</b> " + esc(", ".join(wide[:20])) + ". Они могут затронуть другие сервисы.</p>"
+        text += "<p>Пользовательский IPv6 блокируется. Конфиги на устройствах менять не нужно.</p>"
+        action = "wide" if wide else "ok"
+        return text, kb([btn("Применить широкие сети" if wide else "Применить", f"sp:{action}:{identifier}:{digest[:16]}", style="success", icon="ok")],
+                        [btn("Назад", "sp", icon="back")])
+    return store_action(view)
+
+
+def job_view(identifier):
+    def view(store):
+        job = store.get(str(uuid.UUID(identifier)))
+        if not job or job["node_id"] != "local":
+            raise ValueError("Проверка не найдена.")
+        state = {"queued": "В очереди", "running": "Выполняется", "succeeded": "Готово", "failed": "Не удалось завершить", "cancelled": "Отменено", "waiting": "Нужно подтверждение"}[job["state"]]
+        title = "Обновление IP групп" if job["step"] == "refresh_route_sources" or job["operation"] == "inventory" else "Применение маршрутов"
+        text = f"<h2>{em('globe')} {title}</h2><p>{state} · {job['progress']}%</p>"
+        if job["error_code"]:
+            text += "<p>Применение не подтверждено. Проверь связь с сервером и повтори действие. Прямой обход через РФ не включается.</p>"
+        return text, kb([btn("Обновить", f"sp:job:{identifier}", icon="refresh")], [btn("Маршрутизация", "sp", icon="back")])
+    return store_action(view)
+
+
+@router.callback_query(F.data == "sp")
+@router.callback_query(F.data.startswith("sp:"))
+@private_admin
+async def callback(cb: CallbackQuery, state: FSMContext, bot: Bot):
+    await cb.answer()
+    await state.set_state(None)
+    chosen = await draft(state)
+    values = cb.data.split(":")
+    action = values[1] if len(values) > 1 else "home"
+    try:
+        if action in ("add", "replace"):
+            mode = values[2]
+            if mode not in ("foreign", "direct"):
+                raise ValueError("Неверный список.")
+            await state.update_data(policy_draft=chosen, policy_mode=mode, policy_replace=action == "replace")
+            await state.set_state(EditPolicy.entries)
+            return await show(cb, "<p>Пришли IPv4/CIDR по одному в строке или файл .txt. Пустой и повреждённый файл не изменит список.</p>", kb([btn("Отмена", "sp", icon="back")]))
+        if action == "clear":
+            chosen["manual_" + values[2]] = []
+            result = ips_view(chosen, values[2])
+        elif action == "ips":
+            result = ips_view(chosen, values[2])
+        elif action in ("groups", "topic", "toggle"):
+            topic = values[2] if action == "topic" else None
+            if action == "toggle":
+                key = values[2]
+                if key not in routes.SERVICES:
+                    raise ValueError("Группа не найдена.")
+                chosen["services"] = sorted(set(chosen["services"]) ^ {key})
+                topic = routes.TOPIC_OF[key]
+            result = groups_view(chosen, topic)
+        elif action in ("preview", "rollback"):
+            result = await asyncio.to_thread(preview_view, chosen, action == "rollback")
+        elif action in ("ok", "wide"):
+            identifier = await asyncio.to_thread(store_action, lambda store: enqueue_policy(store, values[2], values[3], request_id=str(uuid.uuid5(uuid.UUID(values[2]), "apply-policy")), accept_wide=action == "wide"))
+            result = await asyncio.to_thread(job_view, identifier)
+        elif action == "refresh":
+            identifier = await asyncio.to_thread(store_action, lambda store: enqueue_refresh(store, chosen["services"], request_id=str(uuid.uuid4())))
+            result = await asyncio.to_thread(job_view, identifier)
+        elif action == "job":
+            result = await asyncio.to_thread(job_view, values[2])
+        elif action == "export":
+            def export(store):
+                row = store.conn.execute("SELECT v.policy FROM server_route_settings s JOIN server_route_versions v ON v.id=s.current_version WHERE s.singleton=1").fetchone()
+                return "\n".join(json.loads(row[0])["foreign"]) if row else "# Правила ещё не применены"
+            text = await asyncio.to_thread(store_action, export)
+            await bot.send_document(cb.from_user.id, BufferedInputFile(text.encode(), filename="germany-ipv4.txt"))
+            return
+        else:
+            result = await asyncio.to_thread(home_view, chosen)
+        await state.update_data(policy_draft=chosen)
+        await show(cb, *result)
+    except (ValueError, KeyError, IndexError) as error:
+        messages = {"service_has_no_ipv4": "В выбранной группе пока нет IPv4. Обнови IP групп или добавь адреса вручную.",
+                    "choose service groups": "Сначала выбери группы сервисов.",
+                    "too_many_networks": "Список превышает лимит 20 000 записей. Список не обрезан."}
+        text = messages.get(str(error), "Не удалось подготовить изменение. Обнови страницу и проверь данные; действующие правила не изменены.")
+        await show(cb, f"<p>{esc(text)}</p>", kb([btn("Маршрутизация", "sp", icon="back")]))
+
+
+@router.message(EditPolicy.entries)
+async def entries(message: Message, state: FSMContext, bot: Bot):
+    if not message.from_user or not is_admin(message.from_user.id) or message.chat.type != "private":
+        return
+    try:
+        if message.document:
+            if not (message.document.file_name or "").lower().endswith(".txt") or (message.document.file_size or 0) > policy.MAX_FILE_BYTES:
+                raise ValueError("Требуется .txt размером до 2 МБ.")
+            import io
+            buffer = io.BytesIO()
+            await bot.download(message.document, destination=buffer)
+            raw = buffer.getvalue()
+        else:
+            raw = (message.text or "").encode()
+        networks = policy.parse_ip_file(raw)
+        data = await state.get_data()
+        chosen = await draft(state)
+        key = "manual_" + data["policy_mode"]
+        chosen[key] = policy.normalize_networks(networks if data["policy_replace"] else chosen[key] + networks)
+        await state.update_data(policy_draft=chosen)
+        await state.set_state(None)
+        await show(message, *ips_view(chosen, data["policy_mode"]))
+    except (ValueError, KeyError):
+        await show(message, "<p>Список не изменён. Нужны публичные IPv4 или CIDR, например <code>8.8.8.0/24</code>. Домены и IPv6 здесь не принимаются.</p>", kb([btn("Отмена", "sp", icon="back")]))

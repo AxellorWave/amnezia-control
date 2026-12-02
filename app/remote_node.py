@@ -30,7 +30,9 @@ VERSION = 1
 REPORT_SOURCE_CAPABILITY = "report-sources-v1"
 LINK_SETUP_CAPABILITY = "awg-links-v1"
 BOT_EGRESS_CAPABILITY = "bot-egress-v1"
+USER_POLICY_CAPABILITY = "user-policy-v1"
 BOT_MARK = 44050
+USER_MARK = 44051
 IMAGE = "amneziavpn/amneziawg-go@sha256:e6ac67745f024e3e41a4897b8e72f090cd15c375e42c7e3e6f9c981e057edafd"
 SERVICE_USER = "amnezia-control"
 HELPER = "/opt/amnezia-control/node/helper.py"
@@ -66,6 +68,32 @@ def digest(value):
     return hashlib.sha256(value).hexdigest()
 
 
+def validate_user_policy(policy):
+    if (not isinstance(policy, dict) or set(policy) != {"foreign", "direct", "mode", "ipv6"}
+            or policy["mode"] != "selected_foreign" or policy["ipv6"] != "blocked"):
+        raise NodeError("invalid_user_policy")
+    result = dict(policy)
+    reserved = list(map(ipaddress.IPv4Network, ("0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
+        "172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24", "192.168.0.0/16", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/3")))
+    for field in ("foreign", "direct"):
+        if not isinstance(policy[field], list) or len(policy[field]) > 20000:
+            raise NodeError("invalid_user_policy")
+        values = []
+        for value in policy[field]:
+            if not isinstance(value, str):
+                raise NodeError("invalid_user_policy")
+            try:
+                network = ipaddress.IPv4Network(value, strict=True)
+            except (TypeError, ValueError):
+                raise NodeError("invalid_user_policy") from None
+            if (not network.network_address.is_global or not network.broadcast_address.is_global
+                    or any(network.overlaps(item) for item in reserved)):
+                raise NodeError("invalid_user_policy")
+            values.append(network)
+        result[field] = list(map(str, ipaddress.collapse_addresses(values)))
+    return result
+
+
 def write_private(path, data, mode=0o600):
     path = Path(path)
     if path.is_symlink():
@@ -88,6 +116,15 @@ def write_private(path, data, mode=0o600):
     finally:
         if temp and os.path.exists(temp):
             os.unlink(temp)
+
+
+def unlink_private(path):
+    path.unlink()
+    fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 class Runner:
@@ -212,7 +249,7 @@ class Node:
         # All remote/foreign nodes still require globally unique UUID identities.
         node_id = "local" if request["node_id"] == "local" else str(uuid.UUID(request["node_id"]))
         operation_id = str(uuid.UUID(request["operation_id"]))
-        if request["operation"] not in ("bootstrap", "configure_awg", "adopt_awg", "configure_agent", "configure_bot_egress", "probe_bot_egress", "status", "network_status", "probe_link"):
+        if request["operation"] not in ("bootstrap", "configure_awg", "adopt_awg", "configure_agent", "configure_bot_egress", "apply_user_policy", "probe_bot_egress", "status", "network_status", "probe_link"):
             raise NodeError("unsupported_operation")
         if not isinstance(request["payload"], dict):
             raise NodeError("invalid_request")
@@ -256,7 +293,7 @@ class Node:
                 if request["payload"]:
                     raise NodeError("invalid_request")
                 return {"version": VERSION, "node_id": node_id, "fence": owner[1],
-                        "capabilities": [REPORT_SOURCE_CAPABILITY, LINK_SETUP_CAPABILITY, BOT_EGRESS_CAPABILITY]}
+                        "capabilities": [REPORT_SOURCE_CAPABILITY, LINK_SETUP_CAPABILITY, BOT_EGRESS_CAPABILITY, USER_POLICY_CAPABILITY]}
             if request["operation"] == "network_status":
                 if request["payload"]:
                     raise NodeError("invalid_request")
@@ -287,6 +324,8 @@ class Node:
                 result = self.configure_agent(node_id, request["payload"])
             elif operation == "configure_bot_egress":
                 result = self.configure_bot_egress(node_id, request["payload"])
+            elif operation == "apply_user_policy":
+                result = self.apply_user_policy(node_id, request["payload"])
             else:
                 if request["payload"]:
                     raise NodeError("invalid_request")
@@ -639,6 +678,146 @@ class Node:
                     break
                 time.sleep(1)
         self._apply_egress(configuration["node_id"], configuration["policy"], activate=activate)
+        if mode == "local" and (self.path(STATE + "/user-policy.json").exists() or self.path(STATE + "/user-policy-pending.json").exists()):
+            self.restore_user_policy()
+
+    def _nft_owned(self, name):
+        raw = self.runner.run(["nft", "-j", "list", "table", "inet", name], optional=True)
+        if raw is None:
+            return False
+        tables = [entry["table"] for entry in json.loads(raw).get("nftables", []) if "table" in entry]
+        if len(tables) != 1 or tables[0].get("comment") != "amnezia-control-user-policy":
+            raise NodeError("foreign_user_firewall")
+        return True
+
+    def _user_emergency(self):
+        exists = self._nft_owned("ac_user_emergency")
+        script = ("delete table inet ac_user_emergency\n" if exists else "") + '''table inet ac_user_emergency {
+ comment "amnezia-control-user-policy"
+ chain output { type filter hook output priority -20; policy accept;
+  ct direction reply return
+  oifname "lo" return
+  meta mark { 44001, 44002, 44050, 44060 } return
+  drop
+ }
+ chain forward { type filter hook forward priority -20; policy accept;
+  ct direction reply return
+  meta mark { 44001, 44002, 44050, 44060 } return
+  drop
+ }
+}
+'''
+        self.runner.run(["nft", "-f", "-"], data=script.encode())
+
+    def _user_policy_script(self, policy, links):
+        foreign = "elements = { " + ", ".join(policy["foreign"]) + " };" if policy["foreign"] else ""
+        direct = "elements = { " + ", ".join(policy["direct"]) + " };" if policy["direct"] else ""
+        interfaces = json.loads(self.runner.run(["ip", "-j", "address", "show"]))
+        local = ", ".join(sorted({str(ipaddress.IPv4Address(entry["local"])) for interface in interfaces
+                                  for entry in interface.get("addr_info", []) if entry.get("family") == "inet"}))
+        prefix = "delete table inet ac_user_routes\n" if self._nft_owned("ac_user_routes") else ""
+        return prefix + '''table inet ac_user_routes {
+ comment "amnezia-control-user-policy"
+ set foreign4 { type ipv4_addr; flags interval; auto-merge; ''' + foreign + ''' }
+ set direct4 { type ipv4_addr; flags interval; auto-merge; ''' + direct + ''' }
+ set local4 { type ipv4_addr; elements = { ''' + local + ''' }; }
+ chain classify {
+  ct direction reply return
+  ip daddr @local4 return
+  meta mark { 44001, 44002, 44050, 44060 } return
+  ip daddr @direct4 ct mark set 0 meta mark set 0 return
+  ct mark 44051 meta mark set 44051 return
+  ip daddr @foreign4 ct mark set 44051 meta mark set 44051
+ }
+ chain prerouting { type filter hook prerouting priority -150; policy accept; jump classify; }
+ chain outmark { type route hook output priority -150; policy accept; jump classify; }
+ chain guard {
+  ct direction reply return
+  oifname "lo" return
+  meta mark { 44001, 44002, 44060 } return
+  meta nfproto ipv6 drop
+  ip daddr @direct4 return
+  meta mark { 44050, 44051 } oifname != { "ac-link-a", "ac-link-b" } drop
+  ip daddr @foreign4 oifname != { "ac-link-a", "ac-link-b" } drop
+ }
+ # OUTPUT route hooks can retain the original output device in hook state.
+ # POSTROUTING observes the final route for native proxy sockets as well.
+ chain postguard { type filter hook postrouting priority 0; policy accept; jump guard; }
+ chain forward { type filter hook forward priority -10; policy accept; jump guard; }
+ chain postrouting { type nat hook postrouting priority 90; policy accept;
+  meta mark 44051 oifname "ac-link-a" snat ip to ''' + links["link_a"]["local"] + '''
+  meta mark 44051 oifname "ac-link-b" snat ip to ''' + links["link_b"]["local"] + '''
+ }
+}
+'''
+
+    def _install_user_policy(self, policy):
+        gateway = json.loads(self.path(STATE + "/bot-egress.json").read_text())
+        _, links, _ = self._egress_context("local", gateway["policy"])
+        script = self._user_policy_script(policy, links).encode()
+        self.runner.run(["nft", "-c", "-f", "-"], data=script)
+        self._user_emergency()
+        rules = json.loads(self.runner.run(["ip", "-j", "rule", "show"]))
+        matches = [rule for rule in rules if rule.get("priority") == 1051]
+        if any(str(rule.get("table")) != str(BOT_MARK) or int(str(rule.get("fwmark", "0")), 0) != USER_MARK for rule in matches):
+            raise NodeError("foreign_user_policy_rule")
+        if not matches:
+            self.runner.run(["ip", "rule", "add", "priority", "1051", "fwmark", str(USER_MARK), "lookup", str(BOT_MARK)])
+        self._owned_chain("filter", "AC_USER_FWD", [
+            "-m mark --mark 44051 -o ac-link-a -j ACCEPT", "-m mark --mark 44051 -o ac-link-b -j ACCEPT",
+            "-i ac-link-a -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT",
+            "-i ac-link-b -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT"])
+        self._iptables_rule("filter", "FORWARD", ["-j", "AC_USER_FWD"])
+        self.runner.run(["nft", "-f", "-"], data=script)
+
+    def apply_user_policy(self, node_id, payload):
+        if node_id != "local" or set(payload) != {"policy", "digest", "expected_previous", "expected_exit"}:
+            raise NodeError("invalid_user_policy")
+        policy = validate_user_policy(payload["policy"])
+        if digest(canonical(policy)) != payload["digest"]:
+            raise NodeError("invalid_policy_digest")
+        gateway = json.loads(self.path(STATE + "/bot-egress.json").read_text())
+        if gateway["policy"]["exit"] != payload["expected_exit"]:
+            raise NodeError("protected_exit_conflict")
+        path = self.path(STATE + "/user-policy.json")
+        pending = self.path(STATE + "/user-policy-pending.json")
+        if pending.exists():
+            self.restore_user_policy()
+        previous = json.loads(path.read_text()) if path.exists() else None
+        if previous is None and self.runner.run(["iptables", "-w", "5", "-t", "filter", "-S", "AC_USER_FWD"], optional=True) is not None:
+            raise NodeError("foreign_user_firewall")
+        if previous and previous["digest"] == payload["digest"]:
+            self._install_user_policy(policy)
+            self.runner.run(["nft", "delete", "table", "inet", "ac_user_emergency"])
+            return {"state": "applied", "digest": payload["digest"]}
+        if (previous["digest"] if previous else None) != payload["expected_previous"]:
+            raise NodeError("user_policy_changed")
+        write_private(pending, canonical({"previous": previous}))
+        try:
+            self._install_user_policy(policy)
+            write_private(path, canonical({"policy": policy, "digest": payload["digest"]}))
+            unlink_private(pending)
+            self.runner.run(["nft", "delete", "table", "inet", "ac_user_emergency"])
+        except Exception:
+            self.restore_user_policy()
+            raise
+        return {"state": "applied", "digest": payload["digest"]}
+
+    def restore_user_policy(self):
+        self._user_emergency()
+        pending = self.path(STATE + "/user-policy-pending.json")
+        path = self.path(STATE + "/user-policy.json")
+        selected = json.loads(pending.read_text())["previous"] if pending.exists() else json.loads(path.read_text())
+        if selected is None:
+            selected = {"policy": {"foreign": [], "direct": [], "ipv6": "blocked", "mode": "selected_foreign"}, "digest": None}
+        policy = validate_user_policy(selected["policy"])
+        if (selected["digest"] is None and (policy["foreign"] or policy["direct"])) or (selected["digest"] is not None and digest(canonical(policy)) != selected["digest"]):
+            raise NodeError("invalid_policy_digest")
+        self._install_user_policy(policy)
+        write_private(path, canonical(selected))
+        if pending.exists():
+            unlink_private(pending)
+        self.runner.run(["nft", "delete", "table", "inet", "ac_user_emergency"])
 
     def probe_bot_egress(self, node_id, payload):
         if node_id != "local" or payload:
@@ -829,8 +1008,8 @@ def main():
     try:
         # sudo may consume the first password line, or leave it when credentials
         # are cached. The final JSON line is the only command frame in either case.
-        raw = sys.stdin.buffer.read(128 * 1024 + 1)
-        if len(raw) > 128 * 1024:
+        raw = sys.stdin.buffer.read(1024 * 1024 + 1)
+        if len(raw) > 1024 * 1024:
             raise NodeError("request_too_large")
         request = json.loads(raw.splitlines()[-1])
         node = Node(source=globals().get("__managed_source__"))

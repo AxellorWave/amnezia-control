@@ -57,7 +57,7 @@ def test_server_overview_keeps_internal_controls_in_details(monkeypatch, tmp_pat
     monkeypatch.setattr(servers.detect, "get", lambda protocol: {"state": "running"} if protocol == "awg" else None)
     text, markup = servers.servers_view()
     plain = rich_to_plain(text)
-    assert "AmneziaWG" in plain and "Основной канал" in plain and "Резервный канал" in plain
+    assert "AmneziaWG" in plain and "Активный канал" in plain and "Резервный канал" in plain
     assert node not in plain and "операци" not in plain.lower()
     buttons = " ".join(button.text for row in markup.inline_keyboard for button in row)
     assert "агент" not in buttons and "Подготовить" not in buttons

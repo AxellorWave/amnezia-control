@@ -1,5 +1,7 @@
 import asyncio
 import sqlite3
+import socket
+from unittest.mock import AsyncMock, Mock
 
 import asyncssh
 import pytest
@@ -7,6 +9,29 @@ import pytest
 from app.inventory import Inventory, migrate as migrate_inventory
 from app.ssh import (HostKeyChanged, HostKeyUnconfirmed, HostTrust, SSHUnavailable,
                      Target, connect, discover_host_key, inspect, migrate, public_key_text)
+from app.ssh import management_socket
+
+
+def test_management_socket_mark_and_permission_failure_never_retry_direct(monkeypatch):
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        sock = Mock()
+        connect_socket = AsyncMock()
+        with monkeypatch.context() as patch:
+            patch.setenv("SERVER_MANAGEMENT_MARK", "44060")
+            factory = Mock(return_value=sock)
+            patch.setattr("app.ssh.socket.socket", factory)
+            patch.setattr(loop, "sock_connect", connect_socket)
+            target = Target("8.8.8.8", 22, "root")
+            assert await management_socket(target) is sock
+            sock.setsockopt.assert_called_once_with(socket.SOL_SOCKET, socket.SO_MARK, 44060)
+            connect_socket.assert_awaited_once_with(sock, ("8.8.8.8", 22))
+            sock.setsockopt.side_effect = PermissionError()
+            with pytest.raises(SSHUnavailable):
+                await management_socket(target)
+            assert connect_socket.await_count == 1
+            sock.close.assert_called_once()
+    asyncio.run(scenario())
 
 
 @pytest.fixture

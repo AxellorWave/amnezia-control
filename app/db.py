@@ -130,6 +130,8 @@ def _initialize(db):
     migrate_egress(db)
     from .link_checks import migrate as migrate_checks
     migrate_checks(db)
+    from .server_routes import migrate as migrate_server_routes
+    migrate_server_routes(db)
     db.commit()
 
 
