@@ -128,6 +128,8 @@ def _initialize(db):
     migrate_links(db)
     from .bot_egress import migrate as migrate_egress
     migrate_egress(db)
+    from .link_checks import migrate as migrate_checks
+    migrate_checks(db)
     db.commit()
 
 

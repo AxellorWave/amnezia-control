@@ -6,13 +6,14 @@ import signal
 import threading
 
 from .jobs import JobStore, run_once
-from .server_inventory import cleanup_credentials, configured_vault, inventory_handler
+from .server_inventory import cleanup_credentials, configured_vault
 from .vault import SecretUnavailable
 from .node_setup import migrate as migrate_setup, setup_handler
 from .node_agent_setup import migrate as migrate_agent, schedule_rotations
 from .node_pki import renew_controller_if_needed
 from .link_setup import migrate as migrate_links, links_handler
 from .bot_egress import migrate as migrate_egress, egress_handler
+from .link_checks import migrate as migrate_checks, inventory_dispatch
 
 
 def main():
@@ -31,7 +32,8 @@ def main():
     migrate_agent(store.conn)
     migrate_links(store.conn)
     migrate_egress(store.conn)
-    handlers = {"inventory": inventory_handler(), "bootstrap": setup_handler(), "adopt": setup_handler(),
+    migrate_checks(store.conn)
+    handlers = {"inventory": inventory_dispatch(), "bootstrap": setup_handler(), "adopt": setup_handler(),
                 "configure_links": links_handler(), "apply_routes": egress_handler()}
     try:
         rotation_checked = 0
