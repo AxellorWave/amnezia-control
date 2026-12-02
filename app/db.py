@@ -68,6 +68,8 @@ def init_db():
         db.execute("ALTER TABLE traffic ADD COLUMN last_seen TEXT")
     from .inventory import migrate
     migrate(db)
+    from .jobs import migrate as migrate_jobs
+    migrate_jobs(db)
     db.commit()
 
 
