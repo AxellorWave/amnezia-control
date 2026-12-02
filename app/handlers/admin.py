@@ -69,8 +69,7 @@ def admin_menu() -> tuple[str, InlineKeyboardMarkup]:
                      [f"{em('online')} Сейчас в сети", f"<b>{online}</b>"]]))
     rows = [[btn("Протоколы", "proto", icon="protocols"),
              btn("Мониторинг", "inc:status", icon="health_ok")],
-            [btn("Блокировка IP", "blk", icon="health_bad"),
-             btn("Рассылка", "bc", icon="broadcast")],
+            [btn("Рассылка", "bc", icon="broadcast")],
             [btn("Пользователи", "adm:users", icon="users"),
              btn(f"Заявки ({pending})", "adm:pending", icon="pending")],
             [btn("Из приложения", "adm:app", icon="app"), btn("Дашборд", "adm:dash", icon="status")],
