@@ -13,7 +13,7 @@ from datetime import date
 import maxminddb
 
 from .config import GEOIP_DB, VPN_HOST
-from .ui import esc
+from .ui import em, esc
 
 log = logging.getLogger("amnezia-bot")
 
@@ -106,6 +106,16 @@ def server_location_html() -> str:
     if not loc["country"]:
         return ip
     return f"{flag(loc['code'])} {esc(loc['country'])} · {ip}"
+
+
+def public_server_row(conn):
+    """Show the configured foreign EXIT, keeping transport details in admin."""
+    endpoint = conn.execute("""SELECT e.address FROM gateway_state g
+        JOIN node_endpoints e ON e.node_id=g.node_id AND e.role='exit'
+        WHERE g.singleton=1""").fetchone()
+    if endpoint:
+        return f"{em('globe')} Зарубежный выход", f"🇩🇪 Германия · <code>{esc(endpoint[0])}</code>"
+    return f"{em('globe')} Сервер", server_location_html()
 
 
 async def geo_loop() -> None:
