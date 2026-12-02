@@ -81,6 +81,11 @@ def prepare_policy(store, identifier, confirmation, *, accept_wide=False):
         host = HostTrust(store.conn).get("local")
         gateway = store.conn.execute("""SELECT e.address FROM gateway_state g JOIN node_endpoints e
             ON e.node_id=g.node_id AND e.role='exit' WHERE g.singleton=1""").fetchone()
+        if store.conn.execute("SELECT 1 FROM sqlite_master WHERE name='vless_gateways'").fetchone():
+            vless = store.conn.execute("""SELECT e.address FROM vless_gateways g JOIN node_endpoints e
+                ON e.node_id=g.node_id AND e.role='exit' WHERE g.state='active'""").fetchall()
+            if len(vless) == 1:
+                gateway = vless[0]
         if not host or not host["trusted_key"] or not gateway:
             raise ValueError("gateway is not configured")
         previous = store.conn.execute("SELECT digest FROM server_route_versions WHERE id=?", (current,)).fetchone()

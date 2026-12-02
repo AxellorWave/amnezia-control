@@ -1,6 +1,7 @@
 """Approved bootstrap plans and restricted service access for managed nodes."""
 import asyncio
 import base64
+import zlib
 import hashlib
 import json
 from pathlib import Path
@@ -95,7 +96,7 @@ async def remote_call(connection, request, *, bootstrap=False, sudo=False, passw
     """Only application source appears in the command; sensitive data is stdin."""
     if bootstrap:
         source = (Path(__file__).parent / "remote_node.py").read_bytes()
-        code = "import base64;__managed_source__=base64.b64decode(" + repr(base64.b64encode(source)) + ");exec(compile(__managed_source__,'<managed-node>','exec'))"
+        code = "import base64,zlib;__managed_source__=zlib.decompress(base64.b64decode(" + repr(base64.b64encode(zlib.compress(source))) + "));exec(compile(__managed_source__,'<managed-node>','exec'))"
         command = "/usr/bin/python3 -c " + shlex.quote(code)
     else:
         command = "/usr/bin/python3 " + HELPER + " --stdio"

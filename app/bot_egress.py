@@ -22,6 +22,10 @@ def migrate(conn):
 
 def _snapshot(conn, node_id, active):
     gateway = conn.execute("SELECT parameters FROM gateway_state WHERE singleton=1 AND node_id=?", (node_id,)).fetchone()
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE name='vless_gateways'").fetchone():
+        vless = conn.execute("SELECT desired FROM vless_gateways WHERE node_id=? AND state='active'", (node_id,)).fetchone()
+        if vless:
+            gateway = vless
     if not gateway or active not in ("link_a", "link_b"):
         raise ValueError("configured service links are required")
     parameters = json.loads(gateway[0])["parameters"]
@@ -108,7 +112,9 @@ async def _perform(store, job, vault_factory):
                     store.conn.execute("INSERT INTO node_fences VALUES (?,?) ON CONFLICT(node_id) DO UPDATE SET value=excluded.value", (logical, fence))
                     request["fence"] = fence
             return await remote_call(connection, dict(request, operation=operation, payload=payload), tick=tick)
-    for logical in (job["node_id"], "local"):
+    from .vless_links import active_transport
+    targets = ("local",) if active_transport(store.conn, job["node_id"]) == "vless" else (job["node_id"], "local")
+    for logical in targets:
         await call(logical, "status", {})
     if plan["approved_hash"] != hashlib.sha256(canonical(desired)).hexdigest()[:16]:
         store.checkpoint(job["id"], job["lease_token"], step="approve_bot_egress", progress=20)
@@ -121,7 +127,7 @@ async def _perform(store, job, vault_factory):
     stage[:] = ["configure_bot_egress", 50]
     policy = {role: entry["address"] for role, entry in desired["endpoints"].items()}
     policy["active"] = desired["active"]
-    for logical in (job["node_id"], "local"):
+    for logical in targets:
         await call(logical, "configure_bot_egress", policy, mutation=True)
     stage[:] = ["verify_bot_egress", 80]
     proof = await call("local", "probe_bot_egress", {})

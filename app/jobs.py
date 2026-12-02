@@ -18,6 +18,7 @@ ERROR_CODES = frozenset({"operation_failed", "unsupported_operation", "ssh_unava
                          "host_key_changed", "credential_unavailable", "validation_failed",
                          "lease_expired", "verification_failed"})
 ERROR_CODES = ERROR_CODES | {"unsupported_platform", "root_privileges_required", "compatible_installation_required",
+                             "vless_path_unavailable", "vless_setup_failed",
                              "node_identity_mismatch", "node_busy", "node_setup_failed", "agent_connection_unverified", "node_update_required",
                              "link_setup_failed", "link_verification_failed", "egress_setup_failed", "selected_link_unavailable"}
 

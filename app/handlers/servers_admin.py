@@ -142,6 +142,8 @@ def _connection_summary(store, node_id):
             exit_state = "verified"
     reserve = "link_b" if active == "link_a" else "link_a"
     text = "<h3>🇩🇪 Германия · зарубежный выход</h3>"
+    from ..vless_links import active_transport
+    text += "<p>Связь с Германией: " + ("VLESS / TCP" if active_transport(store.conn, node_id) == "vless" else "AmneziaWG / UDP") + ".</p>"
     text += kv([("Активный канал " + active.upper().replace("_", "-"),
                  f"<code>{esc(endpoints.get(active, 'не назначен'))}</code><br/>" + _checked_label(paths.get(active), stamp)),
                 ("Резервный канал " + reserve.upper().replace("_", "-"),
@@ -358,6 +360,11 @@ def _step_title(step):
             "approve_setup": "Подтверди план настройки", "approve_links": "Подтверди настройку соединения",
             "approve_bot_egress": "Подтверди зарубежный выход", "check_connection": "Проверяем оба канала и выходной адрес",
             "check_selected_link": "Проверяем выбранный канал перед переключением",
+            "inspect_vless_links": "Проверяем готовность серверов",
+            "configure_vless_links": "Настраиваем защищённую связь с Германией",
+            "verify_vless_links": "Проверяем TCP и UDP по каждому каналу",
+            "activate_vless_links": "Переключаем межсерверную связь",
+            "restore_legacy_links": "Восстанавливаем прежние каналы",
             "verify_service_links": "Проверяем основное и резервное соединения",
             "verify_bot_egress": "Проверяем фактический выходной адрес",
             "verify_node_agent": "Проверяем обмен состоянием серверов",
@@ -365,6 +372,8 @@ def _step_title(step):
 
 
 ERROR_NAMES = {
+    "vless_path_unavailable": "Не удалось подтвердить TCP и UDP по выбранному каналу VLESS. Проверь связь и настройку зарубежного сервера.",
+    "vless_setup_failed": "Настройка VLESS не завершена. Проверь доступность исполнителей, занятые порты и журнал задачи. Прямой обход через РФ не включается.",
     "selected_link_unavailable": "Выбранный канал не прошёл проверку обмена. Активный канал не изменён. Проверь связь и повтори попытку.",
     "egress_setup_failed": "Не удалось настроить выход бота. Проверь версии исполнителей, конфликты firewall и наличие EXIT. Прямой обход не включается.",
     "verification_failed": "Фактический выход через EXIT не подтверждён. Готовность не заявлена.",
@@ -479,8 +488,9 @@ async def cb_links(cb):
         values = cb.data.split(":")
         if values[1] == "links":
             node_id = str(uuid.UUID(values[2]))
-            job_id = await asyncio.to_thread(_store_action, lambda store: enqueue_links(
-                store, configured_vault(), node_id, request_id=str(uuid.uuid4())))
+            from ..vless_links import enqueue_vless
+            job_id = await asyncio.to_thread(_store_action, lambda store: enqueue_vless(
+                store, configured_vault(), node_id, action='connect', request_id=str(uuid.uuid4())))
         else:
             job_id = str(uuid.UUID(values[2]))
             await asyncio.to_thread(_store_action, lambda store: approve_links(store, job_id, values[3]))

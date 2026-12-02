@@ -13,6 +13,7 @@ from .server_inventory import (approval_details, approve_inventory, configured_v
 from .vault import SecretUnavailable, SecretVault, _read_private, create_key
 from .node_setup import enqueue_setup, preview_details, approve_setup, SetupError
 from .node_pki import initialize_controller
+from .vless_links import enqueue_vless
 from .node_agent_setup import enqueue_agent, revoke_agent, migrate as migrate_agent
 from .ssh import HostTrust, Target
 from .link_setup import enqueue_links, approve_links, preview_details as links_preview
@@ -53,6 +54,11 @@ def main():
     apply_plan.add_argument("--plan-hash", required=True)
     controller = commands.add_parser("init-controller", help="initialize the private node CA and encrypted server TLS bundle")
     controller.add_argument("--hostname", required=True)
+    transport = commands.add_parser("service-links", help="prepare, activate or roll back encrypted service links")
+    transport.add_argument("node_id")
+    transport.add_argument("action", choices=("prepare", "activate", "rollback"))
+    transport.add_argument("--active", choices=("link_a", "link_b"), default="link_a")
+    transport.add_argument("--port", type=int, default=443)
     agent = commands.add_parser("agent", help="enroll or rotate a node reporting identity")
     agent.add_argument("node_id")
     agent.add_argument("--controller-url", required=True)
@@ -114,6 +120,9 @@ def main():
             elif args.command == "links":
                 print(enqueue_links(store, configured_vault(), args.node_id, request_id=str(uuid.uuid4()),
                                     subnet_a=args.subnet_a, subnet_b=args.subnet_b, port_a=args.port_a, port_b=args.port_b))
+            elif args.command == "service-links":
+                print(enqueue_vless(store, configured_vault(), args.node_id, action=args.action,
+                                    active=args.active, port=args.port, request_id=str(uuid.uuid4())))
             elif args.command == "bot-egress":
                 print(enqueue_egress(store, args.node_id, request_id=str(uuid.uuid4()), active=args.active))
             elif args.command == "approve-bot-egress":

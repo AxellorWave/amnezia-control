@@ -249,3 +249,93 @@ def test_unavailable_group_keeps_current_policy_and_queue_failure_is_atomic(depl
         service_groups.enqueue_change(store, ['empty'], 'disable', request_id=str(uuid.uuid4()))
     assert service_groups.requested(store.conn) == ['empty']
     assert store.conn.execute('SELECT count(*) FROM server_route_group_plans').fetchone()[0] == 1
+
+
+@pytest.mark.parametrize('healthy', [True, False])
+def test_vless_prepare_and_activation_prove_both_protocols_and_preserve_credentials(deployment, monkeypatch, healthy):
+    from app import vless_links, link_checks
+    store, node, vault, _, _ = deployment
+    link_checks.migrate(store.conn)
+    monkeypatch.setattr(vless_links, 'connect', egress.connect)
+    configured = []
+    async def rpc(logical, request, **kwargs):
+        operation = request['operation']
+        if operation == 'status':
+            return {'node_id': logical, 'version': 1, 'fence': 40, 'capabilities': ['vless-links-v1']}
+        if operation == 'configure_vless_link':
+            configured.append((logical, request['payload']['role']))
+            assert ('key' in request['payload']) == (logical != 'local')
+            return {'state': 'configured_unverified'}
+        if operation == 'probe_vless_link':
+            assert logical == 'local'
+            return {'healthy': healthy, 'tcp': True, 'udp': healthy}
+        if operation == 'activate_vless_links':
+            assert logical == 'local' and request['payload']['expected_exit'] == '8.8.8.8'
+            return {'transport': 'vless'}
+        if operation == 'probe_bot_egress':
+            return {'address': '8.8.8.8'}
+        pytest.fail('unexpected service operation')
+    monkeypatch.setattr(vless_links, 'remote_call', rpc)
+    request = str(uuid.uuid4())
+    prepare = vless_links.enqueue_vless(store, vault, node, action='prepare', request_id=request)
+    assert vless_links.enqueue_vless(store, vault, node, action='prepare', request_id=request) == prepare
+    reference = store.conn.execute('SELECT identity_ref FROM vless_gateways').fetchone()[0]
+    handlers = {'configure_links': vless_links.links_dispatch(lambda: vault)}
+    assert run_once(store, handlers)
+    assert len(configured) == 4
+    assert store.get(prepare)['state'] == ('succeeded' if healthy else 'failed')
+    assert vless_links.active_transport(store.conn, node) == 'awg'
+    assert store.conn.execute('SELECT identity_ref FROM vless_gateways').fetchone()[0] == reference
+    if not healthy:
+        return
+    activate = vless_links.enqueue_vless(store, vault, node, action='activate', active='link_b', request_id=str(uuid.uuid4()))
+    assert run_once(store, handlers)
+    assert store.get(activate)['state'] == 'succeeded'
+    assert vless_links.active_transport(store.conn, node) == 'vless'
+    # A runtime channel change must not depend on SSH to the old foreign LINK.
+    @asynccontextmanager
+    async def local_only(target, trusted, credentials):
+        assert target.address == '4.2.2.2'
+        yield 'local'
+    monkeypatch.setattr(egress, 'connect', local_only)
+    change = egress.enqueue_egress(store, node, request_id=str(uuid.uuid4()), active='link_a')
+    assert run_once(store, {'apply_routes': egress.egress_handler(lambda: vault)})
+    details = egress.preview_details(store, change)
+    egress.approve_egress(store, change, details['confirmation'])
+    assert run_once(store, {'apply_routes': egress.egress_handler(lambda: vault)})
+    assert store.get(change)['state'] == 'succeeded'
+
+
+def test_vless_failed_exit_proof_restores_previous_transport(deployment, monkeypatch):
+    from app import vless_links
+    store, node, vault, _, _ = deployment
+    # A previously verified B path is the concrete rollback target.
+    old = egress.enqueue_egress(store, node, request_id=str(uuid.uuid4()), active='link_b')
+    handlers = {'apply_routes': egress.egress_handler(lambda: vault)}
+    run_once(store, handlers)
+    preview = egress.preview_details(store, old)
+    egress.approve_egress(store, old, preview['confirmation'])
+    run_once(store, handlers)
+    assert store.get(old)['state'] == 'succeeded'
+    monkeypatch.setattr(vless_links, 'connect', egress.connect)
+    activations = []
+    async def rpc(logical, request, **kwargs):
+        operation = request['operation']
+        if operation == 'status':
+            return {'node_id': logical, 'version': 1, 'fence': 40, 'capabilities': ['vless-links-v1']}
+        if operation == 'configure_vless_link':
+            return {}
+        if operation == 'probe_vless_link':
+            return {'healthy': True, 'tcp': True, 'udp': True}
+        if operation == 'activate_vless_links':
+            activations.append(request['payload'])
+            return {}
+        if operation == 'probe_bot_egress':
+            return {'address': '4.2.2.2'}
+        pytest.fail('unexpected operation')
+    monkeypatch.setattr(vless_links, 'remote_call', rpc)
+    job = vless_links.enqueue_vless(store, vault, node, action='connect', active='link_a', request_id=str(uuid.uuid4()))
+    run_once(store, {'configure_links': vless_links.links_dispatch(lambda: vault)})
+    assert store.get(job)['error_code'] == 'verification_failed'
+    assert [(entry['enabled'], entry['active']) for entry in activations] == [(True, 'link_a'), (False, 'link_b')]
+    assert vless_links.active_transport(store.conn, node) == 'awg'
