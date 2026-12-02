@@ -123,3 +123,36 @@ def test_repeated_wizard_reuses_node_and_preserves_trust(tmp_path):
             register_target(store, str(uuid.uuid4()), Target("8.8.8.8", 22, "other"))
     finally:
         store.close()
+
+
+def test_expired_fingerprint_keeps_cancellation_available(monkeypatch, tmp_path):
+    path = tmp_path / "bot.db"
+    with sqlite3.connect(path) as conn:
+        conn.execute("CREATE TABLE protocols (id TEXT, origin TEXT, container TEXT)")
+        migrate_inventory(conn)
+        node = Inventory(conn).add_foreign_node("Foreign")
+    store = JobStore(path)
+    try:
+        migrate(store.conn)
+        trust = HostTrust(store.conn)
+        trust.configure(node, Target("8.8.8.8", 22, "root"))
+        job_id = enqueue_inventory(store, node, str(uuid.uuid4()), request_id=str(uuid.uuid4()))
+        job = store.claim()
+        trust.observe(node, asyncssh.generate_private_key("ssh-ed25519"), expected_revision=1)
+        store.wait_for_approval(job_id, job["lease_token"])
+        with store.conn:
+            store.conn.execute("UPDATE ssh_hosts SET candidate_until=0 WHERE node_id=?", (node,))
+        monkeypatch.setattr(handler, "DB_PATH", str(path))
+        text, markup = handler.job_view(job_id)
+        callbacks = [button.callback_data for row in markup.inline_keyboard for button in row]
+        assert "истёк" in text
+        assert f"srv:stop:{job_id}" in callbacks
+        assert not any(value.startswith("srv:ok:") for value in callbacks)
+        with pytest.raises(ValueError):
+            approve_inventory(store, job_id, "expired")
+        store.cancel(job_id)
+        assert store.get(job_id)["state"] == "cancelled"
+        next_id = enqueue_inventory(store, node, str(uuid.uuid4()), request_id=str(uuid.uuid4()))
+        assert store.claim()["id"] == next_id
+    finally:
+        store.close()

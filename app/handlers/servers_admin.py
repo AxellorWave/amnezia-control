@@ -105,12 +105,17 @@ def job_view(job_id):
                 f"<p>Попытка {job['attempts']}. Шаг: <code>{esc(job['step'])}</code></p>")
         rows = []
         if job["state"] == "waiting":
-            details = approval_details(store, job["id"])
-            text += (f"<p>SSH: <code>{esc(details['username'])}@{esc(details['address'])}:{details['port']}</code></p>"
-                     f"<p>Fingerprint: <code>{esc(details['fingerprint'])}</code></p>"
-                     "<p>Сравни его с fingerprint в консоли провайдера. Подтверждай только после проверки. "
-                     "Пароль или ключ для авторизации ещё не отправлены.</p>")
-            rows.append([btn("Fingerprint проверен", f"srv:ok:{job['id']}:{details['confirmation']}", icon="lock")])
+            try:
+                details = approval_details(store, job["id"])
+            except ValueError:
+                text += ("<p>Срок подтверждения fingerprint истёк или параметры SSH изменились. "
+                         "Отмени операцию и запусти новую проверку. Старый ключ не будет принят.</p>")
+            else:
+                text += (f"<p>SSH: <code>{esc(details['username'])}@{esc(details['address'])}:{details['port']}</code></p>"
+                         f"<p>Fingerprint: <code>{esc(details['fingerprint'])}</code></p>"
+                         "<p>Сравни его с fingerprint в консоли провайдера. Подтверждай только после проверки. "
+                         "Пароль или ключ для авторизации ещё не отправлены.</p>")
+                rows.append([btn("Fingerprint проверен", f"srv:ok:{job['id']}:{details['confirmation']}", icon="lock")])
         if job["state"] in ("queued", "waiting"):
             rows.append([btn("Отменить операцию", f"srv:stop:{job['id']}", icon="no")])
         if job["state"] == "queued":
