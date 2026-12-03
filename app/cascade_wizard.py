@@ -115,7 +115,43 @@ def _foreign_node(store):
     return node
 
 
-def _roles(store, node, inventory_job):
+PURGE_KINDS = {'unit': 'служба', 'nft_table': 'таблица nftables', 'iptables_rule': 'правило iptables',
+               'iptables_chain': 'цепочка iptables', 'ip_rule': 'правило маршрутизации', 'route_table': 'таблица маршрутов',
+               'container': 'контейнер', 'image': 'образ', 'file': 'файл', 'final': 'служебный доступ'}
+
+
+def _take_over(store, node, cache):
+    """Free the foreign node from a lost controller; True when it was taken over."""
+    from .node_release import ReleaseDeclined, release_previous
+    from .ssh import HostTrust, Target
+    if (store.conn.execute('SELECT 1 FROM vless_gateways WHERE node_id=?', (node,)).fetchone()
+            or store.conn.execute('SELECT 1 FROM node_services WHERE node_id=?', (node,)).fetchone()):
+        return False  # Setup already started from here: a resumed or migrated install.
+    if node not in cache:
+        host = HostTrust(store.conn).get(node)
+        cache[node] = _credentials(Target(host['address'], host['port'], host['username']))
+
+    def confirm(plan):
+        print('Зарубежным сервером управлял другой бот (например, потерянный российский сервер).', flush=True)
+        print('Чтобы этот бот взял управление, будут удалены компоненты прежнего бота:', flush=True)
+        for item in plan['items']:
+            if item['kind'] not in ('final', 'image'):
+                print('   - %s: %s' % (PURGE_KINDS.get(item['kind'], item['kind']), item['name']), flush=True)
+        for item in plan.get('skipped', []):
+            print('   ~ не наше, останется: ' + item['name'], flush=True)
+        print('Служебный доступ прежнего бота будет отозван. Другие проекты и Docker не трогаются. '
+              'VPN через прежний российский сервер перестанет работать.', flush=True)
+        return _yes('Перепривязать зарубежный сервер к этому боту?')
+    try:
+        result = release_previous(store.conn, node, cache[node], confirm)
+    except ReleaseDeclined:
+        raise WizardError('Перепривязка отменена; зарубежный сервер не изменён') from None
+    if result:
+        print('Зарубежный сервер освобождён: прежний бот больше не может им управлять.', flush=True)
+    return bool(result)
+
+
+def _roles(store, node, inventory_job, *, taken_over=False):
     from .inventory import Inventory
     roles = dict(store.conn.execute('SELECT role,address FROM node_endpoints WHERE node_id=?', (node,)))
     if roles:
@@ -135,7 +171,7 @@ def _roles(store, node, inventory_job):
         raise WizardError('Этот мастер требует три разных публичных IPv4 на зарубежном VPS. '
                          'Адреса за NAT и тарифы с одним/двумя IP требуют отдельной настройки.')
     names = {item.get('names') for item in report.get('containers', [])}
-    if names & {'ac-vless-a', 'ac-vless-b'} and not store.conn.execute('SELECT 1 FROM vless_gateways WHERE node_id=?', (node,)).fetchone():
+    if not taken_over and names & {'ac-vless-a', 'ac-vless-b'} and not store.conn.execute('SELECT 1 FROM vless_gateways WHERE node_id=?', (node,)).fetchone():
         raise WizardError('На зарубежном сервере уже есть управляемые каналы. Для сохранения их идентичности '
                          'используй перенос контроллера с зашифрованным пакетом, а не новую установку.')
     print('Обнаруженные публичные IPv4: ' + ', '.join(addresses), flush=True)
@@ -250,7 +286,8 @@ def configure(store, *, edit_foreign_ssh=False, edit_local_ssh=False):
         no_roles = not store.conn.execute('SELECT 1 FROM node_endpoints WHERE node_id=?', (node,)).fetchone()
         identifier = _ssh_stage(store, 'inventory_foreign', 'Проверка зарубежного сервера', node,
                                 inventory=True, cache=cache, refresh=no_roles)
-        _roles(store, node, identifier)
+        taken_over = _take_over(store, node, cache)
+        _roles(store, node, identifier, taken_over=taken_over)
         _ssh_stage(store, 'setup_foreign', 'Подготовка зарубежного сервера', node, cache=cache)
         _local_host(store, node)
         _ssh_stage(store, 'setup_local', 'Подготовка российского сервера', 'local', cache=cache)

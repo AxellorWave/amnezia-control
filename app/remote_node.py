@@ -460,7 +460,7 @@ class Node:
         # All remote/foreign nodes still require globally unique UUID identities.
         node_id = "local" if request["node_id"] == "local" else str(uuid.UUID(request["node_id"]))
         operation_id = str(uuid.UUID(request["operation_id"]))
-        if request["operation"] not in ("bootstrap", "configure_awg", "adopt_awg", "configure_agent", "configure_vless_link", "activate_vless_links", "probe_vless_link", "probe_awg_link", "configure_bot_egress", "apply_user_policy", "probe_bot_egress", "routing_status", "status", "network_status", "probe_link", "resources", "purge_preview", "purge"):
+        if request["operation"] not in ("bootstrap", "configure_awg", "adopt_awg", "configure_agent", "configure_vless_link", "activate_vless_links", "probe_vless_link", "probe_awg_link", "configure_bot_egress", "apply_user_policy", "probe_bot_egress", "routing_status", "status", "network_status", "probe_link", "resources", "purge_preview", "purge", "release"):
             raise NodeError("unsupported_operation")
         if not isinstance(request["payload"], dict):
             raise NodeError("invalid_request")
@@ -505,6 +505,8 @@ class Node:
                     raise NodeError("invalid_request")
                 return {"version": VERSION, "node_id": node_id, "fence": owner[1],
                         "capabilities": [REPORT_SOURCE_CAPABILITY, LINK_SETUP_CAPABILITY, BOT_EGRESS_CAPABILITY, USER_POLICY_CAPABILITY, VLESS_LINK_CAPABILITY, RESOURCE_CAPABILITY, PURGE_CAPABILITY]}
+            if request["operation"] == "release":
+                return self.release(db, node_id, request)
             if request["operation"] == "purge_preview":
                 if request["payload"]:
                     raise NodeError("invalid_request")
@@ -1765,6 +1767,55 @@ class Node:
         return {"version": VERSION, "node_id": node_id, "token": plan["token"], "results": results,
                 "skipped": plan["skipped"], "final": outcome,
                 "complete": complete and outcome["state"] in ("scheduled", "already_scheduled", "not_needed")}
+
+    def release(self, db, node_id, request):
+        """Free a node whose controller is gone, so another controller can bootstrap it.
+
+        Called with the administrator's root access. Everything bound to the
+        previous controller is removed exactly as the purge preview listed it
+        (other projects stay), the old service key is revoked and the journal
+        forgets its owner. The service account, helper and sudo rule stay and
+        are reused by the next bootstrap.
+        """
+        payload = request["payload"]
+        if set(payload) != {"token"} or not isinstance(payload["token"], str):
+            raise NodeError("invalid_release")
+        if request["fence"] <= db.execute("SELECT fence FROM owner").fetchone()[0]:
+            raise NodeError("stale_operation")
+        plan = self.purge_plan(node_id)
+        if plan["token"] != payload["token"]:
+            raise NodeError("purge_preview_changed")
+        results, units = [], []
+        for item in plan["items"]:
+            if item["kind"] in ("final", "image"):
+                continue  # Access path and pinned images are reused.
+            try:
+                state = self._purge_item(item)
+                if item["kind"] == "unit":
+                    units.append(item["name"] + ".service")
+                results.append(dict(item, result=state))
+            except Exception as error:
+                results.append(dict(item, result="failed",
+                                    error=str(error) if isinstance(error, NodeError) else type(error).__name__))
+        if units:
+            self._quiet(["systemctl", "daemon-reload"])
+            self._quiet(["systemctl", "reset-failed"] + units)
+        if not all(entry["result"] in ("removed", "kept_in_use") for entry in results):
+            return {"version": VERSION, "previous": node_id, "complete": False, "results": results}
+        keys = self._safe_path(SERVICE_HOME + "/.ssh/authorized_keys")
+        if keys is not None and keys.is_file():
+            write_private(keys, b"", 0o644)  # The lost controller's key stops working here.
+        for entry in self.state.iterdir():
+            if entry.name == "operation.lock" or entry.name.startswith("journal.db"):
+                continue
+            if entry.is_dir() and not entry.is_symlink():
+                shutil.rmtree(entry)
+            else:
+                entry.unlink()
+        db.execute("DELETE FROM operations")
+        db.execute("DELETE FROM owner")
+        db.commit()
+        return {"version": VERSION, "previous": node_id, "complete": True, "results": results}
 
     def _schedule_final(self, names):
         """Remove the service access after this call has returned its result.

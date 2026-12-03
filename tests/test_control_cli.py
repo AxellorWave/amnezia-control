@@ -59,3 +59,65 @@ def test_backup_refuses_telegram_in_standby(monkeypatch):
     assert control_cli.backup() == {"path": "/data/backups/archives/x.tar.gz"}
     with pytest.raises(SystemExit):
         control_cli.backup(send=True)
+
+
+class FakeArchive:
+    TITLES = {"awg": "AmneziaWG", "xray": "XRay"}
+
+    class BackupError(Exception):
+        pass
+
+    def __init__(self, root, kind="full", busy=(), broken=False):
+        self.root, self.kind, self.busy, self.broken, self.calls = root, kind, list(busy), broken, []
+
+    def new_restore_dir(self):
+        path = self.root / "restore-1"
+        path.mkdir()
+        return str(path)
+
+    def safe_extract(self, archive, dest):
+        if self.broken:
+            raise self.BackupError("повреждён архив")
+        return {"type": self.kind}
+
+    def conflicts(self, manifest):
+        return self.busy
+
+    def describe(self, manifest, data):
+        return "<p><b>Пользователи:</b> 13</p><p>Устройства: 22</p>"
+
+    def restore(self, kind, data, progress, confirmation=None):
+        progress("Восстановление: AmneziaWG")
+        self.calls.append((kind, confirmation))
+        return ["awg", "xray"]
+
+
+def _restore(monkeypatch, tmp_path, fake, answer):
+    import app
+    import app.restore_validation as validation
+    from app import control_cli
+    monkeypatch.setattr(app, "backup", fake, raising=False)
+    monkeypatch.setitem(__import__("sys").modules, "app.backup", fake)
+    monkeypatch.setattr(validation, "inspect_restore", lambda data: {"confirmation": "c1", "warnings": ["старая версия"]})
+    source = tmp_path / "copy.tar.gz"
+    source.write_bytes(b"x")
+    return control_cli.restore(str(source), answer=lambda prompt: answer)
+
+
+def test_restore_file_confirms_and_restores(monkeypatch, tmp_path, capsys):
+    fake = FakeArchive(tmp_path)
+    assert _restore(monkeypatch, tmp_path, fake, "ДА") == 0
+    out = capsys.readouterr().out
+    assert "Пользователи: 13" in out and "<b>" not in out and "! старая версия" in out
+    assert fake.calls == [("full", "c1")]
+    assert (tmp_path / "restore-1").exists()  # kept for resume after a restart
+
+
+def test_restore_file_changes_nothing_without_consent_or_when_unsuitable(monkeypatch, tmp_path, capsys):
+    for fake, answer, message in ((FakeArchive(tmp_path), "нет", "Отменено"),
+                                  (FakeArchive(tmp_path, kind="awg"), "ДА", "Нужна полная копия"),
+                                  (FakeArchive(tmp_path, busy=["awg"]), "ДА", "Уже установлено: AmneziaWG"),
+                                  (FakeArchive(tmp_path, broken=True), "ДА", "повреждён архив")):
+        assert _restore(monkeypatch, tmp_path, fake, answer) == 1
+        assert message in capsys.readouterr().out
+        assert fake.calls == [] and not (tmp_path / "restore-1").exists()

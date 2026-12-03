@@ -96,13 +96,74 @@ def backup(send=False):
     return result
 
 
+def _plain(html):
+    import html as entities
+    import re
+    text = re.sub(r"<br\s*/?>|</p>|</h3>|</li>|</blockquote>", "\n", html)
+    text = re.sub(r"<[^>]+>", "", text)
+    return "\n".join(line.strip() for line in entities.unescape(text).splitlines() if line.strip())
+
+
+def restore(path, answer=input):
+    """Restore users and protocols from a full backup file; 0 on success.
+
+    Same checks and steps as «Восстановить» in the bot. Used while the bot is
+    not running yet, for example on a new server after the old one was lost.
+    """
+    import shutil
+    from . import backup as archive
+    from .restore_validation import inspect_restore
+    directory = archive.new_restore_dir()
+    keep = False
+    try:
+        copy = os.path.join(directory, "archive.tar.gz")
+        shutil.copyfile(path, copy)
+        try:
+            manifest = archive.safe_extract(copy, os.path.join(directory, "data"))
+            data = os.path.join(directory, "data")
+            plan = inspect_restore(data)
+        except Exception as error:
+            reason = str(error) if isinstance(error, archive.BackupError) else "не удалось прочитать или проверить файл"
+            print("Копия не подходит: " + reason[:500])
+            return 1
+        if manifest.get("type") != "full":
+            print("Нужна полная копия (full): в ней пользователи и устройства.")
+            return 1
+        busy = archive.conflicts(manifest)
+        if busy:
+            print("Уже установлено: " + ", ".join(archive.TITLES[p] for p in busy)
+                  + ". Поверх не восстанавливаю; удали протокол в админке и повтори.")
+            return 1
+        print(_plain(archive.describe(manifest, data)))
+        for warning in plan["warnings"]:
+            print("! " + warning)
+        print("Пользователи, устройства, трафик и списки будут взяты из копии; серверы и служебные ключи "
+              "этого бота сохранятся. Протоколы поставятся с ключами из копии, поэтому старые конфиги "
+              "и подписки продолжат работать после перевода DNS.")
+        if answer("Восстановить? Введи ДА: ").strip() != "ДА":
+            print("Отменено, ничего не изменилось.")
+            return 1
+        keep = True  # From here a restart resumes from this directory.
+        done = archive.restore("full", data, lambda step: print("   " + step, flush=True),
+                               confirmation=plan["confirmation"])
+        print("Восстановлено: " + ", ".join(archive.TITLES.get(p, p) for p in done) if done else "Восстановлены данные.")
+        return 0
+    finally:
+        if not keep:
+            shutil.rmtree(directory, ignore_errors=True)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="python -m app.control_cli")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("status")
     copy = commands.add_parser("backup")
     copy.add_argument("--send", action="store_true", help="also send the archive to administrators")
+    recover = commands.add_parser("restore", help="restore a full backup file interactively")
+    recover.add_argument("path")
     args = parser.parse_args(argv)
+    if args.command == "restore":
+        return restore(args.path)
     if args.command == "status":
         print("\n".join(status()))
     else:
