@@ -94,12 +94,52 @@ async def _make_and_send(cb: CallbackQuery, bot: Bot, kind: str, include_token: 
 async def cb_restore_start(cb: CallbackQuery, state: FSMContext):
     await state.clear()
     await state.set_state(RestoreWait.file)
+    rows = []
+    if os.path.exists(backup.PENDING):
+        rows.append([btn('Незавершённое восстановление', 'rsj:view', icon='history')])
+    rows.append([btn('Отмена', 'proto', icon='no')])
     await show(cb, f"<h3>{em('restore_backup')} Восстановить из копии</h3>"
                    f"<p>Пришли файл копии (<code>.tar.gz</code>) — бот проверит его и покажет, "
                    f"что будет восстановлено. Ничего не изменится, пока ты не подтвердишь.</p>"
                    f"<blockquote>{em('warn')} Боты Telegram скачивают файлы до 20 МБ.</blockquote>",
-               kb([btn("Отмена", "proto", icon="no")]))
+               kb(*rows))
     await cb.answer()
+
+
+@router.callback_query(F.data.startswith('rsj:'))
+@admin_only
+async def cb_restore_journal(cb: CallbackQuery, bot: Bot, state: FSMContext):
+    await state.clear()
+    try:
+        parts = cb.data.split(':')
+        if parts[1] == 'recheck':
+            await cb.answer('Проверяю состояние…')
+            await backup.resume_pending(bot, retry=True)
+        elif parts[1] == 'close':
+            await asyncio.to_thread(backup.close_pending, parts[2])
+            await show(cb, '<p>Журнал закрыт и сохранён для диагностики. Работающие протоколы и их ключи сохранены.</p>', kb([_back()]))
+            return await cb.answer()
+        state = await asyncio.to_thread(backup.pending_summary)
+        if not state:
+            await show(cb, '<p>Незавершённых восстановлений нет.</p>', kb([_back()]))
+        elif parts[1] == 'askclose':
+            if parts[2] != state['confirmation']:
+                raise ValueError('journal changed')
+            await show(cb, '<h3>Закрыть старую задачу?</h3><p>Бот сохранит журнал для диагностики и перестанет продолжать эту задачу. Текущие протоколы, ключи, копия и rollback snapshot сохраняются.</p>',
+                       kb([btn('Закрыть задачу', 'rsj:close:' + state['confirmation'], icon='ok')],
+                          [btn('Назад', 'rsj:view', icon='back')]))
+        else:
+            rows = []
+            for protocol in state['protocols']:
+                label = 'выполнен' if protocol in state['done'] else 'ожидает проверки'
+                rows.append(f"<p>{esc(backup.TITLES[protocol])}: {label}</p>")
+            await show(cb, '<h3>Журнал восстановления</h3>' + ''.join(rows) + '<p>Установленные несовместимые протоколы автоматически не заменяются. Можно повторить проверку или закрыть старую задачу, сохранив текущую установку.</p>',
+                       kb([btn('Повторить проверку', 'rsj:recheck', icon='refresh')],
+                          [btn('Закрыть старую задачу', 'rsj:askclose:' + state['confirmation'], icon='history')], [_back()]))
+        if parts[1] != 'recheck':
+            await cb.answer()
+    except Exception:
+        await cb.answer('Состояние изменилось или журнал недоступен. Открой раздел заново.', show_alert=True)
 
 
 @router.message(RestoreWait.file, F.document)
