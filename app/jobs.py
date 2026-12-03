@@ -151,9 +151,10 @@ class JobStore:
             self._event(job_id, "queued", timestamp)
         return job_id
 
-    def _recover(self, timestamp):
+    def _recover(self, timestamp, job_ids=None):
+        scope = '' if job_ids is None else ' AND id IN (' + ','.join('?' for _ in job_ids) + ')'
         expired = self.conn.execute("""SELECT id, attempts, max_attempts FROM server_jobs
-            WHERE state='running' AND lease_until<=?""", (timestamp,)).fetchall()
+            WHERE state='running' AND lease_until<=?""" + scope, (timestamp, *(job_ids or ()))).fetchall()
         for row in expired:
             state = "queued" if row["attempts"] < row["max_attempts"] else "failed"
             self.conn.execute("""UPDATE server_jobs SET state=?, lease_token=NULL,
@@ -161,18 +162,25 @@ class JobStore:
                 WHERE id=?""", (state, timestamp, timestamp, row["id"]))
             self._event(row["id"], "lease_expired", timestamp)
 
-    def claim(self, *, lease_seconds=60, node_id=None):
+    def claim(self, *, lease_seconds=60, node_id=None, job_ids=None):
         if type(lease_seconds) is not int or not 1 <= lease_seconds <= 3600:
             raise ValueError("lease must be between 1 and 3600 seconds")
+        if job_ids is not None:
+            if not isinstance(job_ids, (list, tuple)) or len(job_ids) > 100:
+                raise ValueError('invalid operation scope')
+            job_ids = tuple(str(uuid.UUID(value)) for value in job_ids)
+            if not job_ids:
+                return None
+        scope = '' if job_ids is None else ' AND queued.id IN (' + ','.join('?' for _ in job_ids) + ')'
         with self._write():
             timestamp = self.clock()
-            self._recover(timestamp)
+            self._recover(timestamp, job_ids)
             row = self.conn.execute("""SELECT queued.id FROM server_jobs AS queued
                 WHERE queued.state='queued' AND queued.available_at<=?
-                AND (? IS NULL OR queued.node_id=?)
+                AND (? IS NULL OR queued.node_id=?)""" + scope + """
                 AND NOT EXISTS (SELECT 1 FROM server_jobs AS busy
                     WHERE busy.node_id=queued.node_id AND busy.state IN ('running', 'waiting'))
-                ORDER BY queued.created_at, queued.rowid LIMIT 1""", (timestamp, node_id, node_id)).fetchone()
+                ORDER BY queued.created_at, queued.rowid LIMIT 1""", (timestamp, node_id, node_id, *(job_ids or ()))).fetchone()
             if not row:
                 return None
             node_id = self.get(row["id"])["node_id"]
@@ -253,7 +261,7 @@ class JobStore:
             self._event(job_id, "cancelled", timestamp)
 
 
-def run_once(store: JobStore, handlers: dict, *, node_id=None) -> bool:
+def run_once(store: JobStore, handlers: dict, *, node_id=None, job_ids=None) -> bool:
     """Dispatch only trusted application handlers, never a command from a message.
 
     Handlers must checkpoint/renew their lease, recheck ownership before changes,
@@ -261,7 +269,7 @@ def run_once(store: JobStore, handlers: dict, *, node_id=None) -> bool:
     by itself stop an expired remote process. Unknown exceptions are not logged or
     saved because their text can contain connection credentials.
     """
-    job = store.claim(node_id=node_id)
+    job = store.claim(node_id=node_id, job_ids=job_ids)
     if job is None:
         return False
     try:

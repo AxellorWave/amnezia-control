@@ -136,6 +136,8 @@ def _initialize(db):
     migrate_transfer_jobs(db)
     from .site_requests import migrate as migrate_site_requests
     migrate_site_requests(db)
+    from .cascade_bootstrap import migrate as migrate_cascade
+    migrate_cascade(db)
     db.commit()
 
 

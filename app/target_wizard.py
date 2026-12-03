@@ -32,7 +32,7 @@ def wait(store, identifier, *, deadline_seconds=1800):
             if job['step'] == 'approve_setup':
                 preview = preview_details(store, identifier)
                 print('План: ' + json.dumps({key: preview[key] for key in ('os', 'architecture', 'missing_packages')}, ensure_ascii=False))
-                if input('Подготовить локальный исполнитель по этому плану? [да/нет]: ').strip().lower() not in ('да', 'yes'):
+                if input('Настроить выбранный сервер по этому плану? [да/нет]: ').strip().lower() not in ('да', 'yes'):
                     store.cancel(identifier)
                     raise ValueError('Подготовка отменена')
                 approve_setup(store, identifier, preview['confirmation'])

@@ -75,6 +75,22 @@ def test_local_executor_keeps_ingress_identity_and_ru_peer_configuration(node):
         executor.execute(request(str(uuid.uuid4()), "status", {}, fence=4))
 
 
+def test_read_only_routing_status_checks_policy_digest_and_owned_rules(node, monkeypatch):
+    executor, runner = node
+    key = 'ssh-ed25519 ' + base64.b64encode(b'\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20' + os.urandom(32)).decode()
+    executor.execute(request('local', 'bootstrap', {'public_key': key, 'machine': 'machine', 'install_packages': False}))
+    policy = {'foreign': [], 'direct': [], 'mode': 'selected_foreign', 'ipv6': 'blocked'}
+    expected = digest(canonical(policy))
+    write_private(executor.path(STATE + '/user-policy.json'), canonical({'policy': policy, 'digest': expected}))
+    monkeypatch.setattr(executor, 'routing_intact', lambda: True)
+    assert executor.execute(request('local', 'routing_status', {})) == {'intact': True, 'digest': expected, 'ipv6': 'blocked'}
+    monkeypatch.setattr(executor, 'routing_intact', lambda: False)
+    assert executor.execute(request('local', 'routing_status', {}))['intact'] is False
+    write_private(executor.path(STATE + '/user-policy.json'), canonical({'policy': policy, 'digest': 'wrong'}))
+    with pytest.raises(NodeError, match='invalid_policy_digest'):
+        executor.execute(request('local', 'routing_status', {}))
+
+
 def test_occupied_service_port_is_not_replaced(node):
     executor, runner = node
     node_id, _ = bootstrap(executor)

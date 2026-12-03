@@ -26,3 +26,17 @@ def test_legacy_location_remains_available_without_foreign_gateway(monkeypatch):
     label, value = geo.public_server_row(conn)
     assert "Сервер" in label and value == "Legacy location"
     conn.close()
+
+
+def test_fresh_vless_only_installation_shows_exit_without_legacy_gateway():
+    from app.vless_links import migrate
+    conn = sqlite3.connect(':memory:')
+    init_db(conn)
+    migrate(conn)
+    node = Inventory(conn).add_foreign_node('Foreign')
+    Inventory(conn).assign_endpoint(node, 'exit', '8.8.8.8', reason='fixture')
+    conn.execute("INSERT INTO vless_gateways VALUES (?,?,'{}','active',0,0)", (node, 'identity'))
+    assert not conn.execute('SELECT 1 FROM gateway_state').fetchone()
+    label, value = geo.public_server_row(conn)
+    assert 'Зарубежный выход' in label and '8.8.8.8' in value
+    conn.close()
