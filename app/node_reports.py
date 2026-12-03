@@ -2,6 +2,7 @@
 import hashlib
 import ipaddress
 import json
+import secrets
 import time
 import uuid
 
@@ -17,25 +18,42 @@ def migrate(conn):
     with _transaction(conn):
         conn.execute("CREATE TABLE IF NOT EXISTS node_report_migrations (version INTEGER PRIMARY KEY, applied_at REAL NOT NULL)")
         versions = {row[0] for row in conn.execute("SELECT version FROM node_report_migrations")}
-        if versions - {1}:
+        if versions - {1, 2}:
             raise RuntimeError("node reporting schema is newer than this application")
-        if 1 in versions:
+        if 1 not in versions:
+            conn.execute("""CREATE TABLE IF NOT EXISTS node_reports (
+                node_id TEXT PRIMARY KEY NOT NULL REFERENCES nodes(id), sequence INTEGER NOT NULL,
+                payload_hash TEXT NOT NULL, addresses TEXT NOT NULL, condition TEXT NOT NULL, seen_at REAL NOT NULL)""")
+            conn.execute("""CREATE TABLE IF NOT EXISTS node_report_events (
+                id TEXT PRIMARY KEY NOT NULL, node_id TEXT NOT NULL REFERENCES nodes(id),
+                kind TEXT NOT NULL, details TEXT NOT NULL, created_at REAL NOT NULL,
+                delivered INTEGER NOT NULL DEFAULT 0)""")
+            conn.execute("""CREATE TABLE IF NOT EXISTS node_address_candidates (
+                node_id TEXT NOT NULL REFERENCES nodes(id), role TEXT NOT NULL CHECK(role IN ('link_a','link_b')),
+                address TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('pending','verified','rejected')),
+                detected_at REAL NOT NULL, PRIMARY KEY(node_id,role,address))""")
+            conn.execute("""CREATE TABLE IF NOT EXISTS node_event_deliveries (
+                event_id TEXT NOT NULL REFERENCES node_report_events(id), admin_id INTEGER NOT NULL,
+                delivered_at REAL NOT NULL, PRIMARY KEY(event_id,admin_id))""")
+            conn.execute("INSERT INTO node_report_migrations VALUES (1, ?)", (time.time(),))
+        if 2 in versions:
             return
-        conn.execute("""CREATE TABLE IF NOT EXISTS node_reports (
-            node_id TEXT PRIMARY KEY NOT NULL REFERENCES nodes(id), sequence INTEGER NOT NULL,
-            payload_hash TEXT NOT NULL, addresses TEXT NOT NULL, condition TEXT NOT NULL, seen_at REAL NOT NULL)""")
-        conn.execute("""CREATE TABLE IF NOT EXISTS node_report_events (
-            id TEXT PRIMARY KEY NOT NULL, node_id TEXT NOT NULL REFERENCES nodes(id),
-            kind TEXT NOT NULL, details TEXT NOT NULL, created_at REAL NOT NULL,
-            delivered INTEGER NOT NULL DEFAULT 0)""")
-        conn.execute("""CREATE TABLE IF NOT EXISTS node_address_candidates (
-            node_id TEXT NOT NULL REFERENCES nodes(id), role TEXT NOT NULL CHECK(role IN ('link_a','link_b')),
+        # Candidates may now name EXIT; only an administrator decision uses them.
+        conn.execute("ALTER TABLE node_address_candidates RENAME TO node_address_candidates_v1")
+        conn.execute("""CREATE TABLE node_address_candidates (
+            node_id TEXT NOT NULL REFERENCES nodes(id), role TEXT NOT NULL CHECK(role IN ('exit','link_a','link_b')),
             address TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('pending','verified','rejected')),
             detected_at REAL NOT NULL, PRIMARY KEY(node_id,role,address))""")
-        conn.execute("""CREATE TABLE IF NOT EXISTS node_event_deliveries (
-            event_id TEXT NOT NULL REFERENCES node_report_events(id), admin_id INTEGER NOT NULL,
-            delivered_at REAL NOT NULL, PRIMARY KEY(event_id,admin_id))""")
-        conn.execute("INSERT INTO node_report_migrations VALUES (1, ?)", (time.time(),))
+        conn.execute("INSERT INTO node_address_candidates SELECT * FROM node_address_candidates_v1")
+        conn.execute("DROP TABLE node_address_candidates_v1")
+        conn.execute("""CREATE TABLE node_address_prompts (
+            id TEXT PRIMARY KEY NOT NULL, node_id TEXT NOT NULL REFERENCES nodes(id),
+            address TEXT NOT NULL, condition TEXT NOT NULL,
+            state TEXT NOT NULL CHECK(state IN ('pending','queued','dismissed','stale')),
+            role TEXT CHECK(role IS NULL OR role IN ('exit','link_a','link_b')),
+            job_id TEXT, decided_by INTEGER, decided_at REAL, created_at REAL NOT NULL,
+            UNIQUE(node_id,address,condition))""")
+        conn.execute("INSERT INTO node_report_migrations VALUES (2, ?)", (time.time(),))
 
 
 def accept_report(conn, certificate_der, payload, *, now=None):
@@ -91,10 +109,21 @@ def accept_report(conn, certificate_der, payload, *, now=None):
                 kind = "exit_missing"
             elif len(missing) == 1 and missing[0] in ("link_a", "link_b") and len(new) == 1 and "exit" in roles:
                 kind = "replacement_candidate"
-                conn.execute("""INSERT OR IGNORE INTO node_address_candidates VALUES (?, ?, ?, 'pending', ?)""",
-                             (node_id, missing[0], new[0], now))
             elif missing:
                 kind = "ambiguous_address_change"
+            # Earlier questions no longer describe the reported address set.
+            conn.execute("UPDATE node_address_prompts SET state='stale' WHERE node_id=? AND state='pending' AND condition<>?",
+                         (node_id, condition))
+            if missing and new:
+                # Every new address may take any missing role; an administrator decides.
+                for address in new:
+                    for role in missing:
+                        conn.execute("""INSERT OR IGNORE INTO node_address_candidates VALUES (?, ?, ?, 'pending', ?)""",
+                                     (node_id, role, address, now))
+                    conn.execute("""INSERT INTO node_address_prompts (id,node_id,address,condition,state,created_at)
+                        VALUES (?, ?, ?, ?, 'pending', ?) ON CONFLICT(node_id,address,condition)
+                        DO UPDATE SET state='pending' WHERE state='stale'""",
+                                 (secrets.token_hex(6), node_id, address, condition, now))
             conn.execute("INSERT INTO node_report_events VALUES (?, ?, ?, ?, ?, 0)",
                          (str(uuid.uuid4()), node_id, kind, condition, now))
         conn.execute("""INSERT INTO node_reports VALUES (?, ?, ?, ?, ?, ?)
@@ -118,6 +147,9 @@ def create_app(conn):
     app = web.Application(client_max_size=16384)
     app.router.add_post("/node/report", report)
     return app
+
+
+ADDRESS_EVENTS = ("addresses_changed", "exit_missing", "replacement_candidate", "ambiguous_address_change")
 
 
 async def deliver_notifications(conn, bot, admin_ids, *, send=None):
@@ -154,8 +186,12 @@ async def deliver_notifications(conn, bot, admin_ids, *, send=None):
             text = (f"<h3>{esc(titles.get(event['kind'], 'Событие управляемого узла'))}</h3>"
                     f"<p>Узел: <code>{esc(event['node_id'])}</code></p>"
                     f"<p>{esc(details)}</p>")
+            markup = None
+            if event['kind'] in ADDRESS_EVENTS:
+                from .address_changes import prompt_view
+                text, markup = prompt_view(conn, event['node_id'], event['details'], text)
             try:
-                sent = await send(bot, admin_id, text)
+                sent = await (send(bot, admin_id, text, markup) if markup else send(bot, admin_id, text))
             except Exception:
                 sent = False
             if sent:
