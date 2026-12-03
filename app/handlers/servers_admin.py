@@ -819,3 +819,82 @@ async def cb_apply_setup(cb):
     except ValueError:
         return await cb.answer("План изменился или подтверждение устарело", show_alert=True)
     await cb.answer()
+
+
+def address_plan_view(prompt_id, role):
+    from .. import address_changes as changes
+    def view(store):
+        changes.migrate_reports(store.conn)
+        details = changes.plan(store, prompt_id, role)
+        label = changes.LABELS[role]
+        text = f"<h2>{em('server')} Новый адрес Германии</h2>"
+        items = []
+        for key in ("exit", "link_a", "link_b"):
+            entry = details["endpoints"].get(key)
+            if key == role:
+                value = f"<code>{esc(details['old'])}</code> → <code>{esc(details['new'])}</code>"
+            elif not entry:
+                value = "не назначен"
+            elif key in details["missing"]:
+                value = f"<code>{esc(entry['address'])}</code> · не обнаружен, без изменений"
+            else:
+                value = f"<code>{esc(entry['address'])}</code> · без изменений"
+            items.append((changes.LABELS[key], value))
+        text += kv(items)
+        rows = []
+        if role == "exit":
+            text += (f"<p>⚠️ <b>Замена EXIT</b> {esc(details['old'])} → {esc(details['new'])}: маршрутизация сервера "
+                     "и зарубежный выход переключатся на новый EXIT. Трафик через зарубежный выход кратковременно "
+                     "прервётся, внешний IP всех зарубежных назначений изменится.</p>"
+                     "<p>Автоматическая замена EXIT запрещена. Из бота она сейчас недоступна: база и исполнители "
+                     "узлов защищают EXIT от изменения. Нужна отдельная процедура переноса EXIT.</p>")
+        else:
+            channel = role[-1].upper()
+            text += (f"<p>{label} {esc(details['old'])} → {esc(details['new'])}: VLESS-канал {channel} будет "
+                     "пересоздан на новом адресе на обоих серверах. Затем оба канала проверяются, и активным "
+                     f"остаётся канал {esc(changes.LABELS[details['active']])}. EXIT не меняется. "
+                     "Соединения через этот канал могут кратковременно прерваться.</p>")
+            if details["blocked"] == "awg_transport":
+                text += ("<p>Связь с Германией работает через AmneziaWG, ключи которого привязаны к прежним адресам. "
+                         "Замена LINK из бота доступна только для VLESS-каналов.</p>")
+            elif details["blocked"] == "busy":
+                text += "<p>Сейчас выполняется другая настройка. Дождись её завершения и открой этот вопрос снова.</p>"
+            else:
+                rows.append([btn(f"Подтвердить: {label} → {details['new']}",
+                                 f"adr:c:{prompt_id}:{changes.SHORT[role]}:{details['confirmation']}", icon="install")])
+        rows.append([btn(f"{details['new']} · не использовать", f"adr:x:{prompt_id}", icon="no")])
+        rows.append([btn("Состояние сервера", f"srv:node:{details['node_id']}", icon="server")])
+        return text, kb(*rows)
+    return _store_action(view)
+
+
+@router.callback_query(F.data.startswith("adr:"))
+@private_admin
+async def cb_address_change(cb):
+    from .. import address_changes as changes
+    job_id = None
+    try:
+        values = cb.data.split(":")
+        action, prompt_id = values[1], values[2]
+        if len(prompt_id) != 12 or any(char not in "0123456789abcdef" for char in prompt_id):
+            raise ValueError("invalid question")
+        if action == "p" and len(values) == 4:
+            result = await asyncio.to_thread(address_plan_view, prompt_id, changes.CODES[values[3]])
+        elif action == "c" and len(values) == 5:
+            role = changes.CODES[values[3]]
+            job_id = await asyncio.to_thread(_store_action, lambda store: changes.confirm(
+                store, configured_vault(), prompt_id, role, values[4], admin_id=cb.from_user.id))
+            result = await asyncio.to_thread(job_view, job_id)
+        elif action == "x" and len(values) == 3:
+            await asyncio.to_thread(_store_action, lambda store: changes.dismiss(store, prompt_id, admin_id=cb.from_user.id))
+            result = ("<p>Адрес не будет использоваться. Роли и каналы не изменены.</p>",
+                      kb([btn("Серверы", "srv", icon="back")]))
+        else:
+            raise ValueError("invalid action")
+    except (ValueError, KeyError, IndexError, SecretUnavailable):
+        return await cb.answer("Вопрос устарел: адреса изменились, решение уже принято или идёт другая настройка. "
+                               "Дождись нового уведомления или открой состояние сервера.", show_alert=True)
+    await show(cb, *result)
+    if job_id:
+        watch(cb.message, job_id, job_view)
+    await cb.answer()
