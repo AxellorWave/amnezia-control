@@ -121,13 +121,7 @@ docker compose run --rm --no-deps worker python -m app.cascade_wizard configure 
 
 ## Где что лежит
 
-| Что | Путь |
-|---|---|
-| Код и `.env` | `/opt/amnezia-bot` |
-| База, конфиги протоколов, резервные копии | `/opt/amnezia-bot/data` |
-| Хранилище секретов и его ключ | `/var/lib/amnezia-control/controller/credentials`, `key` |
-| TLS контроллера и пароль его ключа | `/var/lib/amnezia-control/controller/tls`, `tls-password` |
-| Состояние хоста (маршруты, каналы, служебный пользователь) | `/var/lib/amnezia-control/node`, `service` |
+Полная карта обоих серверов — [что где на серверах](architecture.md#что-где-на-серверах).
 
 `data` — это то, что попадает в обычные резервные копии. Секреты лежат отдельно и
 в обычные копии не входят: сохраните `/var/lib/amnezia-control/controller/key`
