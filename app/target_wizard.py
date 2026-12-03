@@ -84,3 +84,27 @@ def run(store, args):
         print(title + ' · задача ' + identifier, flush=True)
         wait(store, identifier, fingerprints=fingerprints, approve_plan=approve_plan)
     print('Локальная подготовка завершена. Polling остаётся выключенным. Проверь прежние клиентские конфиги через временный DNS override; финальный снимок и DNS-переход выполняются отдельно.', flush=True)
+
+
+def update_node(store, args):
+    """Reinstall the current executor on an already managed node (adopt), following progress.
+
+    Uses administrator SSH credentials once; the confirmed host key and the
+    node's roles stay. Needed before operations that older executors lack.
+    """
+    from .server_purge import foreign_node
+    node_id = 'local' if args.node == 'local' else foreign_node(store.conn, args.node)
+    if not HostTrust(store.conn).get(node_id):
+        raise ValueError('Сервер ещё не подключён к управлению')
+    credentials = {'password': getpass.getpass('Пароль SSH: ')} if args.password else {
+        'private_key': _read_private(args.key_file, 1024 * 1024).decode()}
+    vault = configured_vault()
+    reference = vault.put(node_id, 'ssh_bootstrap', credentials)
+    del credentials
+    try:
+        identifier = enqueue_setup(store, node_id, reference, request_id=str(uuid.uuid4()), adopt=True)
+        print('Обновление исполнителя · задача ' + identifier, flush=True)
+        wait(store, identifier, fingerprints=tuple(args.trusted_fingerprint or ()), approve_plan=args.approve_plan)
+    finally:
+        vault.delete(reference)
+    print('Исполнитель обновлён.', flush=True)

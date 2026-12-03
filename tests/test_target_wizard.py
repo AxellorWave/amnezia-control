@@ -52,3 +52,35 @@ def test_interactive_mode_still_asks(monkeypatch, fakes):
     store = Store([('waiting', 'verify_host_key'), ('succeeded', 'done')])
     target_wizard.wait(store, 'job')
     assert fakes == [('key', 'c')]
+
+
+def test_update_node_always_deletes_bootstrap_credentials(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    events = []
+
+    class Vault:
+        def put(self, node, purpose, credentials):
+            events.append(('put', node, purpose, sorted(credentials)))
+            return 'ref'
+
+        def delete(self, reference):
+            events.append(('delete', reference))
+
+    class Trust:
+        def __init__(self, conn): pass
+        def get(self, node): return {'address': '1.2.3.4'}
+
+    key = tmp_path / 'key'
+    key.write_text('PRIVATE')
+    key.chmod(0o600)
+    monkeypatch.setattr(target_wizard, 'HostTrust', Trust)
+    monkeypatch.setattr(target_wizard, 'configured_vault', Vault)
+    monkeypatch.setattr(target_wizard, 'enqueue_setup', lambda store, node, ref, request_id, adopt: events.append(('job', node, adopt)) or 'job')
+
+    def failing_wait(*args, **kwargs):
+        raise ValueError('stopped')
+    monkeypatch.setattr(target_wizard, 'wait', failing_wait)
+    args = SimpleNamespace(node='local', password=False, key_file=str(key), trusted_fingerprint=None, approve_plan=True)
+    with pytest.raises(ValueError):
+        target_wizard.update_node(SimpleNamespace(conn=None), args)
+    assert events == [('put', 'local', 'ssh_bootstrap', ['private_key']), ('job', 'local', True), ('delete', 'ref')]

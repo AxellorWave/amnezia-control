@@ -158,6 +158,7 @@ show_status() { echo status; }
 make_backup() { echo "backup:${1:-local}"; }
 show_logs() { echo logs; }
 uninstall() { echo uninstall; }
+full_removal() { echo full_removal; }
 '''
 
 
@@ -165,7 +166,8 @@ uninstall() { echo uninstall; }
     ("installed", "1", "exec: bash /x/deploy.sh --update"),
     ("installed", "3", "exec: bash /x/deploy.sh --reconfigure"),
     ("installed", "2 4 2 0", "status\nmenu: Что сделать?\nmenu: Резервная копия\nbackup:send"),
-    ("installed", "7", "uninstall"),
+    ("installed", "7 1", "uninstall"),
+    ("installed", "7 2", "full_removal"),
     ("installed", "6", "exec: bash /x/deploy.sh --migrate"),
     ("bootstrap", "1", "exec: bash /x/deploy.sh --cascade"),
     ("fresh", "1", "exec: bash /x/deploy.sh --cascade"),
@@ -355,3 +357,96 @@ stage_controller "$PKG"
     assert " -it " not in call and "--password-file /package.pass" in call
     assert "dst=/package.pass,readonly" in call
     assert "migration-wizard" not in result.stdout
+
+
+PREVIEW = ('{"node_id": "local", "items": [{"kind": "container", "name": "ac-vless-a"}, '
+           '{"kind": "final", "name": "helper"}], "skipped": [{"kind": "container", "name": "gosha-db-1"}], '
+           '"token": "0123456789abcdef"}')
+
+PURGE_STUBS = '''
+log() { echo "$*" >>"$LOG"; }
+answers=($ANSWERS); turn=0
+ask() { REPLY="${answers[$turn]}"; turn=$((turn + 1)); }
+yes_no() { local a="${answers[$turn]}"; turn=$((turn + 1)); log "yes_no $1 -> $a"; [[ "$a" == y ]]; }
+choose() { REPLY="${answers[$turn]}"; turn=$((turn + 1)); }
+previews=0
+manage_cli() {
+  log "manage $*"
+  case "$*" in
+    *--preview*) echo x >>"$LOG.previews"; previews=$(wc -l <"$LOG.previews")
+      if [[ "${NEEDS_UPDATE:-}" == 1 && "$previews" == 1 ]]; then echo "Purge refused: node_update_required"; return 1; fi
+      [[ "${NO_FOREIGN:-}" != 1 || "$1" != purge-foreign ]] || { echo "Purge refused: no_managed_foreign_node"; return 1; }
+      echo "$PREVIEW" ;;
+    *--confirm*) return ${CONFIRM_RC:-0} ;;
+  esac
+}
+update_executor() { log "update $1"; }
+'''
+
+
+def _purge(snippet, **env):
+    import tempfile
+    log = tempfile.NamedTemporaryFile(delete=False)
+    log.close()
+    result = run(PURGE_STUBS + snippet, dict({"LOG": log.name, "PREVIEW": PREVIEW}, **env))
+    with open(log.name) as f:
+        lines = f.read().splitlines()
+    os.unlink(log.name)
+    if os.path.exists(log.name + ".previews"):
+        os.unlink(log.name + ".previews")
+    return result, lines
+
+
+def test_purge_side_shows_list_and_confirms_with_token():
+    result, log = _purge("purge_side local", ANSWERS="УДАЛИТЬ")
+    assert result.returncode == 0, result.stderr
+    assert "контейнер: ac-vless-a" in result.stdout and "не наше, останется: gosha-db-1" in result.stdout
+    assert "manage purge-local --confirm 0123456789abcdef" in log
+
+
+def test_purge_side_updates_old_executor_then_retries():
+    result, log = _purge("purge_side foreign", ANSWERS="УДАЛИТЬ", NEEDS_UPDATE="1")
+    assert result.returncode == 0, result.stderr
+    assert log.index("update foreign") < log.index("manage purge-foreign --confirm 0123456789abcdef")
+
+
+def test_purge_side_without_word_changes_nothing():
+    result, log = _purge("purge_side local || echo declined", ANSWERS="да")
+    assert "declined" in result.stdout
+    assert not any("--confirm" in line for line in log)
+
+
+def test_purge_side_skips_missing_foreign_node():
+    result, log = _purge("purge_side foreign", NO_FOREIGN="1", ANSWERS="")
+    assert result.returncode == 0 and "не подключён" in result.stdout
+    assert not any("--confirm" in line for line in log)
+
+
+def test_full_removal_order_and_paths(tmp_path):
+    install = tmp_path / "opt" / "bot"
+    (install / "data").mkdir(parents=True)
+    private = tmp_path / "custom-secrets"
+    (private / "credentials").mkdir(parents=True)
+    (install / ".env").write_text(f'SERVER_VAULT_HOST_DIR="{private}/credentials"\n')
+    snippet = ('make_backup() { log "backup $1"; }; '
+               'compose_cli() { log "compose $*"; }; docker() { log "docker $*"; }; full_removal')
+    result, log = _purge(snippet, ANSWERS="y y УДАЛИТЬ УДАЛИТЬ", INSTALL_DIR=str(install),
+                         TRANSFER_DIR=str(tmp_path / "transfer"))
+    assert result.returncode == 0, result.stderr
+    steps = [line for line in log if line.startswith(("backup", "manage purge", "compose down"))]
+    assert steps == ["backup send", "manage purge-foreign --preview", "manage purge-foreign --confirm 0123456789abcdef",
+                     "manage purge-local --preview", "manage purge-local --confirm 0123456789abcdef",
+                     "compose down --remove-orphans"]
+    assert not install.exists()
+    # Secrets outside /var/lib/amnezia-control are reported, never deleted.
+    assert private.exists() and "нестандартном каталоге" in result.stderr + result.stdout
+
+
+def test_full_removal_stops_when_local_purge_declined(tmp_path):
+    install = tmp_path / "opt" / "bot"
+    (install / "data").mkdir(parents=True)
+    (install / ".env").write_text("X=1\n")
+    snippet = 'make_backup() { :; }; compose_cli() { log "compose $*"; }; full_removal'
+    result, log = _purge(snippet, ANSWERS="n n нет n", INSTALL_DIR=str(install))
+    assert install.exists()
+    assert not any(line.startswith("compose down") for line in log)
