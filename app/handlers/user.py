@@ -173,6 +173,7 @@ def help_menu() -> tuple[str, InlineKeyboardMarkup]:
                     [btn("Windows", "guide:windows", icon="windows"),
                      btn("macOS", "guide:mac", icon="apple"),
                      btn("Linux", "guide:linux", icon="linux")],
+                    [btn("Android: приложения без VPN", "asplit", icon="android")],
                     [btn("Меню", "menu", icon="back")])
 
 
@@ -768,9 +769,19 @@ async def cb_guide(cb: CallbackQuery):
                  btn("Сайт Amnezia", url=DESKTOP_SITE_URL, icon="globe")]
     else:
         guide, store = guide_ios(), [btn("App Store", url=IOS_URL, icon="download")]
-    await show(cb, guide, kb(store,
+    extra = [[btn("Приложения без VPN · Android", "asplit", icon="android")]] if os_name == 'android' else []
+    await show(cb, guide, kb(store, *extra,
                              [btn("Устройства AmneziaWG", "devs", icon="devices"),
                               btn("Назад", "help", icon="back")]))
+
+
+@router.callback_query(F.data == 'asplit')
+@router.callback_query(F.data.startswith('asplit:'))
+async def cb_android_split(cb: CallbackQuery):
+    from .. import android_help
+    client = cb.data.split(':', 1)[1] if ':' in cb.data else ''
+    await show(cb, *(android_help.guide(client) if client in android_help.CLIENTS else android_help.menu()))
+    await cb.answer()
 
 
 @router.callback_query(F.data == "status")
