@@ -92,6 +92,7 @@ def sub_view(uid: int) -> tuple[str, InlineKeyboardMarkup]:
             [btn("v2RayTun", url=sub_server.open_url("v2raytun", t), icon="play"),
              btn("Hiddify", url=sub_server.open_url("hiddify", t), icon="play")],
             [btn("QR-код", "sub:qr", icon="qr"), btn("Как подключиться", "sg", icon="help")],
+            [btn("Приложения без VPN · Android", "asplit", icon="android")],
             [btn("Устройства подписки", "subdev", icon="sub_devices")],
             [btn("Перевыпустить ссылку", "sub:reissue", icon="refresh"),
              btn("Не работает VPN", "sos", icon="sos")],

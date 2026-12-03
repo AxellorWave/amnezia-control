@@ -90,6 +90,7 @@ def main_menu(uid: int) -> tuple[str, InlineKeyboardMarkup]:
             rows.append([btn("Добавить устройство AmneziaWG", "add", style="primary",
                              icon="add")])
     rows.append([btn("Как подключиться", "help", icon="help"), btn("Статус", "status", icon="status")])
+    rows.append([btn("Приложения без VPN · Android", "asplit", icon="android")])
     rows.append([btn("Не работает VPN", "sos", icon="sos"),
                  btn("Написать админу", "umsg", icon="message")])
     rows.append([btn("Не работает сайт", "sr:new", icon="globe"),

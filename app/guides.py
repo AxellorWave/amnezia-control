@@ -69,6 +69,7 @@ def sub_index():
                      for key in SUB_ORDER], head=["Приложение", "Устройства"]))
     return text, kb([btn(SUB_CLIENTS[key]["name"], f"sg:{key}", icon="help") for key in SUB_ORDER[:2]],
                     [btn(SUB_CLIENTS[key]["name"], f"sg:{key}", icon="help") for key in SUB_ORDER[2:]],
+                    [btn("Android: приложения без VPN", "asplit", icon="android")],
                     [btn("Моя подписка", "sub", icon="back")])
 
 
@@ -85,15 +86,21 @@ def sub_guide(key):
             "<li>Не помогло — нажми <b>«Не работает VPN»</b> в боте.</li></ul></details>"
             f"<footer>{em('lock')} Ссылка подписки — как пароль: не пересылай её другим людям.</footer>")
     links = [btn(title, url=url, icon="download") for title, url in client["links"]]
-    return text, kb(links[:2], links[2:], [btn("Моя подписка", "sub", icon="subscription"),
+    return text, kb(links[:2], links[2:],
+                    [btn("Android: приложения без VPN", f"asplit:{key}", icon="android")],
+                    [btn("Моя подписка", "sub", icon="subscription"),
                                          btn("Назад", "sg", icon="back")])
 
 
 def routing_notice():
     return (f"<h2>{em('globe')} Настройки сервисов</h2>"
-            "<p>Маршруты задаёт администратор. Используй выданный конфиг без самостоятельного "
-            "изменения маршрутов в приложении. Если сервис недоступен, напиши администратору.</p>",
-            kb([btn("Написать админу", "umsg", icon="message")], [btn("Меню", "menu", icon="back")]))
+            "<p>Маршруты задаёт администратор: он выбирает выход через Россию или Германию по адресам сайтов. "
+            "Импортировать списки сайтов в клиент не требуется.</p>"
+            "<p>На Android можно отдельно исключить целые приложения из VPN: они будут "
+            "работать через Wi-Fi или мобильную сеть устройства, минуя оба сервера.</p>",
+            kb([btn("Android: приложения без VPN", "asplit", icon="android")],
+               [btn("Не работает сайт", "sr:new", icon="globe"), btn("Написать админу", "umsg", icon="message")],
+               [btn("Меню", "menu", icon="back")]))
 
 
 # Old messages remain usable without restoring retired client routing controls.
@@ -101,16 +108,22 @@ AWG_SPLIT_KEYS = ("amnezia", "amnezia_apps", "defaultvpn", "amneziawg")
 
 
 def sub_split_index():
-    return routing_notice()
+    from .android_help import menu
+    return menu()
 
 
 def sub_split(key):
-    return routing_notice()
+    from .android_help import guide
+    return guide(key)
 
 
 def awg_split_index():
-    return routing_notice()
+    from .android_help import menu
+    return menu()
 
 
 def awg_split(key):
+    if key in ('amnezia', 'amnezia_apps'):
+        from .android_help import guide
+        return guide('amnezia')
     return routing_notice()

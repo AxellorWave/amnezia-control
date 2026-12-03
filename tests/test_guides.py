@@ -2,7 +2,7 @@
 import os
 import re
 
-from app import guides
+from app import android_help, guides
 from app.ui import rich_to_plain
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -21,14 +21,17 @@ def _handlers_src() -> str:
 
 def _callback_matchers():
     src = _handlers_src()
-    exact = set(re.findall(r'F\.data\s*==\s*"([^"]+)"', src))
-    prefixes = set(re.findall(r'F\.data\.startswith\(\s*"([^"]+)"', src))
+    exact = set(re.findall(r'''F\.data\s*==\s*["']([^"']+)["']''', src))
+    prefixes = set(re.findall(r'''F\.data\.startswith\(\s*["']([^"']+)["']''', src))
     for group in re.findall(r"F\.data\.in_\(\{([^}]*)\}\)", src):
         exact |= set(re.findall(r'"([^"]+)"', group))
     return exact, prefixes
 
 
 def _screens():
+    yield android_help.menu()
+    for client in android_help.CLIENTS:
+        yield android_help.guide(client)
     yield guides.sub_index()
     yield guides.sub_split_index()
     yield guides.awg_split_index()
@@ -69,3 +72,53 @@ def test_required_clients():
 def test_incy_deeplink_registered():
     from app.sub_server import APPS
     assert "incy" in APPS and APPS["incy"][1].startswith("incy://")
+
+
+def _callbacks(markup):
+    return {button.callback_data for row in markup.inline_keyboard for button in row if button.callback_data}
+
+
+def test_subscription_guides_offer_each_clients_app_exclusions():
+    assert 'asplit' in _callbacks(guides.sub_index()[1])
+    for client in guides.SUB_CLIENTS:
+        assert f'asplit:{client}' in _callbacks(guides.sub_guide(client)[1])
+        assert guides.sub_split(client) == android_help.guide(client)
+
+
+def test_old_amnezia_app_split_button_opens_app_instructions():
+    assert guides.awg_split('amnezia_apps') == android_help.guide('amnezia')
+    assert guides.awg_split('amnezia') == android_help.guide('amnezia')
+
+
+def test_app_help_explains_device_bypass_and_how_to_undo():
+    text, _ = android_help.menu()
+    assert 'минуя оба сервера' in text
+    assert 'на телефоне' in text
+    for client in android_help.CLIENTS:
+        text, markup = android_help.guide(client)
+        assert 'Bypass / обход' in text
+        assert 'Как отменить' in text
+        assert 'сайт в другом браузере' in text
+        assert {'asplit', 'umsg', 'sr:new'} <= _callbacks(markup)
+
+
+def test_app_help_is_reachable_from_user_menu_and_subscription(monkeypatch):
+    from app.handlers import subscription, user
+    monkeypatch.setattr(user, 'get_user', lambda uid: {'name': 'Пользователь'})
+    monkeypatch.setattr(user, 'awg_state', lambda: 'running')
+    monkeypatch.setattr(user.detect, 'any_installed', lambda: True)
+    monkeypatch.setattr(user.detect, 'sub_protocols', lambda: ['xray'])
+    monkeypatch.setattr(user.detect, 'running', lambda protocol: True)
+    monkeypatch.setattr(user, 'devices_count', lambda uid: 0)
+    monkeypatch.setattr(user, 'device_limit', lambda uid: 10)
+    monkeypatch.setattr(user, 'user_devices', lambda uid: [])
+    monkeypatch.setattr(user, 'user_traffic', lambda uid: (0, 0))
+    monkeypatch.setattr(user, 'public_server_row', lambda conn: ('Выход', 'Германия'))
+    monkeypatch.setattr(user, 'is_admin', lambda uid: False)
+    assert 'asplit' in _callbacks(user.main_menu(123)[1])
+    monkeypatch.setattr(subscription, 'ensure_creds', lambda uid: {'sub_token': 'fixture'})
+    monkeypatch.setattr(subscription, 'device_limit', lambda uid: 10)
+    monkeypatch.setattr(subscription, 'sub_devices', lambda uid: [])
+    monkeypatch.setattr(subscription, 'proto_traffic', lambda uid, protocol: (0, 0))
+    monkeypatch.setattr(subscription, 'ru_notice', lambda: '')
+    assert 'asplit' in _callbacks(subscription.sub_view(123)[1])
