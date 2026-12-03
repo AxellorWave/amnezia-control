@@ -1,11 +1,9 @@
 #!/usr/bin/env bash
-# Установка каскада и обновление контроллера на российском VPS.
+# Единая точка управления контроллером каскада на российском VPS.
 #
 #   curl -fsSL https://raw.githubusercontent.com/AxellorWave/amnezia-control/master/deploy.sh -o deploy.sh
-#   sudo bash deploy.sh                # нет установки — мастер каскада; есть — обновление
-#   sudo bash deploy.sh --update       # обновление без вопросов
-#   sudo bash deploy.sh --reconfigure  # изменить токен, админов и другие настройки .env
-#   sudo bash deploy.sh --uninstall    # удалить контейнеры бота (VPN не трогается)
+#   sudo bash deploy.sh                # меню: установка, обновление, состояние, копии, перенос, удаление
+#   sudo bash deploy.sh --update       # обновление без вопросов (для cron и автоматизации)
 set -euo pipefail
 
 INSTALL_DIR="${INSTALL_DIR:-/opt/amnezia-bot}"
@@ -13,6 +11,8 @@ REPO_URL="${REPO_URL:-https://github.com/AxellorWave/amnezia-control.git}"
 BRANCH="${BRANCH:-master}"
 NONINTERACTIVE="${NONINTERACTIVE:-0}"
 BOT_CONTAINER="amnezia-bot"
+# Hash of the running copy: after git pull the same path may already hold newer code.
+SELF_HASH="$(sha256sum "$0" 2>/dev/null | cut -d' ' -f1 || true)"
 
 # переменные, которые спрашиваем, и их значения по умолчанию
 ASK_VARS=(BOT_TOKEN ADMIN_IDS VPN_HOST SERVER_NAME MAX_DEVICES CUSTOM_EMOJI SUB_PORT
@@ -37,7 +37,7 @@ usage() {
   cat <<EOF
 Контроллер каскада в ${INSTALL_DIR}.
 
-  bash deploy.sh                нет установки — мастер каскада; есть — обновление
+  bash deploy.sh                меню (без терминала: нет установки — мастер каскада, есть — обновление)
   bash deploy.sh --cascade      установить новый каскад Россия → Германия через SSH-мастер
   bash deploy.sh --update       обновить код и перезапустить без вопросов
   bash deploy.sh --reconfigure  изменить токен, админов и другие настройки .env
@@ -447,6 +447,157 @@ with sqlite3.connect((p.parent/"bot.db").as_uri()+"?mode=ro",uri=True) as db:
   fi
 }
 
+# ===================================================== мастер каскада ===
+cascade_configuration() {
+  local envf="$INSTALL_DIR/.env" control domain port
+  [[ ! -e "$envf" ]] || { ok "Продолжаю подготовленный мастер; .env не перезаписывается."; return; }
+  step "Настройки нового бота"
+  info "Токен вводится без эха. Проверка Telegram будет только после настройки выхода через Германию."
+  prompt_var BOT_TOKEN "Токен бота от @BotFather" "${BOT_TOKEN:-}" secret
+  prompt_var ADMIN_IDS "Твой Telegram ID; несколько — через запятую" "${ADMIN_IDS:-}"
+  while true; do
+    prompt_var VPN_HOST "Домен VPN с A-записью на российский VPS" "${VPN_HOST:-}"
+    ! is_ip "${VALUES[VPN_HOST]}" && break
+    have_tty || die "Для каскадного мастера нужен домен VPN."
+    warn "Укажи домен, чтобы сохранить клиентские конфиги при смене VPS."
+  done
+  while true; do
+    ask "Домен подписок" "${SUB_HOST:-${VALUES[VPN_HOST]}}"
+    if valid_host "$REPLY" && ! is_ip "$REPLY"; then VALUES[SUB_HOST]="$REPLY"; break; fi
+    have_tty || die "Нужен корректный домен подписок."
+  done
+  while true; do
+    ask "Адрес управляющей связи с Германией" "${NODE_CONTROL_URL:-https://${VALUES[VPN_HOST]}:18443}"
+    control="$REPLY"
+    if [[ "$control" =~ ^https://([^/:]+)(:([0-9]+))?/?$ ]]; then
+      domain="${BASH_REMATCH[1]}"; port="${BASH_REMATCH[3]:-443}"
+      if valid_host "$domain" && ! is_ip "$domain" && valid_port "$port"; then
+        VALUES[NODE_CONTROL_URL]="https://$domain:$port"; VALUES[NODE_CONTROL_PORT]="$port"
+        break
+      fi
+    fi
+    have_tty || die "Нужен HTTPS URL управляющего домена с корректным портом."
+    warn "Пример: https://vpn.example.com:18443"
+  done
+  VALUES[SERVER_NAME]="vpn"
+  VALUES[MAX_DEVICES]=10
+  VALUES[CUSTOM_EMOJI]=1
+  VALUES[SUB_PORT]=2096
+  VALUES[HY2_AUTH_PORT]=18081
+  VALUES[BACKUP_EVERY_DAYS]=0
+  VALUES[BACKUP_KEEP]=7
+  VALUES[CONTROLLER_STANDBY]=1
+  VALUES[SUB_LISTEN]=127.0.0.1
+  VALUES[DB_PATH]=/data/bot.db
+  VALUES[HOST_DATA_DIR]="$INSTALL_DIR/data"
+  VALUES[CASCADE_PRIVATE_ROOT]="${CASCADE_PRIVATE_ROOT:-/var/lib/amnezia-control/controller}"
+  VALUES[SERVER_VAULT_HOST_DIR]="${VALUES[CASCADE_PRIVATE_ROOT]}/credentials"
+  VALUES[SERVER_VAULT_HOST_KEY_DIR]="${VALUES[CASCADE_PRIVATE_ROOT]}/key"
+  VALUES[NODE_TLS_BUNDLE_DIR]="${VALUES[CASCADE_PRIVATE_ROOT]}/tls"
+  VALUES[NODE_TLS_PASSWORD_DIR]="${VALUES[CASCADE_PRIVATE_ROOT]}/tls-password"
+  VALUES[SERVER_VAULT_DIR]=/vault/credentials
+  VALUES[SERVER_VAULT_KEY_FILE]=/vault/key/master.key
+  VALUES[SERVER_TLS_DIR]=/tls/bundle
+  VALUES[SERVER_TLS_PASSWORD_FILE]=/tls/password/key-password
+  write_env /dev/null "$bootstrap_env"
+  ok "Настройки подготовлены с правами 600. Секреты не показываются."
+}
+
+cascade_bootstrap_main() {
+cascade_preflight
+step "Сборка установщика"
+local image="amnezia-cascade-bootstrap:local" bootstrap_env private_root private_parent private_name control controller_hostname
+cascade_pending_env=""
+local extra_mounts=() ssh_key_dir="${CASCADE_SSH_KEY_DIR:-/root/.ssh}"
+local bootstrap_phase=""
+docker build -t "$image" "$INSTALL_DIR"
+# Do not leave an ordinary-looking .env if initialization never acquired its
+# ownership marker. If initialization progressed, retain inputs for safe retry.
+bootstrap_env="$INSTALL_DIR/.env"
+if [[ ! -e "$bootstrap_env" ]]; then
+  cascade_pending_env="$(mktemp)"
+  bootstrap_env="$cascade_pending_env"
+fi
+trap 'if [[ -n "$cascade_pending_env" && -f "$cascade_pending_env" ]]; then
+  if [[ -f "$INSTALL_DIR/data/cascade-bootstrap.json" && ! -L "$INSTALL_DIR/data/cascade-bootstrap.json" && ! -e "$INSTALL_DIR/.env" ]]; then
+    install -m 600 "$cascade_pending_env" "$INSTALL_DIR/.env"
+  fi
+  rm -f -- "$cascade_pending_env"
+fi' EXIT
+cascade_configuration
+private_root="$(env_get "$bootstrap_env" CASCADE_PRIVATE_ROOT)"
+cascade_private_path "$private_root"
+private_parent="$(dirname -- "$private_root")"
+private_name="$(basename -- "$private_root")"
+# The default parent also holds the service account home; sshd must traverse it.
+# Secrets stay private inside the 0700 root created by initialization.
+[[ -d "$private_parent" ]] || install -d -m 755 "$private_parent"
+install -d -m 700 "$INSTALL_DIR/data"
+local compose=(docker compose --project-directory "$INSTALL_DIR" --env-file "$INSTALL_DIR/.env")
+control="$(env_get "$bootstrap_env" NODE_CONTROL_URL)"
+controller_hostname="${control#https://}"; controller_hostname="${controller_hostname%%:*}"
+
+step "Подготовка базы и служебных ключей"
+if [[ -f "$INSTALL_DIR/data/cascade-bootstrap.json" ]]; then
+  bootstrap_phase="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["phase"])' "$INSTALL_DIR/data/cascade-bootstrap.json")"
+fi
+if [[ "$bootstrap_phase" != active ]]; then
+docker run --rm -it --network none --env-file "$bootstrap_env" \
+  --env SERVER_VAULT_DIR="/cascade-private-parent/$private_name/credentials" \
+  --env SERVER_VAULT_KEY_FILE="/cascade-private-parent/$private_name/key/master.key" \
+  --env SERVER_TLS_DIR="/cascade-private-parent/$private_name/tls" \
+  --env SERVER_TLS_PASSWORD_FILE="/cascade-private-parent/$private_name/tls-password/key-password" \
+  --mount "type=bind,source=$INSTALL_DIR/data,target=/data" \
+  --mount "type=bind,source=$private_parent,target=/cascade-private-parent" \
+  "$image" python -m app.cascade_wizard init \
+  --private-root "/cascade-private-parent/$private_name" --controller-hostname "$controller_hostname"
+else
+  info "Активация уже записана. Повторно ключи и базу не инициализирую; проверяю завершение запуска."
+fi
+if [[ -n "$cascade_pending_env" ]]; then
+  install -m 600 "$cascade_pending_env" "$INSTALL_DIR/.env"
+  rm -f -- "$cascade_pending_env"
+  cascade_pending_env=""
+fi
+
+step "Запуск служб управления без Telegram polling"
+"${compose[@]}" build bot worker node-controller
+"${compose[@]}" up -d --no-build worker node-controller
+extra_mounts=(--volume "$private_parent:/cascade-private-parent")
+if [[ -d "$ssh_key_dir" ]]; then
+  [[ "$ssh_key_dir" =~ ^/[A-Za-z0-9_./-]+$ && "$(realpath -m "$ssh_key_dir")" == "$ssh_key_dir" ]] \
+    || die "CASCADE_SSH_KEY_DIR должен быть абсолютным простым путём без symlink."
+  extra_mounts+=(--volume "$ssh_key_dir:/bootstrap-ssh:ro")
+  info "Ключи из $ssh_key_dir доступны мастеру как /bootstrap-ssh (только чтение)."
+fi
+run_cli() {
+  "${compose[@]}" run --rm --no-deps --volume /var/run/docker.sock:/var/run/docker.sock \
+    --volume "$INSTALL_DIR:/bootstrap-install" "${extra_mounts[@]}" worker \
+    python -m app.cascade_wizard "$@"
+}
+run_cli configure
+run_cli status
+step "Проверка перед включением бота"
+info "VPN и подписочный домен должны указывать A-записями на российский VPS."
+info "AAAA — запись IPv6. Пользовательский IPv6 блокируется; несовместимую AAAA не публикуй."
+info "CDN proxy для VPN и управляющего порта не включай. Проверь firewall хостера."
+info "Клиентские протоколы и сертификат HTTPS для подписок настраиваются отдельно в админке после запуска бота."
+info "Обычную full-копию можно восстановить через админку; перенос управляемого .acm делается migrate-import.sh."
+[[ -f /var/lib/amnezia-control/node/bot-egress-ready.json ]] \
+  || die "Защищённый выход Telegram ещё не готов. Устрани причину и повтори --cascade."
+info "Один BOT_TOKEN должен использоваться только этим экземпляром: останови polling прежнего бота, если он существует."
+ask "Подтверждаешь единственный экземпляр бота, роли IP, каналы, DNS и firewall? Введи ДА" ""
+[[ "$REPLY" == ДА ]] || { info "Бот не включён. Для продолжения повтори deploy.sh и выбери продолжение установки."; exit 0; }
+extra_mounts+=(--cap-add NET_ADMIN --env BOT_EGRESS_MARK=44050 \
+  --env BOT_EGRESS_READY_FILE=/egress/bot-egress-ready.json \
+  --volume /var/lib/amnezia-control/node/bot-egress-ready.json:/egress/bot-egress-ready.json:ro)
+run_cli activate --environment /bootstrap-install/.env --confirmed
+"${compose[@]}" up -d --no-build bot worker node-controller
+ok "Бот включён. Отправь /start и открой админку."
+info "Код: $INSTALL_DIR; данные: $INSTALL_DIR/data; служебные секреты: $private_root."
+trap - EXIT
+}
+
 # Earlier releases selected layered Compose files in .env. Rewrite such a file
 # once for the single docker-compose.yml, keeping the modes those files implied.
 normalize_env() {
@@ -515,8 +666,109 @@ stage_controller() {
   info "Старый VPS и DNS пока не меняй. После тестов нужен отдельный финальный снимок и переход."
 }
 
+# ============================================================ меню ===
+# choose "Заголовок" "пункт 1" "пункт 2" ... → номер в REPLY (0 — выход)
+choose() {
+  local title="$1" i; shift
+  printf '\n%s%s%s\n' "$C_BOLD" "$title" "$C_0" >"$TTY"
+  i=1
+  for item in "$@"; do printf '   %s%d)%s %s\n' "$C_C" "$i" "$C_0" "$item" >"$TTY"; i=$((i + 1)); done
+  printf '   %s0)%s Выход\n' "$C_C" "$C_0" >"$TTY"
+  while true; do
+    ask "Выбери пункт" ""
+    [[ "$REPLY" =~ ^[0-9]+$ ]] && (( REPLY <= $# )) && return 0
+    warn "Введи номер из списка."
+  done
+}
+
+installed() { [[ -f "$INSTALL_DIR/.env" && ! -f "$INSTALL_DIR/data/cascade-bootstrap.json" ]]; }
+
+bot_cli() {   # bot_cli ARGS... — команда внутри работающего контейнера бота
+  docker container inspect -f '{{.State.Running}}' "$BOT_CONTAINER" 2>/dev/null | grep -qx true \
+    || die "Контейнер $BOT_CONTAINER не запущен. Выбери «Обновить», чтобы поднять службы."
+  docker exec "$BOT_CONTAINER" python -W ignore -m app.control_cli "$@"
+}
+
+show_status() {
+  local envf="$INSTALL_DIR/.env" sip host
+  step "Состояние"
+  (cd "$INSTALL_DIR" && docker compose ps --format 'table {{.Service}}\t{{.Status}}') || true
+  docker ps --format '{{.Names}}\t{{.Status}}' | grep -E '^(amnezia-awg2|vpnbot-xray|vpnbot-hysteria|ac-vless-a|ac-vless-b)\b' \
+    | sed 's/^/   /' || true
+  printf '\n'
+  bot_cli status | sed 's/^/   /' || true
+  sip="$(public_ip || true)"
+  printf '\n'; [[ -z "$sip" ]] || info "Внешний IP: $sip"
+  for host in "$(env_get "$envf" VPN_HOST | tr -d '"')" "$(env_get "$envf" SUB_HOST | tr -d '"')"; do
+    [[ -n "$host" ]] && check_domain "$host" "$sip"
+  done | sort -u
+  info "Код: $(git -C "$INSTALL_DIR" log -1 --format='%h %s' 2>/dev/null)"
+  info "Свободно на диске: $(df -h --output=avail "$INSTALL_DIR" | tail -1 | tr -d ' ')"
+}
+
+make_backup() {
+  local send="${1:-}" result path data
+  step "Полная копия"
+  info "В копию входят база, протоколы и .env без токена. Секреты каскада не входят — для переезда есть перенос."
+  result="$(bot_cli backup ${send:+--send})" || die "Копию сделать не удалось."
+  path="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["path"])' "$result")"
+  data="$(env_get "$INSTALL_DIR/.env" DATA_DIR | tr -d '"')"; data="${data:-$INSTALL_DIR/data}"
+  ok "Копия: $data/${path#/data/}"
+  [[ -z "$send" ]] || ok "Отправлено админам: $(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("sent", 0))' "$result")"
+}
+
+show_logs() {
+  choose "Журналы" "Бот" "Фоновые задачи (worker)" "Связь с зарубежным сервером (node-controller)"
+  case "$REPLY" in
+    1) (cd "$INSTALL_DIR" && docker compose logs --tail 80 bot) ;;
+    2) (cd "$INSTALL_DIR" && docker compose logs --tail 80 worker) ;;
+    3) (cd "$INSTALL_DIR" && docker compose logs --tail 80 node-controller) ;;
+  esac
+}
+
+migration_help() {
+  step "Перенос на другой российский сервер"
+  info "Сейчас перенос идёт в несколько команд; автоматический перенос из этого меню — в работе."
+  info "Подробно: $INSTALL_DIR/docs/migration.md"
+  if yes_no "Создать черновой зашифрованный пакет переноса сейчас? Бот продолжит работать" n; then
+    bash "$INSTALL_DIR/migrate-export.sh" --include-bot-token
+  fi
+}
+
+run_menu() {
+  local self="$1"
+  if installed; then
+    while true; do
+      choose "Что сделать?" "Обновить бота" "Состояние" "Настройки (токен, админы, лимиты)" \
+        "Резервная копия" "Журналы" "Перенос на другой сервер" "Удалить бота с этого сервера"
+      case "$REPLY" in
+        0) return 0 ;;
+        1) exec bash "$self" --update ;;
+        2) show_status ;;
+        3) exec bash "$self" --reconfigure ;;
+        4) choose "Резервная копия" "Сохранить на сервере" "Сохранить и отправить админам в Telegram"
+           case "$REPLY" in 1) make_backup ;; 2) make_backup send ;; esac ;;
+        5) show_logs ;;
+        6) migration_help ;;
+        7) uninstall; return 0 ;;
+      esac
+    done
+  elif [[ -f "$INSTALL_DIR/data/cascade-bootstrap.json" ]]; then
+    choose "Найдена незавершённая установка каскада" "Продолжить установку"
+    [[ "$REPLY" == 1 ]] && exec bash "$self" --cascade
+  else
+    choose "На этом сервере бота нет. Что сделать?" \
+      "Установить новый каскад (этот сервер + зарубежный)" \
+      "Принять перенос бота с другого сервера (пакет .acm)"
+    case "$REPLY" in
+      1) exec bash "$self" --cascade ;;
+      2) ask "Путь к пакету .acm" ""; exec bash "$self" --stage-controller "$REPLY" ;;
+    esac
+  fi
+}
+
 main() {
-  local mode=install package=""
+  local mode="" package=""
   case "${1:-}" in
     -h|--help) usage; exit 0 ;;
     --update) mode=update ;;
@@ -528,34 +780,47 @@ main() {
     *) usage; die "Неизвестный параметр: $1" ;;
   esac
   need_root "$@"
-  if [[ "$mode" == install ]]; then
-    # One entry point: a new host gets the cascade wizard, an installed one is updated.
-    if [[ -f "$INSTALL_DIR/.env" && ! -f "$INSTALL_DIR/data/cascade-bootstrap.json" ]]; then mode=update; else mode=cascade; fi
+  if [[ -z "$mode" ]]; then
+    if have_tty; then
+      printf '%s%sКонтроллер каскада amnezia-control%s\n' "$C_BOLD" "$C_C" "$C_0"
+      run_menu "$(realpath "$0")"
+      return
+    fi
+    # Without a terminal: a new host gets the cascade wizard, an installed one is updated.
+    if installed; then mode=update; else mode=cascade; fi
   fi
   [[ "$mode" != cascade ]] || cascade_preflight
   if [[ "$mode" == stage ]]; then
     [[ -n "$package" && -f "$package" ]] || die "Укажи путь к зашифрованному пакету .acm"
+    package="$(realpath "$package")"
     [[ ! -e "$INSTALL_DIR/.env" && ! -e "$INSTALL_DIR/data/bot.db" ]] || die "На этом хосте уже есть установка. Для переезда нужен новый каталог/чистый VPS; данные не изменены."
     if command -v docker >/dev/null 2>&1 && docker container inspect "$BOT_CONTAINER" >/dev/null 2>&1; then
       die "Найден существующий контейнер бота. Сначала нужна инвентаризация, установка поверх запрещена."
     fi
   fi
 
-  printf '%s%sКонтроллер каскада amnezia-control%s\n' "$C_BOLD" "$C_C" "$C_0"
+  [[ "${DEPLOY_REEXEC:-0}" == 1 ]] || printf '%s%sКонтроллер каскада amnezia-control%s\n' "$C_BOLD" "$C_C" "$C_0"
   [[ "$mode" == uninstall ]] && { uninstall; exit 0; }
 
-  step "Система"
-  detect_os
-  install_packages
-  install_docker
+  if [[ "${DEPLOY_REEXEC:-0}" != 1 ]]; then
+    step "Система"
+    detect_os
+    install_packages
+    install_docker
 
-  step "Код бота"
-  fetch_repo
-  [[ "$mode" != cascade ]] || { bash "$INSTALL_DIR/cascade-setup.sh" --bootstrap; return; }
+    step "Код бота"
+    fetch_repo
+    # Continue with the script from the code just fetched, not the copy already running.
+    if [[ -f "$INSTALL_DIR/deploy.sh" && "$(sha256sum "$INSTALL_DIR/deploy.sh" | cut -d' ' -f1)" != "$SELF_HASH" ]]; then
+      local args=("--$mode"); [[ "$mode" != stage ]] || args=(--stage-controller "$package")
+      exec env DEPLOY_REEXEC=1 bash "$INSTALL_DIR/deploy.sh" "${args[@]}"
+    fi
+  fi
+  [[ "$mode" != cascade ]] || { cascade_bootstrap_main; return; }
   [[ "$mode" != stage ]] || { stage_controller "$package"; return; }
 
   local envf="$INSTALL_DIR/.env"
-  [[ -f "$envf" ]] || die "Нет $envf — для новой установки запусти deploy.sh --cascade"
+  [[ -f "$envf" ]] || die "Нет $envf — для новой установки запусти deploy.sh и выбери установку каскада"
   normalize_env
   if [[ "$mode" == update ]]; then
     NONINTERACTIVE=1
@@ -567,5 +832,5 @@ main() {
 }
 
 if [[ "${DEPLOY_LIB_ONLY:-0}" != 1 ]]; then
-  main "$@"
+  { main "$@"; exit $?; }
 fi

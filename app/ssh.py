@@ -6,15 +6,31 @@ Only fixed, read-only inspection commands are exposed here.
 import asyncio
 import hmac
 import ipaddress
+import json
 import os
 import re
 import socket
 import sqlite3
 import time
+import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
 import asyncssh
+
+
+def local_public_ipv4(probe=("1.1.1.1", 53)):
+    """Source address of the default route in this network namespace, if public.
+
+    A UDP connect sends nothing; the kernel only selects the route and source.
+    """
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe_socket:
+            probe_socket.connect(probe)
+            address = probe_socket.getsockname()[0]
+    except OSError:
+        return None
+    return address if ipaddress.IPv4Address(address).is_global else None
 
 
 class SSHUnavailable(RuntimeError):
@@ -143,6 +159,25 @@ class HostTrust:
                 raise HostKeyChanged("SSH host key changed")
             self.conn.execute("""UPDATE ssh_hosts SET trusted_key=candidate_key,
                 candidate_key=NULL, candidate_until=NULL WHERE node_id=?""", (node_id,))
+
+    def follow_local_address(self, address):
+        """Track a changed public IPv4 of this controller host.
+
+        Only the address moves: the confirmed host key stays and is still
+        enforced on every connection, so the revision (and approved plans) keep.
+        """
+        from .inventory import _transaction
+
+        Target(address, 22, "root")  # validates a unicast IPv4
+        with _transaction(self.conn):
+            row = self.get("local")
+            if not row or not row["trusted_key"] or row["address"] == address:
+                return None
+            self.conn.execute("UPDATE ssh_hosts SET address=? WHERE node_id='local'", (address,))
+            if self.conn.execute("SELECT 1 FROM sqlite_master WHERE name='node_report_events'").fetchone():
+                self.conn.execute("INSERT INTO node_report_events VALUES (?, 'local', 'controller_address_changed', ?, ?, 0)",
+                                  (str(uuid.uuid4()), json.dumps({"old": row["address"], "new": address}), time.time()))
+        return row["address"]
 
     def approved(self, node_id, *, expected_revision):
         row = self.get(node_id)

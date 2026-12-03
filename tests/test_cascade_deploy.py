@@ -14,11 +14,11 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def shell(code, installation, **variables):
-    environment = dict(os.environ, DEPLOY_LIB_ONLY='1', CASCADE_LIB_ONLY='1',
+    environment = dict(os.environ, DEPLOY_LIB_ONLY='1',
                        NONINTERACTIVE='1', INSTALL_DIR=str(installation),
                        CASCADE_PRIVATE_ROOT=str(installation.parent / 'private'))
     environment.update(variables)
-    prefix = 'source ' + shlex.quote(str(ROOT / 'cascade-setup.sh')) + '\n'
+    prefix = 'source ' + shlex.quote(str(ROOT / 'deploy.sh')) + '\n'
     return subprocess.run(['bash', '-c', prefix + code], env=environment,
                           capture_output=True, text=True, timeout=30)
 
@@ -209,9 +209,9 @@ cascade_bootstrap_main
 
 
 def test_script_syntax_and_cascade_help():
-    for name in ('deploy.sh', 'cascade-setup.sh'):
-        subprocess.run(['bash', '-n', str(ROOT / name)], check=True)
-    result = subprocess.run(['bash', str(ROOT / 'cascade-setup.sh'), '--help'], capture_output=True, text=True)
+    subprocess.run(['bash', '-n', str(ROOT / 'deploy.sh')], check=True)
+    assert not (ROOT / 'cascade-setup.sh').exists()
+    result = subprocess.run(['bash', str(ROOT / 'deploy.sh'), '--help'], capture_output=True, text=True)
     assert result.returncode == 0 and '--cascade' in result.stdout
 
 

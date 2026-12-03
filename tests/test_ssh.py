@@ -198,3 +198,51 @@ def test_pinned_key_selects_its_algorithm_on_a_multikey_server():
             listener.close()
             await listener.wait_closed()
     asyncio.run(scenario())
+
+
+def test_local_address_follows_public_ip_and_keeps_confirmed_key(trust):
+    store, _, _ = trust
+    from app.node_reports import migrate as migrate_reports
+    migrate_reports(store.conn)
+    store.configure("local", Target("8.8.8.8", 22, "root"))
+    assert store.follow_local_address("1.1.1.1") is None  # not trusted yet
+    key = asyncssh.generate_private_key("ssh-ed25519")
+    store.approve("local", store.observe("local", key, expected_revision=1), expected_revision=1)
+    assert store.follow_local_address("8.8.8.8") is None
+    assert store.follow_local_address("1.1.1.1") == "8.8.8.8"
+    row = store.get("local")
+    assert (row["address"], row["revision"], row["trusted_key"]) == ("1.1.1.1", 1, public_key_text(key))
+    assert store.approved("local", expected_revision=1)[0].address == "1.1.1.1"
+    event = store.conn.execute("SELECT node_id,kind,details FROM node_report_events").fetchall()
+    assert event == [("local", "controller_address_changed", '{"old": "8.8.8.8", "new": "1.1.1.1"}')]
+    with pytest.raises(ValueError):
+        store.follow_local_address("10.0.0.1/8")
+
+
+def test_local_public_ipv4_ignores_private_and_failed_routes(monkeypatch):
+    from app import ssh as module
+
+    class Probe:
+        address = "31.76.230.1"
+        def __init__(self, *_): pass
+        def __enter__(self): return self
+        def __exit__(self, *_): pass
+        def connect(self, _):
+            if self.address is None:
+                raise OSError("unreachable")
+        def getsockname(self): return (self.address, 40000)
+
+    monkeypatch.setattr(module.socket, "socket", Probe)
+    assert module.local_public_ipv4() == "31.76.230.1"
+    Probe.address = "10.0.0.5"
+    assert module.local_public_ipv4() is None
+    Probe.address = None
+    assert module.local_public_ipv4() is None
+
+
+def test_worker_follow_address_never_raises(trust, caplog):
+    from app.worker import follow_address
+    store, _, _ = trust
+    follow_address(store.conn, detect=lambda: None)
+    follow_address(store.conn, detect=lambda: (_ for _ in ()).throw(RuntimeError("boom")))
+    assert "address check failed" in caplog.text

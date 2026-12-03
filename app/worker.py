@@ -8,6 +8,7 @@ import threading
 from .jobs import JobStore, run_once
 from .server_inventory import cleanup_credentials, configured_vault
 from .vault import SecretUnavailable
+from .ssh import HostTrust, local_public_ipv4
 from .node_setup import migrate as migrate_setup, setup_handler
 from .node_agent_setup import migrate as migrate_agent, schedule_rotations
 from .node_pki import renew_controller_if_needed
@@ -19,6 +20,18 @@ from .server_route_jobs import routes_dispatch, inventory_dispatch
 from .vless_links import migrate as migrate_vless, links_dispatch
 from .node_resources import start_sampler
 from .migration_jobs import migrate as migrate_transfer_jobs, dispatch as target_dispatch
+
+
+def follow_address(conn, detect=local_public_ipv4):
+    """Keep the controller's own SSH target on its current public IPv4."""
+    try:
+        address = detect()
+        previous = HostTrust(conn).follow_local_address(address) if address else None
+    except Exception:
+        logging.getLogger(__name__).warning("Controller address check failed; kept the stored address")
+        return
+    if previous:
+        logging.getLogger(__name__).info("Controller public IPv4 changed: %s -> %s", previous, address)
 
 
 def main():
@@ -50,7 +63,7 @@ def main():
     handlers = {"inventory": inventory_dispatch(), "bootstrap": setup_handler(), "adopt": target_dispatch(setup_handler()),
                 "configure_links": target_dispatch(links_dispatch()), "apply_routes": routes_dispatch()}
     try:
-        rotation_checked = 0
+        rotation_checked = address_checked = 0
         while not stop.is_set():
             # A source can be frozen while this worker is already running.
             restricted = standby()
@@ -74,6 +87,9 @@ def main():
                     if not processed:
                         stop.wait(1)
                     continue
+                if store.clock() - address_checked > 60:
+                    address_checked = store.clock()
+                    follow_address(store.conn)
                 if store.clock() - rotation_checked > 3600:
                     rotation_checked = store.clock()
                     schedule_rotations(store, vault)
