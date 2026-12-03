@@ -235,3 +235,17 @@ def test_subscription_order_xhttp_hysteria_then_tcp(monkeypatch):
     assert sub_server.build_sub({}) == ["vless-xhttp", "hy2", "vless-tcp"]
     monkeypatch.setattr(sub_server.SUB_PROTOCOLS["xray"], "links", lambda u, name: ["vless-tcp"])
     assert sub_server.build_sub({}) == ["hy2", "vless-tcp"]
+
+
+def test_device_callbacks_reject_forged_ids_of_other_users():
+    from app import db
+    from app.access import own_device
+    db.set_user(911, name="a", status="approved")
+    db.set_user(912, name="b", status="approved")
+    db.db.execute("INSERT INTO devices (chat_id, name, ip, priv, pub, psk, created) VALUES (911,'d','10.8.1.200','k','p','s',0)")
+    db.db.commit()
+    dev = db.db.execute("SELECT id FROM devices WHERE chat_id=911").fetchone()[0]
+    assert own_device(911, dev)["id"] == dev
+    assert own_device(912, dev) is None          # forged callback from another user
+    assert own_device(912, dev + 10_000) is None  # nonexistent device
+    assert own_device(1, dev)["id"] == dev       # administrator
