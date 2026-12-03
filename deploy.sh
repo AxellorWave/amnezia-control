@@ -235,8 +235,12 @@ fetch_repo() {
     info "Обновляю код в $INSTALL_DIR"
     git -C "$INSTALL_DIR" fetch -q origin "$BRANCH"
     git -C "$INSTALL_DIR" checkout -q "$BRANCH"
-    git -C "$INSTALL_DIR" pull -q --ff-only origin "$BRANCH" \
-      || die "Код не обновлён. Проверь локальные изменения и связь с GitHub; установка остановлена."
+    if ! git -C "$INSTALL_DIR" pull -q --ff-only origin "$BRANCH"; then
+      # A new cascade must never initialize from stale code; ordinary updates keep working.
+      [[ "${mode:-}" != cascade ]] \
+        || die "Код не обновлён. Проверь локальные изменения и связь с GitHub; установка остановлена."
+      warn "git pull не прошёл (локальные изменения?) — продолжаю с текущим кодом"
+    fi
   elif [[ -e "$INSTALL_DIR" && -n "$(ls -A "$INSTALL_DIR" 2>/dev/null)" ]]; then
     die "$INSTALL_DIR уже существует и это не git-репозиторий. Укажите другой INSTALL_DIR."
   else

@@ -170,11 +170,24 @@ def test_fetch_failure_never_continues_using_old_checkout(tmp_path):
     (installation / '.git').mkdir(parents=True)
     result = shell('''
 git() { [[ "$*" != *' pull '* ]]; }
+mode=cascade
 fetch_repo
 echo 'must not continue'
 ''', installation)
     assert result.returncode != 0
     assert 'must not continue' not in result.stdout
+
+
+def test_ordinary_update_still_continues_after_pull_failure(tmp_path):
+    installation = tmp_path / 'install'
+    (installation / '.git').mkdir(parents=True)
+    result = shell('''
+git() { [[ "$*" != *' pull '* ]]; }
+mode=update
+fetch_repo
+echo 'continued'
+''', installation)
+    assert result.returncode == 0 and 'continued' in result.stdout
 
 
 def test_failed_build_precedes_settings_and_no_initialization(tmp_path):
