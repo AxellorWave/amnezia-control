@@ -41,6 +41,8 @@ NETWORKD_ROUTING = ("# managed amnezia-control routing\n[Network]\n"
                     "ManageForeignRoutingPolicyRules=no\nManageForeignRoutes=no\n")
 RESOURCE_CAPABILITY = "resources-v1"
 PURGE_CAPABILITY = "purge-v1"
+UNBIND_CAPABILITY = "foreign-unbind-v1"
+UNBIND_MARKER = "foreign-unbound.json"
 BOT_MARK = 44050
 USER_MARK = 44051
 IMAGE = "amneziavpn/amneziawg-go@sha256:e6ac67745f024e3e41a4897b8e72f090cd15c375e42c7e3e6f9c981e057edafd"
@@ -518,7 +520,7 @@ class Node:
         # All remote/foreign nodes still require globally unique UUID identities.
         node_id = "local" if request["node_id"] == "local" else str(uuid.UUID(request["node_id"]))
         operation_id = str(uuid.UUID(request["operation_id"]))
-        if request["operation"] not in ("bootstrap", "configure_awg", "adopt_awg", "configure_agent", "configure_vless_link", "activate_vless_links", "probe_vless_link", "probe_awg_link", "configure_bot_egress", "apply_user_policy", "probe_bot_egress", "routing_status", "status", "network_status", "probe_link", "resources", "purge_preview", "purge", "release"):
+        if request["operation"] not in ("bootstrap", "configure_awg", "adopt_awg", "configure_agent", "configure_vless_link", "activate_vless_links", "probe_vless_link", "probe_awg_link", "configure_bot_egress", "apply_user_policy", "probe_bot_egress", "routing_status", "status", "network_status", "probe_link", "resources", "purge_preview", "purge", "release", "unbind_preview", "unbind_foreign"):
             raise NodeError("unsupported_operation")
         if not isinstance(request["payload"], dict):
             raise NodeError("invalid_request")
@@ -562,13 +564,18 @@ class Node:
                 if request["payload"]:
                     raise NodeError("invalid_request")
                 return {"version": VERSION, "node_id": node_id, "fence": owner[1],
-                        "capabilities": [REPORT_SOURCE_CAPABILITY, LINK_SETUP_CAPABILITY, BOT_EGRESS_CAPABILITY, USER_POLICY_CAPABILITY, VLESS_LINK_CAPABILITY, RESOURCE_CAPABILITY, PURGE_CAPABILITY]}
+                        "capabilities": [REPORT_SOURCE_CAPABILITY, LINK_SETUP_CAPABILITY, BOT_EGRESS_CAPABILITY, USER_POLICY_CAPABILITY, VLESS_LINK_CAPABILITY, RESOURCE_CAPABILITY, PURGE_CAPABILITY,
+                                         UNBIND_CAPABILITY]}
             if request["operation"] == "release":
                 return self.release(db, node_id, request)
             if request["operation"] == "purge_preview":
                 if request["payload"]:
                     raise NodeError("invalid_request")
                 return self.purge_plan(node_id)
+            if request["operation"] == "unbind_preview":
+                if set(request["payload"]) != {"endpoints"}:
+                    raise NodeError("invalid_unbind")
+                return self.unbind_plan(node_id, request["payload"]["endpoints"])
             if request['operation'] == 'resources':
                 if request['payload']:
                     raise NodeError('invalid_request')
@@ -626,6 +633,8 @@ class Node:
                 result = self.apply_user_policy(node_id, request["payload"])
             elif operation == "purge":
                 result = self.purge(node_id, request["payload"])
+            elif operation == "unbind_foreign":
+                result = self.unbind_foreign(node_id, request["payload"])
             else:
                 if request["payload"]:
                     raise NodeError("invalid_request")
@@ -914,7 +923,9 @@ class Node:
                 time.sleep(0.25)
             else:
                 raise NodeError("vless_start_failed")
-            if local and self.path(STATE + "/user-policy.json").exists():
+            # While the controller host is rebinding to a new foreign node the
+            # other link may not exist yet; activation restores the policy.
+            if local and self.path(STATE + "/user-policy.json").exists() and not self.path(STATE + "/" + UNBIND_MARKER).exists():
                 self.restore_user_policy()
         except Exception:
             current = self._owned_vless(node_id, role)
@@ -1003,6 +1014,9 @@ class Node:
                 write_private(egress_path, old_egress)
                 self.restore_egress("local", activate=True)
             raise
+        unbound = self.path(STATE + "/" + UNBIND_MARKER)
+        if payload["enabled"] and unbound.exists():
+            unlink_private(unbound)  # Rebinding to the new foreign node is complete.
         return {"transport": "vless" if payload["enabled"] else "awg", "active": payload["active"], "exit": payload["expected_exit"]}
 
     def probe_link(self, node_id, payload):
@@ -1960,6 +1974,118 @@ class Node:
         db.execute("DELETE FROM owner")
         db.commit()
         return {"version": VERSION, "previous": node_id, "complete": True, "results": results}
+
+    # Rebinding the controller host to a replacement foreign node. The local
+    # executor normally refuses another EXIT and other link identities; this
+    # previewed, token-confirmed operation is the only way to relax that. It
+    # removes the local link clients bound to the previous foreign node and
+    # moves the protected bot egress binding to the new endpoints. VPN
+    # protocol containers, routing rules, guards and user policy stay.
+    @staticmethod
+    def _unbind_endpoints(endpoints):
+        if not isinstance(endpoints, dict) or set(endpoints) != {"exit", "link_a", "link_b"}:
+            raise NodeError("invalid_unbind")
+        try:
+            values = {role: ipaddress.IPv4Address(endpoints[role]) for role in ("exit", "link_a", "link_b")}
+        except (ValueError, TypeError):
+            raise NodeError("invalid_unbind") from None
+        if (any(not value.is_global or value.is_multicast for value in values.values())
+                or len(set(values.values())) != 3 or any(str(values[role]) != endpoints[role] for role in values)):
+            raise NodeError("invalid_unbind")
+        return {role: str(value) for role, value in values.items()}
+
+    def unbind_plan(self, node_id, endpoints):
+        if node_id != "local":
+            raise NodeError("invalid_unbind")
+        endpoints = self._unbind_endpoints(endpoints)
+        items, skipped = [], []
+        stale_vless = False
+        for name, role in PURGE_LINK_CONTAINERS:
+            if name.startswith("ac-vless-"):
+                metadata = self.path(STATE + "/vless/" + role + ".json")
+                bound = json.loads(metadata.read_text()).get("endpoints") if metadata.is_file() else None
+                files = [STATE + "/vless/" + role + ".json", STATE + "/vless/" + role]
+            else:
+                config = self.path(STATE + "/links/" + name + ".conf")
+                bound = None
+                if config.is_file() and any(line.startswith("Endpoint = " + endpoints[role] + ":")
+                                            for line in config.read_text().splitlines()):
+                    bound = endpoints
+                files = [STATE + "/links/" + name + ".conf"]
+            if bound == endpoints:
+                continue  # Already bound to the replacement node.
+            owned = self._purge_container_owned("local", name, ("role", role))
+            if owned is not None:
+                (items if owned else skipped).append({"kind": "container", "name": name})
+            for path in files:
+                if self.path(path).exists():
+                    items.append({"kind": "file", "name": path})
+                    stale_vless = stale_vless or name.startswith("ac-vless-")
+        flag = self.path(STATE + "/vless-gateway.json")
+        if stale_vless and flag.exists():
+            items.append({"kind": "file", "name": STATE + "/vless-gateway.json"})
+        egress = self.path(STATE + "/bot-egress.json")
+        previous = None
+        if egress.exists():
+            configuration = json.loads(egress.read_text())
+            if configuration.get("node_id") != "local":
+                raise NodeError("node_identity_mismatch")
+            previous = {role: configuration["policy"][role] for role in ("exit", "link_a", "link_b")}
+            if previous != endpoints:
+                items.append({"kind": "egress_binding", "name": previous["exit"] + " -> " + endpoints["exit"]})
+        token = digest(canonical({"node_id": node_id, "operation": "unbind", "endpoints": endpoints,
+                                  "previous": previous, "items": items}))[:16]
+        return {"version": VERSION, "node_id": node_id, "endpoints": endpoints, "previous": previous,
+                "items": items, "skipped": skipped, "token": token}
+
+    def unbind_foreign(self, node_id, payload):
+        if set(payload) != {"token", "endpoints"} or not isinstance(payload["token"], str):
+            raise NodeError("invalid_unbind")
+        plan = self.unbind_plan(node_id, payload["endpoints"])
+        if plan["token"] != payload["token"]:
+            raise NodeError("unbind_preview_changed")
+        if plan["skipped"]:
+            # A link name is taken by something this executor did not create.
+            raise NodeError("foreign_vless_container")
+        allowed = {STATE + "/vless-gateway.json", STATE + "/links/ac-link-a.conf", STATE + "/links/ac-link-b.conf"}
+        allowed |= {STATE + "/vless/" + role + suffix for role in ("link_a", "link_b") for suffix in ("", ".json")}
+        results = []
+        for item in plan["items"]:
+            if item["kind"] == "egress_binding":
+                continue
+            try:
+                if item["kind"] == "container":
+                    if item["name"] not in {entry[0] for entry in PURGE_LINK_CONTAINERS}:
+                        raise NodeError("invalid_unbind")
+                    self.runner.run(["docker", "rm", "-f", item["name"]], timeout=120)
+                elif item["kind"] == "file":
+                    if item["name"] not in allowed:
+                        raise NodeError("invalid_unbind")
+                    target = self.path(item["name"])
+                    if target.is_dir() and not target.is_symlink():
+                        shutil.rmtree(target)
+                    elif target.exists() or target.is_symlink():
+                        target.unlink()
+                else:
+                    raise NodeError("invalid_unbind")
+                results.append(dict(item, result="removed"))
+            except Exception as error:  # Report it; the binding itself stays until a retry succeeds.
+                results.append(dict(item, result="failed",
+                                    error=str(error) if isinstance(error, NodeError) else type(error).__name__))
+        complete = all(entry["result"] == "removed" for entry in results)
+        if complete and plan["items"]:
+            write_private(self.path(STATE + "/" + UNBIND_MARKER), canonical({"endpoints": plan["endpoints"]}))
+            binding = [item for item in plan["items"] if item["kind"] == "egress_binding"]
+            if binding:
+                # Only after every old link client is gone does the protected
+                # EXIT move to the replacement node. Guards and rules stay, so
+                # the bot's marked traffic is dropped until the new links run.
+                path = self.path(STATE + "/bot-egress.json")
+                active = json.loads(path.read_text())["policy"].get("active", "link_a")
+                write_private(path, canonical({"version": 1, "node_id": "local",
+                                               "policy": dict(plan["endpoints"], active=active)}))
+                results.append(dict(binding[0], result="rebound"))
+        return {"version": VERSION, "node_id": node_id, "token": plan["token"], "results": results, "complete": complete}
 
     def _schedule_final(self, names):
         """Remove the service access after this call has returned its result.

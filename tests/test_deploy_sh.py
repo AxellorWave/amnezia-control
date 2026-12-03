@@ -159,6 +159,7 @@ make_backup() { echo "backup:${1:-local}"; }
 show_logs() { echo logs; }
 uninstall() { echo uninstall; }
 full_removal() { echo full_removal; }
+replace_foreign() { echo replace_foreign; }
 '''
 
 
@@ -169,6 +170,7 @@ full_removal() { echo full_removal; }
     ("installed", "7 1", "uninstall"),
     ("installed", "7 2", "full_removal"),
     ("installed", "6", "exec: bash /x/deploy.sh --migrate"),
+    ("installed", "8 0", "replace_foreign\nmenu: Что сделать?"),
     ("bootstrap", "1", "exec: bash /x/deploy.sh --cascade"),
     ("fresh", "1", "exec: bash /x/deploy.sh --cascade"),
     ("fresh", "2", "перепривяжет сервер к себе"),
@@ -381,7 +383,7 @@ manage_cli() {
     *--confirm*) return ${CONFIRM_RC:-0} ;;
   esac
 }
-update_executor() { log "update $1"; }
+update_executor() { log "update $*"; }
 '''
 
 
@@ -451,3 +453,71 @@ def test_full_removal_stops_when_local_purge_declined(tmp_path):
     result, log = _purge(snippet, ANSWERS="n n нет n", INSTALL_DIR=str(install))
     assert install.exists()
     assert not any(line.startswith("compose down") for line in log)
+
+
+REPLACE_STUBS = '''
+installed() { return 0; }
+make_backup() { log "backup $1"; }
+replace_cli() {
+  log "replace ${*:-run}"
+  case "$*" in
+    --status) if [[ -f "$LOG.done" ]]; then echo '{"state": "completed", "old_node": "OLD-ID", "new_node": "NEW-ID"}'
+              else echo "{\\"state\\": ${OPEN_STATE:-null}}"; fi ;;
+    --check) if [[ "${NEEDS_LOCAL:-}" == 1 && ! -f "$LOG.updated" ]]; then echo '{"local_update_required": true}'
+             else echo '{"local_update_required": false}'; fi ;;
+    --cancel) ;;
+    "") [[ "${RUN_RC:-0}" != 0 ]] || : >"$LOG.done"; return "${RUN_RC:-0}" ;;
+  esac
+}
+update_executor() { log "update $*"; : >"$LOG.updated"; }
+purge_side() { log "purge_side $*"; return "${PURGE_RC:-0}"; }
+'''
+
+
+def _replace(**env):
+    import tempfile
+    log = tempfile.NamedTemporaryFile(delete=False)
+    log.close()
+    result = run(PURGE_STUBS + REPLACE_STUBS + "replace_foreign", dict({"LOG": log.name, "PREVIEW": PREVIEW}, **env))
+    with open(log.name) as f:
+        lines = [line for line in f.read().splitlines() if not line.startswith("yes_no")]
+    for suffix in ("", ".done", ".updated", ".previews"):
+        if os.path.exists(log.name + suffix):
+            os.unlink(log.name + suffix)
+    return result, lines
+
+
+def test_replace_foreign_backs_up_updates_local_executor_then_purges_old_node():
+    result, log = _replace(ANSWERS="y y", NEEDS_LOCAL="1")
+    assert result.returncode == 0, result.stderr
+    assert log == ["replace --status", "backup send", "replace --check", "update local", "replace --check",
+                   "replace run", "replace --status", "purge_side foreign OLD-ID"]
+
+
+def test_replace_foreign_keeps_old_node_when_purge_declined_or_unreachable():
+    result, log = _replace(ANSWERS="n n")
+    assert result.returncode == 0 and "purge_side foreign OLD-ID" not in log
+    assert "replace run" in log and not any(line.startswith("backup") for line in log)
+    result, log = _replace(ANSWERS="n y", PURGE_RC="1")
+    assert result.returncode == 0 and "purge_side foreign OLD-ID" in log
+    assert "Замена при этом завершена" in result.stderr
+
+
+def test_replace_foreign_failure_offers_retry_and_skips_purge():
+    result, log = _replace(ANSWERS="n", RUN_RC="1")
+    assert "повтори «Заменить зарубежный сервер»" in result.stderr
+    assert not any(line.startswith("purge_side") for line in log)
+
+
+def test_replace_foreign_resumes_or_cancels_open_replacement():
+    result, log = _replace(ANSWERS="2", OPEN_STATE='"preparing"')
+    assert log == ["replace --status", "replace --cancel"]
+    result, log = _replace(ANSWERS="1 n", OPEN_STATE='"preparing"')
+    assert "replace run" in log and not any(line.startswith("backup") for line in log)
+
+
+def test_purge_side_targets_explicit_old_node():
+    result, log = _purge("purge_side foreign OLD-ID", ANSWERS="УДАЛИТЬ", NEEDS_UPDATE="1")
+    assert result.returncode == 0, result.stderr
+    assert log[:2] == ["manage purge-foreign OLD-ID --preview", "update foreign OLD-ID"]
+    assert "manage purge-foreign OLD-ID --confirm 0123456789abcdef" in log

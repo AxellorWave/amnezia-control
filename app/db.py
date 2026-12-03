@@ -138,6 +138,8 @@ def _initialize(db):
     migrate_site_requests(db)
     from .cascade_bootstrap import migrate as migrate_cascade
     migrate_cascade(db)
+    from .foreign_replacement import migrate as migrate_replacement
+    migrate_replacement(db)
     db.commit()
 
 

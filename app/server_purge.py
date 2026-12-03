@@ -9,7 +9,7 @@ import asyncio
 import re
 import uuid
 
-from .inventory import _transaction
+from .inventory import _transaction, not_retired
 from .node_setup import remote_call, SetupError
 from .remote_node import PURGE_CAPABILITY, SERVICE_USER, VERSION
 from .ssh import HostTrust, Target, connect
@@ -29,7 +29,10 @@ class PurgeError(RuntimeError):
 
 
 def foreign_node(conn, node_id=None):
-    """The requested foreign node, or the only one with service access."""
+    """The requested foreign node, or the only current one with service access.
+
+    A node retired by a replacement is used only when named explicitly.
+    """
     if node_id is not None:
         node_id = str(uuid.UUID(node_id))
         row = conn.execute("SELECT id FROM nodes WHERE id=? AND kind='foreign'", (node_id,)).fetchone()
@@ -37,13 +40,17 @@ def foreign_node(conn, node_id=None):
             raise PurgeError("unknown_foreign_node")
         return node_id
     rows = conn.execute("""SELECT n.id FROM nodes n JOIN node_services s ON s.node_id=n.id
-        WHERE n.kind='foreign' AND s.state='ready'""").fetchall()
+        WHERE n.kind='foreign' AND s.state='ready' AND """ + not_retired(conn, "n.id")).fetchall()
     if len(rows) != 1:
         raise PurgeError("foreign_node_ambiguous" if rows else "no_managed_foreign_node")
     return rows[0][0]
 
 
-async def _call(store, vault, logical, operation, payload, *, rpc=remote_call, connector=connect):
+FENCED = ("purge", "unbind_foreign")
+
+
+async def _call(store, vault, logical, operation, payload, *, rpc=remote_call, connector=connect,
+                capability=PURGE_CAPABILITY):
     host = HostTrust(store.conn).get(logical)
     service = store.conn.execute("SELECT credential_ref FROM node_services WHERE node_id=? AND state='ready'",
                                  (logical,)).fetchone()
@@ -56,9 +63,11 @@ async def _call(store, vault, logical, operation, payload, *, rpc=remote_call, c
         status = await rpc(connection, request)
         if status.get("node_id") != logical or status.get("version") != VERSION:
             raise PurgeError("node_identity_mismatch")
-        if PURGE_CAPABILITY not in status.get("capabilities", []):
+        if capability not in status.get("capabilities", []):
             raise PurgeError("node_update_required")
-        if operation == "purge":
+        if operation == "status":
+            return status
+        if operation in FENCED:
             with store._write():
                 previous = store.conn.execute("SELECT value FROM node_fences WHERE node_id=?", (logical,)).fetchone()
                 fence = max(status["fence"], previous[0] if previous else 0) + 1

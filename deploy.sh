@@ -948,8 +948,8 @@ print("TOKEN=" + data["token"])'
 }
 
 # Обновить исполнитель узла до текущей версии (нужно root-доступ один раз).
-update_executor() {   # update_executor local|foreign
-  local side="$1" key
+update_executor() {   # update_executor local|foreign [NODE_ID]
+  local side="$1" node="${2:-}" key
   if [[ "$side" == local ]]; then
     # This host: a temporary root key, removed right after the update.
     install -d -m 700 "${TRANSFER_DIR:?}"
@@ -967,23 +967,23 @@ update_executor() {   # update_executor local|foreign
     info "Для обновления исполнителя на зарубежном сервере нужен вход под root один раз."
     choose "Как входить на зарубежный сервер?" "Пароль root" "SSH-ключ с этого сервера"
     case "$REPLY" in
-      1) manage_cli node-update --password --approve-plan || true ;;
+      1) manage_cli node-update ${node:+"$node"} --password --approve-plan || true ;;
       2) ask "Путь к приватному ключу" "/root/.ssh/id_ed25519"; key="$REPLY"
          [[ -f "$key" ]] || { warn "Нет файла $key."; return 1; }
          MANAGE_MOUNTS=(--volume "$key:/update/key:ro")
-         manage_cli node-update --key-file /update/key --approve-plan || true
+         manage_cli node-update ${node:+"$node"} --key-file /update/key --approve-plan || true
          MANAGE_MOUNTS=() ;;
       *) return 1 ;;
     esac
   fi
 }
 
-purge_side() {   # purge_side local|foreign — 0 удалено, 1 отменено/не удалось
-  local side="$1" command="purge-$1" out list token attempt
+purge_side() {   # purge_side local|foreign [NODE_ID] — 0 удалено, 1 отменено/не удалось
+  local side="$1" node="${2:-}" command="purge-$1" out list token attempt
   for attempt in 1 2; do
-    out="$(manage_cli "$command" --preview 2>&1)" && break
+    out="$(manage_cli "$command" ${node:+"$node"} --preview 2>&1)" && break
     if [[ "$out" == *node_update_required* && "$attempt" == 1 ]]; then
-      update_executor "$side" || return 1
+      update_executor "$side" ${node:+"$node"} || return 1
       continue
     fi
     [[ "$out" != *no_managed_foreign_node* ]] || { info "Зарубежный сервер не подключён — пропускаю."; return 0; }
@@ -995,7 +995,7 @@ purge_side() {   # purge_side local|foreign — 0 удалено, 1 отмене
   printf '%s\n' "$list" | grep -v '^TOKEN='
   ask "Удалить перечисленное? Введи УДАЛИТЬ" ""
   [[ "$REPLY" == УДАЛИТЬ ]] || { info "Отменено."; return 1; }
-  if manage_cli "$command" --confirm "$token"; then
+  if manage_cli "$command" ${node:+"$node"} --confirm "$token"; then
     ok "Удалено"
   else
     warn "Удалено не всё; служебный доступ сохранён, можно повторить удаление."
@@ -1038,6 +1038,55 @@ full_removal() {
   [[ "$INSTALL_DIR" == /*/* ]] || die "Странный INSTALL_DIR=$INSTALL_DIR — каталог не удаляю."
   rm -rf -- "${INSTALL_DIR:?}" && ok "$INSTALL_DIR удалён"
   ok "Проект удалён с этого сервера."
+}
+
+# ================================================ замена зарубежного ===
+WIZARD_MOUNTS=()
+replace_cli() { compose_cli run --rm --no-deps "${WIZARD_MOUNTS[@]}" worker python -m app.cascade_wizard replace-foreign "$@"; }
+
+replace_foreign() {
+  local out old
+  installed || die "Установка не найдена."
+  step "Замена зарубежного сервера"
+  info "Новый VPS готовится, пока работает прежний. Затем российский сервер перепривязывается к новому:"
+  info "на несколько минут бот теряет связь с Telegram, пользователи — сайты из «зарубежного» списка."
+  info "Пользователи, их конфиги и VPN-протоколы остаются. Прежний сервер можно очистить в конце."
+  WIZARD_MOUNTS=()
+  [[ ! -d /root/.ssh ]] || WIZARD_MOUNTS=(--volume /root/.ssh:/bootstrap-ssh:ro)
+  out="$(replace_cli --status 2>&1)" || { warn "Состояние замены не получено: $(printf '%s' "$out" | tail -1)"; return 1; }
+  if [[ "$(printf '%s\n' "$out" | json_field state)" == preparing ]]; then
+    choose "Найдена незавершённая замена (российский сервер ещё не перепривязан)" "Продолжить замену" "Отменить замену"
+    case "$REPLY" in
+      1) ;;
+      2) replace_cli --cancel; return 0 ;;
+      *) return 0 ;;
+    esac
+  elif [[ "$(printf '%s\n' "$out" | json_field state)" =~ ^(None|completed|)$ ]]; then
+    if yes_no "Сначала сделать полную копию и отправить админам в Telegram?" y; then
+      ( make_backup send ) || yes_no "Копию сделать не удалось. Продолжить без неё?" n || return 0
+    fi
+  fi
+  out="$(replace_cli --check 2>&1)" || { warn "Проверка не прошла: $(printf '%s' "$out" | tail -1)"; return 1; }
+  if [[ "$(printf '%s\n' "$out" | json_field local_update_required)" == True ]]; then
+    info "Исполнитель на этом сервере старый — сначала обновляю его."
+    update_executor local
+    out="$(replace_cli --check 2>&1)" || { warn "Проверка не прошла: $(printf '%s' "$out" | tail -1)"; return 1; }
+    [[ "$(printf '%s\n' "$out" | json_field local_update_required)" != True ]] \
+      || { warn "Исполнитель не обновился; замена не начата."; return 1; }
+  fi
+  if ! replace_cli; then
+    warn "Замена не завершена. Прогресс сохранён: повтори «Заменить зарубежный сервер» в меню."
+    return 1
+  fi
+  old="$(replace_cli --status 2>/dev/null | json_field old_node || true)"
+  [[ -n "$old" && "$old" != None ]] || return 0
+  if yes_no "Удалить компоненты проекта со старого зарубежного сервера? Другие проекты там не трогаются" n; then
+    step "Старый зарубежный сервер"
+    purge_side foreign "$old" \
+      || warn "Старый сервер не очищен (недоступен или удаление отменено). Замена при этом завершена; повторить можно позже."
+  else
+    info "Старый сервер оставлен как есть; бот им больше не пользуется."
+  fi
 }
 
 recovery_hint() {
@@ -1122,7 +1171,8 @@ run_menu() {
   if installed; then
     while true; do
       choose "Что сделать?" "Обновить бота" "Состояние" "Настройки (токен, админы, лимиты)" \
-        "Резервная копия" "Журналы" "Перенос на другой сервер" "Удалить бота с этого сервера"
+        "Резервная копия" "Журналы" "Перенос на другой сервер" "Удалить бота с этого сервера" \
+        "Заменить зарубежный сервер"
       case "$REPLY" in
         0) return 0 ;;
         1) exec bash "$self" --update ;;
@@ -1133,6 +1183,7 @@ run_menu() {
         5) show_logs ;;
         6) exec bash "$self" --migrate ;;
         7) remove_menu; return 0 ;;
+        8) replace_foreign || true ;;
       esac
     done
   elif [[ -f "$INSTALL_DIR/data/cascade-bootstrap.json" ]]; then

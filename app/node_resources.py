@@ -7,7 +7,7 @@ import threading
 import time
 import uuid
 
-from .inventory import _transaction
+from .inventory import _transaction, not_retired
 from .node_setup import remote_call
 from .remote_node import VERSION, SERVICE_USER
 from .server_inventory import configured_vault
@@ -124,7 +124,8 @@ def sampler(path, stop):
     migrate(conn)
     try:
         while not stop.is_set():
-            nodes = conn.execute("SELECT node_id FROM node_services WHERE state='ready'").fetchall()
+            nodes = conn.execute("SELECT node_id FROM node_services WHERE state='ready' AND "
+                                 + not_retired(conn, "node_id")).fetchall()
             for row in nodes:
                 if stop.is_set():
                     break
