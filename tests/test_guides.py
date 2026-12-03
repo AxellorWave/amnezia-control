@@ -2,6 +2,8 @@
 import os
 import re
 
+import pytest
+
 from app import android_help, guides
 from app.ui import rich_to_plain
 
@@ -122,3 +124,28 @@ def test_app_help_is_reachable_from_user_menu_and_subscription(monkeypatch):
     monkeypatch.setattr(subscription, 'proto_traffic', lambda uid, protocol: (0, 0))
     monkeypatch.setattr(subscription, 'ru_notice', lambda: '')
     assert 'asplit' in _callbacks(subscription.sub_view(123)[1])
+
+
+@pytest.mark.parametrize('awg_state', ['running', 'stopped', ''])
+def test_connection_menu_highlights_subscription_and_orders_awg_actions(monkeypatch, awg_state):
+    from app.handlers import user
+    monkeypatch.setattr(user, 'get_user', lambda uid: {'name': 'Пользователь'})
+    monkeypatch.setattr(user, 'awg_state', lambda: awg_state)
+    monkeypatch.setattr(user.detect, 'any_installed', lambda: True)
+    monkeypatch.setattr(user.detect, 'sub_protocols', lambda: ['xray'])
+    monkeypatch.setattr(user, 'devices_count', lambda uid: 0)
+    monkeypatch.setattr(user, 'device_limit', lambda uid: 10)
+    monkeypatch.setattr(user, 'user_devices', lambda uid: [])
+    monkeypatch.setattr(user, 'user_traffic', lambda uid: (0, 0))
+    monkeypatch.setattr(user, 'public_server_row', lambda conn: ('Выход', 'Германия'))
+    monkeypatch.setattr(user, 'is_admin', lambda uid: False)
+    _, markup = user.main_menu(123)
+    buttons = [button for row in markup.inline_keyboard for button in row]
+    callbacks = [button.callback_data for button in buttons]
+    subscription = next(button for button in buttons if button.callback_data == 'sub')
+    assert subscription.style == 'success'
+    if awg_state == 'running':
+        assert callbacks[:3] == ['sub', 'add', 'devs']
+    else:
+        assert 'add' not in callbacks
+        assert ('devs' in callbacks) == bool(awg_state)
