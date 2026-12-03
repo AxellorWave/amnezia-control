@@ -75,3 +75,11 @@ def test_noninteractive_prompt_fails_on_bad_value():
 def test_help():
     r = subprocess.run(["bash", SCRIPT, "-h"], capture_output=True, text=True, timeout=30)
     assert r.returncode == 0 and "--update" in r.stdout
+
+
+def test_handoff_script_syntax_and_help():
+    script = os.path.join(ROOT, 'migrate-switch.sh')
+    subprocess.run(['bash', '-n', script], check=True)
+    result = subprocess.run(['bash', script, '--help'], capture_output=True, text=True, timeout=5)
+    assert result.returncode == 0
+    assert 'prepare-handoff' in result.stdout and 'resume-source' in result.stdout

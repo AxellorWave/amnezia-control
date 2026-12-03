@@ -32,7 +32,7 @@ def main():
     stop = threading.Event()
     for signum in (signal.SIGTERM, signal.SIGINT):
         signal.signal(signum, lambda *_: stop.set())
-    from .controller_migration import standby
+    from .controller_migration import standby, local_setup_allowed
     restricted = standby()
     if restricted:
         logging.info('Controller standby: only local setup tasks are allowed; foreign management and certificate maintenance are disabled')
@@ -51,7 +51,15 @@ def main():
     try:
         rotation_checked = 0
         while not stop.is_set():
-            processed = run_once(store, handlers, node_id='local' if restricted else None)
+            # A source can be frozen while this worker is already running.
+            restricted = standby()
+            if restricted and not local_setup_allowed():
+                if args.once:
+                    break
+                stop.wait(1)
+                continue
+            processed = (run_once(store, handlers, node_id='local' if restricted else None)
+                         if not restricted or local_setup_allowed() else False)
             try:
                 vault = configured_vault()
                 cleanup_credentials(store, vault)

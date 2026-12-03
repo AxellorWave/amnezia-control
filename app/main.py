@@ -26,6 +26,20 @@ log = logging.getLogger("amnezia-bot")
 _bg: list[asyncio.Task] = []      # держим ссылки на фоновые задачи
 
 
+async def migration_guard(handler, event, data):
+    from .controller_migration import standby
+    if standby():
+        # Do not consume new state changes while the host script stops polling.
+        callback = getattr(event, 'callback_query', None)
+        message = getattr(event, 'message', None)
+        if callback:
+            await callback.answer('Выполняется перенос. Попробуй чуть позже.', show_alert=True)
+        elif message and message.chat.type == 'private':
+            await message.answer('Выполняется перенос. Попробуй чуть позже.')
+        return
+    return await handler(event, data)
+
+
 async def touch_middleware(handler, event, data):
     """Запомнить время последнего действия человека в боте (для рассылок и инцидентов)."""
     user = data.get("event_from_user")
@@ -42,7 +56,7 @@ async def main():
     from .controller_migration import standby
     if standby():
         log.info('Controller standby: polling, notifications and automatic maintenance are disabled')
-        await sub_server.start()
+        await sub_server.start(standby=True)
         await asyncio.Event().wait()
         return
     st = await asyncio.to_thread(detect.refresh)  # бот стартует и на пустом сервере
@@ -59,6 +73,7 @@ async def main():
     log.info("Протоколы: %s", {p: (detect.get(p) or {}).get("state") for p in ("awg", "xray", "hy2")})
     bot = Bot(BOT_TOKEN, session=create_bot_session(), default=DefaultBotProperties(parse_mode="HTML"))
     dp = Dispatcher()
+    dp.update.outer_middleware(migration_guard)
     from .job_progress import navigation_middleware
     dp.callback_query.outer_middleware(navigation_middleware)
     dp.update.outer_middleware(touch_middleware)

@@ -172,6 +172,9 @@ def user_by_token(token: str):
 
 
 async def sub_handler(request: web.Request) -> web.Response:
+    from .controller_migration import standby
+    if standby():
+        return web.Response(status=503, text='Controller migration in progress', headers={'Retry-After': '30'})
     if not rate_ok(client_ip(request)):
         return web.Response(status=429, text="Too Many Requests")
     u = await asyncio.to_thread(user_by_token, request.match_info["token"])
@@ -283,7 +286,7 @@ def reload_tls() -> bool:
     return False
 
 
-async def start() -> None:
+async def start(*, standby=False) -> None:
     global _ssl_ctx
     runner = web.AppRunner(internal_app(), access_log=None)
     await runner.setup()
@@ -298,7 +301,7 @@ async def start() -> None:
     runner = web.AppRunner(public_app(), access_log=None)
     await runner.setup()
     try:
-        await web.TCPSite(runner, SUB_LISTEN, SUB_PORT, ssl_context=_ssl_ctx).start()
+        await web.TCPSite(runner, '127.0.0.1' if standby else SUB_LISTEN, SUB_PORT, ssl_context=_ssl_ctx).start()
         _runners.append(runner)
         log.info("Подписки: %s://%s:%s/sub/<token>", scheme(), SUB_HOST, SUB_PORT)
     except OSError as e:
