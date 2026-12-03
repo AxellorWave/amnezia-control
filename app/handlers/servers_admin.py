@@ -1,8 +1,6 @@
 """Private administrator SSH onboarding. Installation follows inventory separately."""
 import asyncio
 import functools
-import io
-import ipaddress
 import json
 import hashlib
 import os
@@ -10,42 +8,26 @@ import time
 import uuid
 from datetime import datetime, timezone
 
-from aiogram import Bot, F, Router
+from aiogram import F, Router
 from aiogram.fsm.context import FSMContext
-from aiogram.fsm.state import State, StatesGroup
 
 from ..access import is_admin
 from .. import detect
 from ..config import DB_PATH
 from ..jobs import JobStore
 from ..job_progress import watch
-from ..server_inventory import (approval_details, approve_inventory, configured_vault,
-                                enqueue_inventory, register_target)
-from ..ssh import SSHUnavailable, Target
+from ..server_inventory import approval_details, approve_inventory, configured_vault
+from ..ssh import SSHUnavailable
 from ..ui import btn, em, esc, kb, kv, show, fmt_bytes
 from ..vault import SecretUnavailable
-from ..node_setup import enqueue_setup, preview_details, approve_setup, SetupError
+from ..node_setup import preview_details, approve_setup, SetupError
 from ..node_agent_setup import enqueue_agent, revoke_agent, migrate as migrate_agent
-from ..link_setup import enqueue_links, approve_links, preview_details as links_preview
+from ..link_setup import approve_links, preview_details as links_preview
 from ..bot_egress import enqueue_egress, approve_egress, preview_details as egress_preview
 from ..link_checks import enqueue_check, migrate as migrate_checks
 
 
 router = Router()
-MAX_KEY_SIZE = 64 * 1024
-
-
-class AddServer(StatesGroup):
-    address = State()
-    port = State()
-    username = State()
-    mode = State()
-    authentication = State()
-    password = State()
-    key = State()
-    passphrase = State()
-    sudo_choice = State()
-    sudo_password = State()
 
 
 def private_admin(handler):
@@ -107,7 +89,6 @@ def servers_view():
             rows.append([btn("Германия · состояние и настройки", f"srv:node:{node['id']}", icon="server")])
         if not nodes:
             text += "<h3>🇩🇪 Германия · зарубежный выход</h3><p>Сервер ещё не добавлен.</p>"
-        rows.append([btn("Добавить зарубежный сервер", "srv:add", icon="add")])
         rows.append([btn("История настройки", "srv:history", icon="history")])
         rows.append([btn("Админка", "adm", icon="back")])
         return text, kb(*rows)
@@ -577,184 +558,6 @@ async def cb_servers(cb, state: FSMContext):
     await cb.answer()
 
 
-@router.callback_query(F.data == "srv:add")
-@private_admin
-async def cb_add(cb, state: FSMContext):
-    await _discard(state)
-    try:
-        await asyncio.to_thread(configured_vault)
-    except SecretUnavailable:
-        await cb.answer()
-        return await show(cb, "<p>Сначала настрой защищённое хранилище SSH на российском VPS. "
-                         "Инструкция: docs/server-onboarding.md.</p>", kb([btn("Серверы", "srv", icon="back")]))
-    await state.update_data(node_id=str(uuid.uuid4()), request_id=str(uuid.uuid4()))
-    await state.set_state(AddServer.address)
-    await show(cb, "<h3>Добавить зарубежный сервер</h3><p>Пришли публичный IPv4 сервера.</p>",
-               kb([btn("Отмена", "srv:cancel", icon="no")]))
-    await cb.answer()
-
-
-@router.callback_query(F.data.in_({"srv:password", "srv:key", "srv:no-passphrase", "srv:sudo", "srv:no-sudo"}))
-@private_admin
-async def cb_auth(cb, state: FSMContext):
-    current = await state.get_state()
-    if cb.data == "srv:no-passphrase":
-        if current != AddServer.passphrase.state:
-            return await cb.answer("Этот шаг уже устарел", show_alert=True)
-        return await _after_credentials(cb, state)
-    if cb.data in ("srv:sudo", "srv:no-sudo"):
-        if current != AddServer.sudo_choice.state:
-            return await cb.answer("Этот шаг уже устарел", show_alert=True)
-        if cb.data == "srv:no-sudo":
-            return await _queue(cb, state)
-        await state.set_state(AddServer.sudo_password)
-        await show(cb, "<p>Пришли отдельный пароль sudo. Он передаётся только в stdin фиксированной команды проверки.</p>",
-                   kb([btn("Отмена", "srv:cancel", icon="no")]))
-        return await cb.answer()
-    if current != AddServer.authentication.state:
-        return await cb.answer("Этот шаг уже устарел", show_alert=True)
-    password = cb.data == "srv:password"
-    await state.set_state(AddServer.password if password else AddServer.key)
-    await show(cb, "<p>Пришли пароль.</p>" if password else "<p>Прикрепи приватный SSH-ключ файлом до 64 КиБ.</p>",
-               kb([btn("Отмена", "srv:cancel", icon="no")]))
-    await cb.answer()
-
-
-async def _queue(target, state):
-    data = await state.get_data()
-    try:
-        def enqueue(store):
-            if data.get("operation", "inventory") == "inventory":
-                return enqueue_inventory(store, data["node_id"], data["credential_ref"], request_id=data["request_id"])
-            return enqueue_setup(store, data["node_id"], data["credential_ref"], request_id=data["request_id"],
-                                 adopt=data["operation"] == "adopt")
-        job_id = await asyncio.to_thread(_store_action, enqueue)
-    except Exception:
-        return await show(target, "<p>Не удалось создать задачу. Отмени мастер и начни заново.</p>",
-                          kb([btn("Отмена", "srv:cancel", icon="no")]))
-    await state.clear()  # The worker now owns cleanup of the credential reference.
-    await show(target, *(await asyncio.to_thread(job_view, job_id)))
-    if hasattr(target, "data"):
-        await target.answer()
-
-
-async def _after_credentials(target, state):
-    data = await state.get_data()
-    if data.get("username") == "root":
-        return await _queue(target, state)
-    await state.set_state(AddServer.sudo_choice)
-    await show(target, "<p>Для этого пользователя нужен отдельный пароль sudo?</p>",
-               kb([btn("Указать пароль sudo", "srv:sudo", icon="key")],
-                  [btn("Проверить без пароля", "srv:no-sudo", icon="lock")],
-                  [btn("Отмена", "srv:cancel", icon="no")]))
-    if hasattr(target, "data"):
-        await target.answer()
-
-
-class _KeyBuffer(io.BytesIO):
-    def write(self, data):
-        if self.tell() + len(data) > MAX_KEY_SIZE:
-            raise ValueError("key file too large")
-        return super().write(data)
-
-
-async def _delete_message(message):
-    try:
-        await message.delete()
-    except Exception:
-        pass  # Telegram deletion is best-effort and does not guarantee erasure.
-
-
-@router.message(AddServer.address)
-@router.message(AddServer.port)
-@router.message(AddServer.username)
-@router.message(AddServer.mode)
-@router.message(AddServer.password)
-@router.message(AddServer.key)
-@router.message(AddServer.passphrase)
-@router.message(AddServer.authentication)
-@router.message(AddServer.sudo_choice)
-@router.message(AddServer.sudo_password)
-async def server_input(message, state: FSMContext, bot: Bot):
-    if not _message_allowed(message):
-        return await state.clear()
-    current = await state.get_state()
-    data = await state.get_data()
-    text = message.text
-    if text in ("/cancel", "/start", "/menu", "/admin"):
-        await _discard(state)
-        return await show(message, *(await asyncio.to_thread(servers_view)))
-    try:
-        if current == AddServer.address.state:
-            address = ipaddress.ip_address((text or "").strip())
-            if address.version != 4 or not address.is_global or address.is_multicast:
-                raise ValueError()
-            await state.update_data(address=str(address))
-            await state.set_state(AddServer.port)
-            return await show(message, "<p>Пришли SSH-порт, обычно 22.</p>")
-        if current == AddServer.port.state:
-            port = int(text or "")
-            if not 1 <= port <= 65535:
-                raise ValueError()
-            await state.update_data(port=port)
-            await state.set_state(AddServer.username)
-            return await show(message, "<p>Пришли имя SSH-пользователя, например root. Это отдельное поле от IP.</p>")
-        if current == AddServer.username.state:
-            target = Target(data["address"], data["port"], (text or "").strip())
-            node_id = await asyncio.to_thread(_store_action, lambda store: register_target(store, data["node_id"], target))
-            await state.update_data(node_id=node_id, username=target.username)
-            await state.set_state(AddServer.mode)
-            return await show(message, "<p>Выбери действие. Сначала будут проверены fingerprint и состояние сервера; "
-                              "перед изменениями появится конкретный план.</p>",
-                              kb([btn("Настроить новый", "srv:mode:bootstrap", icon="install")],
-                                 [btn("Подключить существующий", "srv:mode:adopt", icon="server")],
-                                 [btn("Только проверить", "srv:mode:inventory", icon="status")],
-                                 [btn("Отмена", "srv:cancel", icon="no")]))
-        if current == AddServer.mode.state:
-            return await show(message, "<p>Выбери действие кнопкой.</p>")
-        if current == AddServer.authentication.state:
-            return await show(message, "<p>Выбери пароль или файл ключа кнопкой.</p>")
-        if current == AddServer.sudo_choice.state:
-            return await show(message, "<p>Выбери способ проверки sudo кнопкой.</p>")
-        await _delete_message(message)
-        vault = await asyncio.to_thread(configured_vault)
-        if current == AddServer.password.state:
-            if not text or len(text) > 4096:
-                raise ValueError()
-            reference = await asyncio.to_thread(vault.put, data["node_id"], "ssh_bootstrap", {"password": text})
-            await state.update_data(credential_ref=reference)
-            return await _after_credentials(message, state)
-        if current == AddServer.key.state:
-            document = message.document
-            if not document or (document.file_size and document.file_size > MAX_KEY_SIZE):
-                raise ValueError()
-            stream = _KeyBuffer()
-            await bot.download(document, destination=stream)
-            private_key = stream.getvalue().decode("utf-8")
-            reference = await asyncio.to_thread(vault.put, data["node_id"], "ssh_bootstrap", {"private_key": private_key})
-            await state.update_data(credential_ref=reference)
-            await state.set_state(AddServer.passphrase)
-            return await show(message, "<p>Пришли passphrase ключа или нажми «Без passphrase».</p>",
-                              kb([btn("Без passphrase", "srv:no-passphrase", icon="key")],
-                                 [btn("Отмена", "srv:cancel", icon="no")]))
-        if current in (AddServer.passphrase.state, AddServer.sudo_password.state):
-            if not text or len(text) > 4096:
-                raise ValueError()
-            credentials = await asyncio.to_thread(vault.get, data["credential_ref"],
-                                                  node_id=data["node_id"], purpose="ssh_bootstrap")
-            credentials["sudo_password" if current == AddServer.sudo_password.state else "passphrase"] = text
-            reference = await asyncio.to_thread(vault.put, data["node_id"], "ssh_bootstrap", credentials)
-            old_reference = data["credential_ref"]
-            await state.update_data(credential_ref=reference)
-            await asyncio.to_thread(vault.delete, old_reference)
-            if current == AddServer.sudo_password.state:
-                return await _queue(message, state)
-            return await _after_credentials(message, state)
-    except Exception:
-        await show(message, "<p>Не удалось принять данные. Проверь формат, размер файла и доступность хранилища. "
-                   "Секрет повторно в ответе не показывается.</p>", kb([btn("Отмена", "srv:cancel", icon="no")]))
-
-
 @router.callback_query(F.data.startswith("srv:job:"))
 @private_admin
 async def cb_job(cb):
@@ -787,25 +590,6 @@ async def cb_cancel_job(cb):
         await show(cb, *(await asyncio.to_thread(job_view, job_id)))
     except ValueError:
         return await cb.answer("Операция уже запущена или завершена", show_alert=True)
-    await cb.answer()
-
-
-@router.callback_query(F.data.startswith("srv:mode:"))
-@private_admin
-async def cb_mode(cb, state: FSMContext):
-    operation = cb.data[9:]
-    if await state.get_state() != AddServer.mode.state or operation not in ("inventory", "bootstrap", "adopt"):
-        return await cb.answer("Этот шаг уже устарел", show_alert=True)
-    await state.update_data(operation=operation)
-    await state.set_state(AddServer.authentication)
-    data = await state.get_data()
-    await show(cb, "<p>Выбери способ SSH-доступа.</p>"
-               "<p>Личный диалог с ботом не имеет сквозного шифрования. Попробую удалить сообщение "
-               "с секретом, но это не гарантирует удаления всех копий. Для ввода непосредственно "
-               "на VPS используй инструкцию docs/server-onboarding.md.</p>"
-               f"<p>ID сервера: <code>{esc(data['node_id'])}</code>.</p>",
-               kb([btn("Пароль", "srv:password", icon="key"), btn("Файл ключа", "srv:key", icon="file")],
-                  [btn("Отмена", "srv:cancel", icon="no")]))
     await cb.answer()
 
 
