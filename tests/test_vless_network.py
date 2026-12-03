@@ -147,6 +147,18 @@ with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as s:
         for name in (ru, client):
             verify(name, endpoints['link_a'], endpoints['exit'])
             verify(name, public[de], public[ru])
+        # A network-manager cleanup must not require Telegram to restore policy.
+        repair = "import sys;sys.path.insert(0,'/tmp');from helper import Node;print(Node().reconcile_routing())"
+        for priority in ('1050', '1051'):
+            docker('exec', ru, 'ip', 'rule', 'del', 'priority', priority)
+        assert docker('exec', client, 'python3', '-c', request, endpoints['link_a'], check=False).returncode != 0
+        assert docker('exec', ru, 'python3', '-c', repair).strip() == 'repaired'
+        verify(client, endpoints['link_a'], endpoints['exit'])
+        docker('exec', ru, 'ip', 'route', 'del', 'default', 'dev', 'ac-vless-a', 'metric', '10', 'table', '44050')
+        docker('exec', ru, 'ip', 'route', 'del', 'unreachable', 'default', 'metric', '32760', 'table', '44050')
+        assert docker('exec', ru, 'python3', '-c', repair).strip() == 'repaired'
+        assert docker('exec', ru, 'python3', '-c', repair).strip() == 'healthy'
+        verify(ru, endpoints['link_a'], endpoints['exit'])
         docker('exec', ru, 'ip', 'route', 'replace', 'default', 'dev', 'ac-vless-b', 'src', '10.253.240.5', 'metric', '10', 'table', '44050')
         verify(client, endpoints['link_a'], endpoints['exit'])
         # Even a more specific public route cannot bypass the foreign guard.

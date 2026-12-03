@@ -199,6 +199,56 @@ def test_user_policy_rejects_nonpublic_ipv6_and_shell_text():
             validate_user_policy(dict(base, foreign=[value]))
 
 
+def test_networkd_keeps_external_policy_without_overwriting_other_configuration(node):
+    from app.remote_node import NETWORKD_ROUTING
+    executor, runner = node
+    assert executor._preserve_networkd_routing() is False
+    unit = executor.prefix / 'usr/lib/systemd/system/systemd-networkd.service'
+    unit.parent.mkdir(parents=True)
+    unit.touch()
+    assert executor._preserve_networkd_routing() is True
+    dropin = executor.path('/etc/systemd/networkd.conf.d/70-amnezia-routing.conf')
+    assert dropin.read_text() == NETWORKD_ROUTING
+    stamp = dropin.stat().st_mtime_ns
+    assert executor._preserve_networkd_routing() is False
+    assert dropin.stat().st_mtime_ns == stamp
+    dropin.write_text('[Network]\nManageForeignRoutes=yes\n')
+    with pytest.raises(NodeError, match='foreign_networkd_configuration'):
+        executor._preserve_networkd_routing()
+    assert 'yes' in dropin.read_text()
+    assert not runner.calls
+
+
+def test_routing_watchdog_serializes_repairs_and_skips_healthy_state(node):
+    executor, runner = node
+    executor.state.mkdir(parents=True)
+    repaired = []
+    intact = [False, True]
+    executor.routing_intact = lambda: intact.pop(0)
+    executor.restore_egress = lambda mode, activate: repaired.append((mode, activate, runner.lock_fd is not None))
+    assert executor.reconcile_routing() == 'repaired'
+    assert repaired == [('local', True, True)]
+    assert runner.lock_fd is None
+    executor.routing_intact = lambda: True
+    assert executor.reconcile_routing() == 'healthy'
+    with (executor.state / 'operation.lock').open('rb') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        assert executor.reconcile_routing() == 'busy'
+    assert len(repaired) == 1
+
+
+def test_routing_watchdog_unit_is_owned_and_does_not_depend_on_bot(node):
+    executor, runner = node
+    executor._install_routing_watchdog()
+    unit = executor.path('/etc/systemd/system/amnezia-control-routing-watchdog.service')
+    body = unit.read_text()
+    assert '--routing-watch' in body and 'User=root' in body
+    assert 'Telegram' in body and 'amnezia-bot' not in body
+    unit.write_text('a service owned by another administrator')
+    with pytest.raises(NodeError, match='foreign_routing_watchdog'):
+        executor._install_routing_watchdog()
+
+
 def test_failed_user_policy_restores_previous_version(node):
     executor, runner = node
     old = {"foreign": ["8.8.8.8/32"], "direct": [], "mode": "selected_foreign", "ipv6": "blocked"}

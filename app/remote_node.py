@@ -36,6 +36,8 @@ VLESS_IMAGE = "ghcr.io/sagernet/sing-box@sha256:c1e01e2d32bfae60218f9678e7367ed7
 VLESS_MARK = 44061
 VLESS_PORT = 443
 VLESS_HEALTH_PORT = 19090
+NETWORKD_ROUTING = ("# managed amnezia-control routing\n[Network]\n"
+                    "ManageForeignRoutingPolicyRules=no\nManageForeignRoutes=no\n")
 RESOURCE_CAPABILITY = "resources-v1"
 BOT_MARK = 44050
 USER_MARK = 44051
@@ -944,11 +946,30 @@ class Node:
         self.runner.run(["iptables-restore", "--wait", "5", "--noflush"], data=("\n".join(lines) + "\nCOMMIT\n").encode())
 
     def _egress_baseline(self, mode):
+        self._preserve_networkd_routing()
         if mode == "local":
             self._iptables_rule("filter", "OUTPUT", ["-m", "mark", "--mark", str(BOT_MARK), "-m", "comment", "--comment", "amnezia-control-egress-fallback", "-j", "DROP"])
         else:
             for name in ("ac-link-a", "ac-link-b"):
                 self._iptables_rule("filter", "FORWARD", ["-i", name, "-m", "comment", "--comment", "amnezia-control-egress-fallback", "-j", "DROP"])
+
+    def _preserve_networkd_routing(self):
+        # networkd otherwise removes externally installed rules/routes on restart,
+        # including after unattended OS upgrades. Its public addressing stays in
+        # its existing .network files; only foreign cleanup is disabled here.
+        unit = self.prefix / 'usr/lib/systemd/system/systemd-networkd.service'
+        if not unit.exists():
+            return False
+        target = self.path('/etc/systemd/networkd.conf.d/70-amnezia-routing.conf')
+        if target.exists() and not target.read_text().startswith('# managed amnezia-control routing\n'):
+            raise NodeError('foreign_networkd_configuration')
+        if target.exists() and target.read_text() == NETWORKD_ROUTING:
+            return False
+        target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+        write_private(target, NETWORKD_ROUTING.encode(), 0o644)
+        # The next daemon restart reads this before foreign cleanup. Never restart
+        # the machine's network manager from inside a route transaction.
+        return True
 
     def _egress_context(self, node_id, payload, *, validate_public=True):
         if set(payload) != {"exit", "link_a", "link_b", "active"} or payload["active"] not in ("link_a", "link_b"):
@@ -1103,7 +1124,71 @@ class Node:
             write_private(target, unit.encode(), 0o644)
         self.runner.run(["systemctl", "daemon-reload"])
         self.runner.run(["systemctl", "enable", "amnezia-control-egress-guard.service", "amnezia-control-egress-routes.service"])
+        if node_id == 'local':
+            self._install_routing_watchdog()
         return {"node_id": node_id, "state": "configured_unverified", "mark": BOT_MARK}
+
+    def _install_routing_watchdog(self):
+        unit = self.path('/etc/systemd/system/amnezia-control-routing-watchdog.service')
+        if unit.exists() and not unit.read_text().startswith('# managed amnezia-control routing watchdog\n'):
+            raise NodeError('foreign_routing_watchdog')
+        source = self.source if self.source is not None else Path(__file__).read_bytes()
+        body = ('# managed amnezia-control routing watchdog\n# source ' + digest(source) + '\n'
+                '[Unit]\nDescription=Restore owned VPN routing independently of Telegram\n'
+                'After=docker.service amnezia-control-egress-routes.service\nWants=docker.service\n'
+                '[Service]\nType=simple\nUser=root\nExecStart=/usr/bin/python3 ' + HELPER + ' --routing-watch\n'
+                'Restart=always\nRestartSec=3\nNoNewPrivileges=yes\nProtectHome=yes\nPrivateTmp=yes\n'
+                '[Install]\nWantedBy=multi-user.target\n')
+        changed = not unit.exists() or unit.read_text() != body
+        if changed:
+            write_private(unit, body.encode(), 0o644)
+            self.runner.run(['systemctl', 'daemon-reload'])
+        self.runner.run(['systemctl', 'enable', '--now', 'amnezia-control-routing-watchdog.service'])
+        if changed:
+            self.runner.run(['systemctl', 'restart', 'amnezia-control-routing-watchdog.service'])
+
+    def routing_intact(self):
+        configuration = json.loads(self.path(STATE + '/bot-egress.json').read_text())
+        if configuration.get('node_id') != 'local':
+            raise NodeError('node_identity_mismatch')
+        required = {1050: BOT_MARK}
+        user = self.path(STATE + '/user-policy.json').exists()
+        if user:
+            required[1051] = USER_MARK
+        rules = json.loads(self.runner.run(['ip', '-j', 'rule', 'show']))
+        for priority, mark in required.items():
+            found = [row for row in rules if row.get('priority') == priority]
+            if not any(str(row.get('table')) == str(BOT_MARK) and int(str(row.get('fwmark', '0')), 0) == mark for row in found):
+                return False
+        _, links, _ = self._egress_context('local', configuration['policy'])
+        raw_routes = self.runner.run(['ip', '-j', 'route', 'show', 'table', str(BOT_MARK)], optional=True)
+        routes = json.loads(raw_routes or '[]')
+        expected = links[configuration['policy']['active']]
+        if not any(row.get('dst') == 'default' and row.get('dev') == expected['name'] and row.get('metric') == 10 for row in routes):
+            return False
+        if not any(row.get('type') == 'unreachable' and row.get('dst') == 'default' for row in routes):
+            return False
+        if user and (not self._nft_owned('ac_user_routes') or self._nft_owned('ac_user_emergency')):
+            return False
+        return True
+
+    def reconcile_routing(self):
+        fd = os.open(self.state / 'operation.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return 'busy'
+            self.runner.lock_fd = fd
+            if self.routing_intact():
+                return 'healthy'
+            self.restore_egress('local', activate=True)
+            if not self.routing_intact():
+                raise NodeError('routing_repair_incomplete')
+            return 'repaired'
+        finally:
+            self.runner.lock_fd = None
+            os.close(fd)
 
     def restore_egress(self, mode, *, activate):
         self._egress_baseline(mode)
@@ -1466,7 +1551,21 @@ def main():
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--agent"]:
+    if sys.argv[1:] == ['--routing-watch']:
+        if os.geteuid() != 0:
+            raise SystemExit('root required')
+        node = Node()
+        previous = None
+        while True:
+            try:
+                state = node.reconcile_routing()
+            except Exception:
+                state = 'repair_failed'
+            if state == 'repaired' or state != previous:
+                print(json.dumps({'routing': state}), flush=True)
+            previous = state
+            time.sleep(5)
+    elif sys.argv[1:] == ["--agent"]:
         agent_loop()
     elif len(sys.argv) == 3 and sys.argv[1] == "--vless-health":
         vless_health_server(sys.argv[2])

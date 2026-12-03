@@ -20,6 +20,7 @@ import tarfile
 import tempfile
 import time
 import zlib
+import threading
 from datetime import datetime
 from contextlib import contextmanager
 
@@ -43,6 +44,7 @@ MAX_MEMBERS = 5000
 MAX_TOTAL = 300 * 1024 * 1024
 MAX_MANIFEST = 2 * 1024 * 1024
 MAX_STREAM_BYTES = MAX_TOTAL + MAX_MEMBERS * 2048 + MAX_MANIFEST
+_pending_lock = threading.RLock()
 # переменные окружения бота для полной копии (если .env внутри контейнера не виден)
 ENV_KEYS = ("BOT_TOKEN", "ADMIN_IDS", "VPN_HOST", "SERVER_NAME", "CONTAINER", "CONF_DIR", "IFACE",
             "WG_BIN", "WG_QUICK_BIN", "DNS1", "DNS2", "MTU", "KEEPALIVE", "MAX_DEVICES",
@@ -752,17 +754,43 @@ def restore_full(d: str, progress, manifest: dict) -> list[str]:
 
 def _write_pending(data: dict) -> None:
     from .remote_node import write_private
-    write_private(PENDING, json.dumps(data).encode())
+    with _pending_lock:
+        write_private(PENDING, json.dumps(data).encode())
 
 
 def _clear_pending() -> None:
-    try:
-        os.remove(PENDING)
-    except OSError:
-        pass
+    with _pending_lock:
+        try:
+            os.remove(PENDING)
+        except OSError:
+            pass
 
 
-async def resume_pending(bot) -> None:
+def pending_summary():
+    with _pending_lock:
+        raw = _read(PENDING)
+        if raw is None:
+            return None
+        if len(raw) > 65536:
+            raise BackupError('Журнал восстановления повреждён')
+        value = json.loads(raw)
+        return {'confirmation': sha256(raw)[:16], 'protocols': [pid for pid in value.get('protocols', []) if pid in PROTOCOLS],
+                'done': [pid for pid in value.get('done', []) if pid in PROTOCOLS], 'paused': bool(value.get('paused'))}
+
+
+def close_pending(confirmation):
+    from .remote_node import write_private
+    import uuid
+    with _pending_lock:
+        state = pending_summary()
+        if not state or state['confirmation'] != confirmation:
+            raise BackupError('Состояние восстановления изменилось')
+        audit = os.path.join(RESTORE_DIR, 'closed-journal-' + str(uuid.uuid4()) + '.json')
+        write_private(audit, _read(PENDING))
+        _clear_pending()
+
+
+async def resume_pending(bot, *, retry=False) -> None:
     """После перезапуска: продолжить прерванное полное восстановление."""
     if not os.path.exists(PENDING):
         return
@@ -785,8 +813,19 @@ async def resume_pending(bot) -> None:
     done = list(p.get("done", []))
     for pid in left:
         if detect.installed(pid):
+            from .restore_validation import installed_identity_matches
+            if await asyncio.to_thread(installed_identity_matches, pid, d, manifest):
+                results.append(f"{em('ok')} {TITLES[pid]}: уже восстановлен, идентичность проверена")
+                done.append(pid)
+                p['done'] = done
+                _write_pending(p)
+                continue
             failed = True
-            results.append(f"{em('warn')} {TITLES[pid]}: найден частично установленный протокол; требуется проверка перед продолжением")
+            results.append(f"{em('warn')} {TITLES[pid]}: установлен, но совпадение с копией не подтверждено. Текущая конфигурация сохранена; открой журнал в разделе восстановления")
+            continue
+        if p.get('paused') and not retry:
+            failed = True
+            results.append(f"{em('warn')} {TITLES[pid]}: восстановление ожидает проверки администратора")
             continue
         meta = dict((manifest.get("protocols") or {}).get(pid) or {})
         meta["links"] = manifest.get("links") or {}
@@ -804,10 +843,23 @@ async def resume_pending(bot) -> None:
             results.append(f"{em('error')} {TITLES[pid]}: восстановление не подтверждено; журнал сохранён")
     if not failed:
         _clear_pending()
+    else:
+        p['paused'] = True
+        _write_pending(p)
+    conditions = {pid: {'installed': detect.installed(pid), 'running': detect.running(pid)}
+                  for pid in left if pid not in done}
+    signature = sha256(json.dumps({'confirmation': p.get('confirmation'), 'done': done, 'conditions': conditions}, sort_keys=True).encode())
+    if not isinstance(p.get('notified'), dict):
+        p['notified'] = {}
     for admin in ADMIN_IDS:
-        await notify(bot, admin, f"<h3>{em('restore_backup')} Восстановление продолжено после "
-                                 f"перезапуска</h3><p>" + ("<br>".join(results) or "Нечего делать.")
-                     + "</p>")
+        if failed and p.get('notified', {}).get(str(admin)) == signature:
+            continue
+        title = 'Восстановление ожидает проверки' if failed else 'Восстановление проверено'
+        sent = await notify(bot, admin, f"<h3>{em('restore_backup')} {title}</h3><p>" +
+                            ('<br>'.join(results) or 'Все этапы уже выполнены.') + '</p>')
+        if failed and sent:
+            p.setdefault('notified', {})[str(admin)] = signature
+            _write_pending(p)
 
 
 # ==================================================================== сверка ===

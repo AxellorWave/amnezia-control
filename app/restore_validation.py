@@ -383,6 +383,51 @@ def inspect_restore(directory, *, kind=None):
         _fail()
 
 
+def installed_identity_matches(protocol, directory, manifest):
+    """Recognize a completed Hysteria restore without replacing live services.
+
+    Other protocols remain paused until their own installed-state adoption check
+    is available. Being present is never enough to call a restore successful.
+    """
+    if protocol != 'hy2':
+        return False
+    try:
+        from . import detect, docker_util
+        from .protocols import hysteria
+        if not detect.running('hy2'):
+            return False
+        container = docker_util.inspect(hysteria.CONTAINER)
+        if (not container or not container.get('State', {}).get('Running')
+                or container.get('Config', {}).get('Labels', {}).get('vpnbot.proto') != 'hy2'
+                or container.get('HostConfig', {}).get('NetworkMode') != 'host'
+                or container.get('Config', {}).get('Cmd') != ['server', '-c', hysteria.MOUNT + '/config.json']):
+            return False
+        mounts = container.get('Mounts', [])
+        if not any(item.get('Source') == hysteria.host_path('hy2') and item.get('Destination') == hysteria.MOUNT
+                   and item.get('RW') is False for item in mounts):
+            return False
+        archived = validated_settings('hy2', read_file(directory, 'hy2/settings.json'))
+        live, metadata = backup.COLLECTORS['hy2']()
+        current = validated_settings('hy2', live['settings.json'])
+        if any(archived.get(key) != current.get(key) for key in ('port', 'domain', 'self_signed', 'sni', 'obfs', 'obfs_password')):
+            return False
+        expected = hysteria.build_config(current)
+        actual = _json(live['files/config.json'])
+        if any(actual.get(key) != expected.get(key) for key in ('listen', 'auth', 'tls', 'obfs')):
+            return False
+        cert, key = (('files/cert.pem', 'files/key.pem') if current['self_signed'] else
+                     (f"certs/live/{current['domain']}/fullchain.pem", f"certs/live/{current['domain']}/privkey.pem"))
+        pin = _certificate_files(live, metadata.get('links', {}), cert, key)
+        if current['self_signed'] and (pin != archived.get('pin_sha256') or pin != current.get('pin_sha256')):
+            return False
+        if not current['self_signed'] and not any(item.get('Source') == hysteria.host_path('certs')
+                and item.get('Destination') == hysteria.CERTS_MOUNT and item.get('RW') is False for item in mounts):
+            return False
+        return True
+    except Exception:
+        return False  # Do not log parsing errors which may include secret input.
+
+
 def apply_legacy_data(prepared, destination):
     """Atomically replace legacy business data, retaining this controller's nodes.
 
