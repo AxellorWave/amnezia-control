@@ -105,6 +105,64 @@ def derive_container_public_key(runner, container, private):
     return runner.run(["docker", "exec", "-i", container, "awg", "pubkey"], data=(private + "\n").encode()).strip()
 
 
+LINK_ROLES = ("link_a", "link_b")
+LINK_CHECK_INTERVAL = 10
+LINK_EVENT_KINDS = ("link_unavailable", "link_recovered", "link_switched", "link_switch_failed",
+                    "all_links_unavailable", "link_path_recovered")
+LINK_EVENTS_KEPT = 100
+
+
+class LinkHealth:
+    """Deterministic path decisions from consecutive check results.
+
+    The active path switches after `failure_threshold` consecutive failures only
+    when the reserve passed its recent checks; there is no automatic fail-back.
+    """
+
+    def __init__(self, active, state=None):
+        state = state or {}
+        self.active = active
+        self.failures = {role: int(state.get("failures", {}).get(role, 0)) for role in LINK_ROLES}
+        self.successes = {role: int(state.get("successes", {}).get(role, 0)) for role in LINK_ROLES}
+        self.down = {role: bool(state.get("down", {}).get(role, False)) for role in LINK_ROLES}
+        self.last_switch = state.get("last_switch")
+        self.unavailable = bool(state.get("unavailable", False))
+
+    def state(self):
+        return {"failures": self.failures, "successes": self.successes, "down": self.down,
+                "last_switch": self.last_switch, "unavailable": self.unavailable}
+
+    def observe(self, results, now, *, failure_threshold=3, recovery_threshold=2, cooldown=60):
+        if self.active not in LINK_ROLES or set(results) != set(LINK_ROLES):
+            raise ValueError("both declared paths are required")
+        events = []
+        for role in LINK_ROLES:
+            if results[role] is True:
+                self.failures[role] = 0
+                self.successes[role] = min(recovery_threshold, self.successes[role] + 1)
+                if self.down[role] and self.successes[role] >= recovery_threshold:
+                    self.down[role] = False
+                    events.append({"kind": "link_recovered", "role": role})
+            else:
+                self.successes[role] = 0
+                self.failures[role] = min(failure_threshold, self.failures[role] + 1)
+                if not self.down[role] and self.failures[role] >= failure_threshold:
+                    self.down[role] = True
+                    events.append({"kind": "link_unavailable", "role": role})
+        reserve = next(role for role in LINK_ROLES if role != self.active)
+        cooled = self.last_switch is None or now - self.last_switch >= cooldown
+        if (self.failures[self.active] >= failure_threshold and results[reserve] is True
+                and self.successes[reserve] >= recovery_threshold and cooled):
+            previous = self.active
+            self.active, self.last_switch = reserve, now
+            events.append({"kind": "link_switched", "previous": previous, "active": reserve})
+        unavailable = all(self.down[role] for role in LINK_ROLES)
+        if unavailable != self.unavailable:
+            self.unavailable = unavailable
+            events.append({"kind": "all_links_unavailable" if unavailable else "link_path_recovered", "active": self.active})
+        return events
+
+
 class NodeError(RuntimeError):
     pass
 
@@ -641,6 +699,9 @@ class Node:
         write_private(candidate, rule, 0o440)
         self.runner.run(["visudo", "-cf", str(candidate)])
         write_private(sudoers, rule, 0o440)
+        if node_id == "local" and self.path("/etc/systemd/system/amnezia-control-routing-watchdog.service").exists():
+            # The watchdog runs the helper file: restart it on the new code.
+            self._install_routing_watchdog()
         return {"version": VERSION, "node_id": node_id, "service_user": SERVICE_USER,
                 "helper_hash": digest(source), "packages_installed": missing}
 
@@ -1230,7 +1291,9 @@ class Node:
             return False
         return True
 
-    def reconcile_routing(self):
+    def reconcile_routing(self, *, check_links=False, now=None):
+        # Probes take seconds; run them before taking the operation lock.
+        results = self.probe_links() if check_links else None
         fd = os.open(self.state / 'operation.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         try:
             try:
@@ -1238,6 +1301,11 @@ class Node:
             except BlockingIOError:
                 return 'busy'
             self.runner.lock_fd = fd
+            if results is not None:
+                try:
+                    self.monitor_links(time.time() if now is None else now, results)
+                except Exception:
+                    pass  # Monitoring never blocks routing repair.
             if self.routing_intact():
                 return 'healthy'
             self.restore_egress('local', activate=True)
@@ -1247,6 +1315,82 @@ class Node:
         finally:
             self.runner.lock_fd = None
             os.close(fd)
+
+    def probe_links(self):
+        """Both service links checked in parallel; None when monitoring does not apply."""
+        egress = self.path(STATE + "/bot-egress.json")
+        if not egress.exists() or not self._vless_enabled():
+            return None
+        import concurrent.futures
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            checks = {role: pool.submit(self.probe_vless_link, role) for role in LINK_ROLES}
+            results = {}
+            for role, check in checks.items():
+                try:
+                    results[role] = check.result(timeout=15).get("healthy") is True
+                except Exception:
+                    results[role] = False
+        return results
+
+    def monitor_links(self, now, results):
+        """Record one round of link checks and fail over the active link; the lock is held.
+
+        Runs on the controller host without the bot or Telegram. Results and
+        events are kept in the node state so the bot can report them later.
+        """
+        egress = self.path(STATE + "/bot-egress.json")
+        if results is None or not egress.exists() or not self._vless_enabled():
+            return []
+        configuration = json.loads(egress.read_text())
+        if configuration.get("node_id") != "local":
+            return []
+        state_path = self.path(STATE + "/link-monitor.json")
+        saved = json.loads(state_path.read_text()) if state_path.exists() else {}
+        previous = configuration["policy"]["active"]
+        health = LinkHealth(previous, saved)
+        events = health.observe(results, now)
+        if health.active != previous:
+            try:
+                self._switch_link(health.active)
+            except Exception as error:
+                health.active, health.last_switch = previous, saved.get("last_switch")
+                events = [event for event in events if event["kind"] != "link_switched"]
+                events.append({"kind": "link_switch_failed", "active": previous,
+                               "error": str(error) if isinstance(error, NodeError) else type(error).__name__})
+        write_private(state_path, canonical(dict(health.state(), active=health.active, results=results, checked_at=now)))
+        if events:
+            self._record_link_events(events, now, configuration["policy"]["exit"])
+        return events
+
+    def _switch_link(self, role):
+        path = self.path(STATE + "/bot-egress.json")
+        old = path.read_bytes()
+        configuration = json.loads(old)
+        configuration["policy"]["active"] = role
+        write_private(path, canonical(configuration))
+        try:
+            self.restore_egress("local", activate=True)
+            if not self.routing_intact():
+                raise NodeError("routing_repair_incomplete")
+        except Exception:
+            write_private(path, old)
+            try:
+                self.restore_egress("local", activate=True)
+            except Exception:
+                pass  # The watchdog repairs the previous routing on its next pass.
+            raise
+
+    def _record_link_events(self, events, now, exit_address):
+        path = self.path(STATE + "/link-events.json")
+        try:
+            stored = json.loads(path.read_text()) if path.exists() else []
+        except ValueError:
+            stored = []
+        for event in events:
+            details = {key: value for key, value in event.items() if key != "kind"}
+            details["exit"] = exit_address  # EXIT never changes on a link switch.
+            stored.append({"id": str(uuid.uuid4()), "kind": event["kind"], "created_at": now, "details": details})
+        write_private(path, canonical(stored[-LINK_EVENTS_KEPT:]), 0o600)
 
     def restore_egress(self, mode, *, activate):
         self._egress_baseline(mode)
@@ -1977,11 +2121,15 @@ if __name__ == "__main__":
             raise SystemExit('root required')
         node = Node()
         previous = None
+        checked = 0.0
         while True:
+            due = time.monotonic() - checked >= LINK_CHECK_INTERVAL
             try:
-                state = node.reconcile_routing()
+                state = node.reconcile_routing(check_links=due)
             except Exception:
                 state = 'repair_failed'
+            if due and state != 'busy':
+                checked = time.monotonic()
             if state == 'repaired' or state != previous:
                 print(json.dumps({'routing': state}), flush=True)
             previous = state

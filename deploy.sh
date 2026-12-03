@@ -42,6 +42,7 @@ usage() {
   bash deploy.sh --update       обновить код и перезапустить без вопросов
   bash deploy.sh --reconfigure  изменить токен, админов и другие настройки .env
   bash deploy.sh --migrate      перенести бота на другой российский сервер (запускать на старом)
+  bash deploy.sh --update-executor  обновить служебный исполнитель на серверах (после обновлений кода узлов)
   bash deploy.sh --uninstall    остановить и удалить контейнеры бота (VPN-контейнеры не трогаются)
   bash deploy.sh -h             эта справка
 
@@ -963,7 +964,7 @@ update_executor() {   # update_executor local|foreign
     rm -f "$key" "$key.pub"
     MANAGE_MOUNTS=()
   else
-    info "На зарубежном сервере старая версия исполнителя. Для обновления нужен вход под root один раз."
+    info "Для обновления исполнителя на зарубежном сервере нужен вход под root один раз."
     choose "Как входить на зарубежный сервер?" "Пароль root" "SSH-ключ с этого сервера"
     case "$REPLY" in
       1) manage_cli node-update --password --approve-plan || true ;;
@@ -1160,6 +1161,12 @@ main() {
     --cascade) mode=cascade; [[ "$#" == 1 ]] || die "У --cascade нет дополнительных аргументов." ;;
     --migrate) mode=migrate ;;
     --handoff) need_root "$@"; handoff_step "${2:-}"; return ;;
+    --update-executor)
+      need_root "$@"; installed || die "Установка не найдена."
+      step "Обновление исполнителя на этом сервере"
+      update_executor local
+      if yes_no "Обновить исполнитель и на зарубежном сервере?" n; then update_executor foreign; fi
+      return ;;
     "") ;;
     *) usage; die "Неизвестный параметр: $1" ;;
   esac

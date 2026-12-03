@@ -284,3 +284,21 @@ def test_failed_user_policy_restores_previous_version(node):
     assert applied == [new, old]
     assert json.loads(executor.path(STATE + "/user-policy.json").read_text()) == saved
     assert not executor.path(STATE + "/user-policy-pending.json").exists()
+
+
+def test_local_bootstrap_restarts_existing_watchdog_on_new_code(node):
+    executor, runner = node
+    key = "ssh-ed25519 " + base64.b64encode(b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20" + os.urandom(32)).decode()
+    payload = {"public_key": key, "machine": "machine", "install_packages": False}
+    executor.source = b'"""Standalone managed-node executor v1'
+    executor.execute(request("local", "bootstrap", payload))
+    assert not any("amnezia-control-routing-watchdog.service" in call for call in runner.calls)
+    unit = executor.path('/etc/systemd/system/amnezia-control-routing-watchdog.service')
+    write_private(unit, b'# managed amnezia-control routing watchdog\n# source old\n', 0o644)
+    runner.calls.clear()
+    executor.source = b"\"\"\"Standalone managed-node executor v2"
+    request_two = request("local", "bootstrap", payload)
+    request_two["fence"] = 2
+    executor.execute(request_two)
+    assert ['systemctl', 'restart', 'amnezia-control-routing-watchdog.service'] in runner.calls
+    assert digest(executor.source) in unit.read_text()

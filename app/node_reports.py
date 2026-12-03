@@ -149,6 +149,60 @@ def create_app(conn):
     return app
 
 
+LINK_EVENTS = {"link_unavailable", "link_recovered", "link_switched", "link_switch_failed",
+               "all_links_unavailable", "link_path_recovered"}
+LINK_NAMES = {"link_a": "LINK-A", "link_b": "LINK-B"}
+
+
+def ingest_link_events(conn, path):
+    """Copy link monitor events written on this host into the durable event queue.
+
+    The file is written by the root-owned routing watchdog; ids make repeated
+    reads harmless. Malformed entries are skipped, never trusted.
+    """
+    try:
+        with open(path, encoding="utf-8") as file:
+            entries = json.load(file)
+    except (OSError, ValueError):
+        return 0
+    added = 0
+    if not isinstance(entries, list):
+        return 0
+    with _transaction(conn):
+        for entry in entries[-100:]:
+            try:
+                identifier = str(uuid.UUID(entry["id"]))
+                kind, created, details = entry["kind"], float(entry["created_at"]), entry["details"]
+            except (KeyError, TypeError, ValueError, AttributeError):
+                continue
+            if kind not in LINK_EVENTS or not isinstance(details, dict):
+                continue
+            cursor = conn.execute("INSERT OR IGNORE INTO node_report_events VALUES (?, 'local', ?, ?, ?, 0)",
+                                  (identifier, kind, json.dumps(details, sort_keys=True), created))
+            added += cursor.rowcount
+    return added
+
+
+def link_event_text(kind, details):
+    role = LINK_NAMES.get(details.get("role"), "")
+    active = LINK_NAMES.get(details.get("active"), "")
+    previous = LINK_NAMES.get(details.get("previous"), "")
+    exit_address = details.get("exit") or "прежний"
+    if kind == "link_unavailable":
+        return f"{role} не отвечает три проверки подряд."
+    if kind == "link_recovered":
+        return f"{role} снова проходит проверки. Обратно автоматически не переключаю."
+    if kind == "link_switched":
+        return (f"{previous} не отвечал, трафик переведён на {active}. EXIT не менялся: {exit_address}. "
+                "Обратно автоматически не переключаю.")
+    if kind == "link_switch_failed":
+        return f"Переключиться не удалось, остаётся {active}. Проверь каналы в админке."
+    if kind == "all_links_unavailable":
+        return ("Оба канала до зарубежного сервера не работают. Зарубежные сайты заблокированы, "
+                "российские открываются напрямую. Проверь зарубежный сервер у хостера.")
+    return f"Связь с зарубежным сервером восстановлена, активен {active}."
+
+
 ADDRESS_EVENTS = ("addresses_changed", "exit_missing", "replacement_candidate", "ambiguous_address_change")
 
 
@@ -167,7 +221,13 @@ async def deliver_notifications(conn, bot, admin_ids, *, send=None):
               "ambiguous_address_change": "Изменение IP неоднозначно: требуется проверка ролей",
               "certificate_expiring": "Срок служебного сертификата истекает: требуется ротация",
               "agent_revoked": "Служебные сертификаты узла отозваны",
-              "controller_address_changed": "IP российского сервера изменился"}
+              "controller_address_changed": "IP российского сервера изменился",
+              "link_unavailable": "Канал до зарубежного сервера не отвечает",
+              "link_recovered": "Канал до зарубежного сервера восстановился",
+              "link_switched": "Трафик переключён на резервный канал",
+              "link_switch_failed": "Не удалось переключиться на резервный канал",
+              "all_links_unavailable": "Оба канала до зарубежного сервера недоступны",
+              "link_path_recovered": "Связь с зарубежным сервером восстановлена"}
     events = conn.execute("SELECT * FROM node_report_events WHERE delivered=0 ORDER BY created_at LIMIT 50").fetchall()
     for event in events:
         for admin_id in admin_ids:
@@ -179,6 +239,10 @@ async def deliver_notifications(conn, bot, admin_ids, *, send=None):
                 metric = {'cpu': 'Процессор', 'memory': 'Память', 'disk': 'Диск'}.get(data['metric'], 'Ресурс')
                 node = conn.execute('SELECT name FROM nodes WHERE id=?', (event['node_id'],)).fetchone()
                 details = (node[0] if node else 'Сервер') + ' · ' + metric + f": {data['percent']:.1f}%"
+            elif event['kind'] in LINK_EVENTS:
+                data = json.loads(details)
+                details = (link_event_text(event['kind'], data) + " Замечено: "
+                           + time.strftime("%d.%m %H:%M:%S UTC", time.gmtime(event['created_at'])) + ".")
             elif event['kind'] == 'controller_address_changed':
                 data = json.loads(details)
                 details = (f"{data['old']} → {data['new']}. Управление переключено само. "
@@ -212,7 +276,13 @@ async def notifications_loop(bot, *, poll_interval=15):
     conn.row_factory = sqlite3.Row
     migrate(conn)
     try:
+        import os
+        events_file = os.getenv("LINK_EVENTS_FILE", "/egress/link-events.json")
         while True:
+            try:
+                ingest_link_events(conn, events_file)
+            except Exception:
+                pass
             try:
                 await deliver_notifications(conn, bot, ADMIN_IDS)
             except Exception:

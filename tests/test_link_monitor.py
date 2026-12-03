@@ -1,0 +1,163 @@
+import json
+import sqlite3
+import uuid
+
+import pytest
+
+from app import node_reports
+from app.remote_node import STATE, LinkHealth, Node, NodeError, canonical, write_private
+
+
+def test_failure_threshold_fresh_reserve_and_no_automatic_failback():
+    state = LinkHealth("link_a")
+    assert state.observe({"link_a": True, "link_b": True}, 0) == []
+    assert state.observe({"link_a": False, "link_b": True}, 10) == []
+    assert state.observe({"link_a": False, "link_b": True}, 20) == []
+    events = state.observe({"link_a": False, "link_b": True}, 30)
+    assert state.active == "link_b"
+    assert {event["kind"] for event in events} == {"link_unavailable", "link_switched"}
+    state.observe({"link_a": True, "link_b": True}, 40)
+    assert state.observe({"link_a": True, "link_b": True}, 50) == [{"kind": "link_recovered", "role": "link_a"}]
+    assert state.active == "link_b"
+
+
+def test_unverified_reserve_is_never_used_and_repeated_events_are_coalesced():
+    state = LinkHealth("link_a")
+    for now in (0, 10):
+        state.observe({"link_a": None, "link_b": False}, now)
+    events = state.observe({"link_a": None, "link_b": False}, 20)
+    assert state.active == "link_a" and state.unavailable
+    assert any(event["kind"] == "all_links_unavailable" for event in events)
+    assert state.observe({"link_a": None, "link_b": False}, 30) == []
+    state.observe({"link_a": False, "link_b": True}, 40)
+    assert state.active == "link_a" and state.unavailable
+    state.observe({"link_a": False, "link_b": True}, 50)
+    assert state.active == "link_b" and not state.unavailable
+
+
+def test_cooldown_and_state_survives_restart():
+    state = LinkHealth("link_a")
+    for now in (0, 10, 20):
+        state.observe({"link_a": False, "link_b": True}, now)
+    assert state.active == "link_b"
+    restored = LinkHealth("link_b", json.loads(canonical(state.state())))
+    for now in (30, 40, 50, 60):
+        restored.observe({"link_a": True, "link_b": False}, now)
+    assert restored.active == "link_b"
+    restored.observe({"link_a": True, "link_b": False}, 80)
+    assert restored.active == "link_a"
+
+
+@pytest.fixture
+def node(tmp_path, monkeypatch):
+    node = Node(prefix=tmp_path, source=b"x")
+    state = tmp_path / STATE.lstrip("/")
+    write_private(state / "vless-gateway.json", canonical({"enabled": True}))
+    policy = {"exit": "203.0.113.1", "link_a": "203.0.113.2", "link_b": "203.0.113.3", "active": "link_a"}
+    write_private(state / "bot-egress.json", canonical({"version": 1, "node_id": "local", "policy": policy}))
+    applied = []
+    node.restore_egress = lambda mode, activate: applied.append(
+        json.loads((state / "bot-egress.json").read_text())["policy"]["active"])
+    node.routing_intact = lambda: True
+    return node, state, applied
+
+
+def rounds(node, results, start=0):
+    events = []
+    for index, value in enumerate(results):
+        events += node.monitor_links(start + index * 10, value)
+    return events
+
+
+def test_monitor_switches_routing_and_records_events(node):
+    node, state, applied = node
+    down = {"link_a": False, "link_b": True}
+    events = rounds(node, [{"link_a": True, "link_b": True}] * 2 + [down] * 3)
+    assert [event["kind"] for event in events] == ["link_unavailable", "link_switched"]
+    assert applied == ["link_b"]
+    assert json.loads((state / "bot-egress.json").read_text())["policy"]["active"] == "link_b"
+    stored = json.loads((state / "link-events.json").read_text())
+    assert [entry["kind"] for entry in stored] == ["link_unavailable", "link_switched"]
+    assert all(entry["details"]["exit"] == "203.0.113.1" for entry in stored)
+    assert stored[1]["details"]["previous"] == "link_a" and stored[1]["details"]["active"] == "link_b"
+    # Recovery of link_a is reported, traffic stays on link_b.
+    assert [event["kind"] for event in rounds(node, [{"link_a": True, "link_b": True}] * 2, 100)] == ["link_recovered"]
+    assert applied == ["link_b"]
+
+
+def test_failed_switch_restores_previous_routing_and_reports(node):
+    node, state, applied = node
+    calls = []
+
+    def flaky(mode, activate):
+        active = json.loads((state / "bot-egress.json").read_text())["policy"]["active"]
+        calls.append(active)
+        if active == "link_b":
+            raise NodeError("command_failed")
+    node.restore_egress = flaky
+    events = rounds(node, [{"link_a": True, "link_b": True}] * 2 + [{"link_a": False, "link_b": True}] * 3)
+    assert calls == ["link_b", "link_a"]
+    assert json.loads((state / "bot-egress.json").read_text())["policy"]["active"] == "link_a"
+    assert events[-1] == {"kind": "link_switch_failed", "active": "link_a", "error": "command_failed"}
+    assert json.loads((state / "link-monitor.json").read_text())["active"] == "link_a"
+
+
+def test_monitor_idle_without_vless_or_results(node):
+    node, state, applied = node
+    assert node.monitor_links(0, None) == []
+    (state / "vless-gateway.json").write_text(canonical({"enabled": False}).decode())
+    assert node.monitor_links(0, {"link_a": False, "link_b": False}) == []
+    assert not (state / "link-monitor.json").exists()
+
+
+def test_events_file_is_bounded(node):
+    node, state, applied = node
+    for index in range(120):
+        node._record_link_events([{"kind": "link_recovered", "role": "link_a"}], index, "203.0.113.1")
+    stored = json.loads((state / "link-events.json").read_text())
+    assert len(stored) == 100 and stored[-1]["created_at"] == 119
+
+
+def test_bot_ingests_events_once_and_skips_malformed(tmp_path):
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.execute("CREATE TABLE nodes (id TEXT PRIMARY KEY)")
+    conn.execute("INSERT INTO nodes VALUES ('local')")
+    node_reports.migrate(conn)
+    good = {"id": str(uuid.uuid4()), "kind": "link_switched", "created_at": 5.0,
+            "details": {"previous": "link_a", "active": "link_b", "exit": "203.0.113.1"}}
+    path = tmp_path / "link-events.json"
+    path.write_text(json.dumps([good, {"id": "x", "kind": "link_switched"}, dict(good, id=str(uuid.uuid4()), kind="rm -rf")]))
+    assert node_reports.ingest_link_events(conn, str(path)) == 1
+    assert node_reports.ingest_link_events(conn, str(path)) == 0
+    assert node_reports.ingest_link_events(conn, str(tmp_path / "missing.json")) == 0
+    row = conn.execute("SELECT * FROM node_report_events").fetchone()
+    assert (row["node_id"], row["kind"], row["delivered"]) == ("local", "link_switched", 0)
+    text = node_reports.link_event_text("link_switched", json.loads(row["details"]))
+    assert "LINK-A" in text and "LINK-B" in text and "203.0.113.1" in text
+
+
+
+
+def test_delivery_names_links_and_observation_time(tmp_path):
+    import asyncio
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.execute("CREATE TABLE nodes (id TEXT PRIMARY KEY, name TEXT)")
+    conn.execute("INSERT INTO nodes VALUES ('local', 'Россия')")
+    node_reports.migrate(conn)
+    path = tmp_path / "events.json"
+    path.write_text(json.dumps([{"id": str(uuid.uuid4()), "kind": "all_links_unavailable", "created_at": 0,
+                                 "details": {"active": "link_a", "exit": "203.0.113.1"}}]))
+    node_reports.ingest_link_events(conn, str(path))
+    sent = []
+
+    async def send(bot, admin_id, text):
+        sent.append(text)
+        return True
+    asyncio.run(node_reports.deliver_notifications(conn, None, [1], send=send))
+    assert len(sent) == 1
+    assert "Оба канала" in sent[0] and "Замечено: 01.01 00:00:00 UTC" in sent[0]
+    assert conn.execute("SELECT delivered FROM node_report_events").fetchone()[0] == 1
+
+
