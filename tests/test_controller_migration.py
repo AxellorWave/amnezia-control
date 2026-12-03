@@ -15,6 +15,16 @@ from app.vless_links import create_identity, migrate as migrate_vless
 PASSWORD = 'a private transfer passphrase for tests'
 
 
+def test_export_rejects_unavailable_source_docker(monkeypatch, tmp_path):
+    from app import detect
+    monkeypatch.setattr(detect, 'refresh', lambda: None)
+    monkeypatch.setitem(detect.STATE, 'docker', False)
+    monkeypatch.setattr(backup, 'create_backup', lambda *args, **kwargs: pytest.fail('must not export an incomplete snapshot'))
+    with pytest.raises(migration.MigrationError, match='Docker'):
+        migration.export_package(tmp_path / 'incomplete.acm', PASSWORD, None)
+    assert not (tmp_path / 'incomplete.acm').exists()
+
+
 @pytest.fixture
 def package(tmp_path):
     state = tmp_path / 'state'

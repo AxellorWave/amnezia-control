@@ -27,7 +27,7 @@ if [[ -f "$INSTALL_DIR/docker-compose.transfer.yml" ]] && [[ -n "$(awk -F= '$1==
 fi
 printf '%s\n' 'Создаётся зашифрованный пакет с пользователями, протоколами, служебными ключами и TLS.'
 printf '%s\n' 'Сохрани длинный пароль отдельно. Не публикуй пакет и пароль в GitHub или чате.'
-"${compose[@]}" run --rm --build --no-deps --volume "$TRANSFER_DIR:/transfer" worker \
+"${compose[@]}" run --rm --build --no-deps --volume /var/run/docker.sock:/var/run/docker.sock --volume "$TRANSFER_DIR:/transfer" worker \
   python -m app.migrate_controller export "/transfer/$file" "${token_args[@]}"
 printf '\nПакет: %s/%s\n' "$TRANSFER_DIR" "$file"
 printf '%s\n' 'Передай его на новый VPS по SSH/SFTP и запусти migrate-import.sh /путь/к/пакету.acm.'
