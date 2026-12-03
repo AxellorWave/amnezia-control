@@ -83,3 +83,75 @@ def test_handoff_script_syntax_and_help():
     result = subprocess.run(['bash', script, '--help'], capture_output=True, text=True, timeout=5)
     assert result.returncode == 0
     assert 'prepare-handoff' in result.stdout and 'resume-source' in result.stdout
+
+
+LAYERED = ("docker-compose.yml:docker-compose.management.yml:docker-compose.node-control.yml:"
+           "docker-compose.server-routes.yml:docker-compose.transfer.yml:docker-compose.egress.yml")
+
+
+def test_normalize_env_migrates_layered_compose_selection(tmp_path):
+    env = tmp_path / ".env"
+    env.write_text(f'BOT_TOKEN="1:x"\nCONTROLLER_STANDBY="0"\nSUB_LISTEN="0.0.0.0"\nCOMPOSE_FILE={LAYERED}\n'
+                   'MIGRATION_DATA_DIR="/srv/controller/data"\nSERVER_VAULT_HOST_DIR="/v"\n'
+                   'NODE_TLS_BUNDLE_DIR="/t"\n')
+    r = run("normalize_env", {"INSTALL_DIR": str(tmp_path)})
+    assert r.returncode == 0, r.stderr
+    text = env.read_text()
+    assert "COMPOSE_FILE" not in text and "MIGRATION_DATA_DIR" not in text
+    assert 'DATA_DIR="/srv/controller/data"' in text and 'BOT_EGRESS_MARK="44050"' in text
+    assert 'CONTROLLER_STANDBY="0"' in text and text.count("CONTROLLER_STANDBY") == 1
+    assert (tmp_path / ".env.bak").read_text().count("COMPOSE_FILE") == 1
+    assert env.stat().st_mode & 0o777 == 0o600
+
+
+def test_normalize_env_keeps_unset_transfer_defaults_in_standby(tmp_path):
+    env = tmp_path / ".env"
+    env.write_text('COMPOSE_FILE="docker-compose.yml:docker-compose.transfer.yml"\n'
+                   'MIGRATION_DATA_DIR="/d"\nSERVER_VAULT_HOST_DIR="/v"\nNODE_TLS_BUNDLE_DIR="/t"\n')
+    assert run("normalize_env", {"INSTALL_DIR": str(tmp_path)}).returncode == 0
+    text = env.read_text()
+    assert 'CONTROLLER_STANDBY="1"' in text and 'SUB_LISTEN="127.0.0.1"' in text
+    assert "BOT_EGRESS_MARK" not in text
+
+
+def test_normalize_env_refuses_legacy_single_server_install(tmp_path):
+    (tmp_path / ".env").write_text('BOT_TOKEN="1:x"\nVPN_HOST="vpn.example.com"\n')
+    r = run("normalize_env", {"INSTALL_DIR": str(tmp_path)})
+    assert r.returncode != 0 and "старого бота" in r.stderr
+
+
+@pytest.mark.parametrize("files,expected", [((), "cascade"), ((".env",), "update"),
+                                            ((".env", "data/cascade-bootstrap.json"), "cascade")])
+def test_default_mode_installs_cascade_or_updates(tmp_path, files, expected):
+    for name in files:
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text("")
+    r = run('need_root() { :; }; cascade_preflight() { echo "MODE=cascade"; exit 0; }; '
+            'detect_os() { echo "MODE=$mode"; exit 0; }; main',
+            {"INSTALL_DIR": str(tmp_path)})
+    assert f"MODE={expected}" in r.stdout, r.stdout + r.stderr
+
+
+def test_stage_controller_uses_standard_layout(tmp_path):
+    install, state = tmp_path / "opt", tmp_path / "state"
+    (install / "data").mkdir(parents=True)
+    package = tmp_path / "p.acm"
+    package.write_bytes(b"x")
+    fake = '''docker() {
+  if [[ "$*" == *"migrate_controller prepare"* ]]; then
+    d="${@: -1}"; mkdir -p "$d/data" "$d/private/credentials" "$d/private/key" "$d/private/tls" "$d/private/tls-password"
+    echo db > "$d/data/bot.db"
+    printf 'BOT_TOKEN="1:x"\\nDATA_DIR="%s"\\nSERVER_VAULT_HOST_DIR="%s"\\n' "$d/data" "$d/private/credentials" > "$d/controller.env.standby"
+  fi
+  return 0
+}'''
+    r = run(fake + f'; stage_controller "{package}"',
+            {"INSTALL_DIR": str(install), "STATE_ROOT": str(state)})
+    assert r.returncode == 0, r.stderr
+    assert (install / "data/bot.db").read_text() == "db\n"
+    assert (state / "controller/credentials").is_dir() and state.stat().st_mode & 0o777 == 0o755
+    env = (install / ".env").read_text()
+    assert "DATA_DIR" not in env and 'BOT_TOKEN="1:x"' in env
+    assert f'SERVER_VAULT_HOST_DIR="{state}/controller/credentials"' in env
+    assert f'NODE_TLS_PASSWORD_DIR="{state}/controller/tls-password"' in env
+    assert (install / ".env").stat().st_mode & 0o777 == 0o600

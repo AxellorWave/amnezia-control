@@ -27,8 +27,10 @@ BUSINESS = ('users', 'devices', 'sub_devices', 'limit_notices', 'traffic', 'rout
             'block_checks', 'site_requests', 'site_request_events', 'site_request_outbox')
 CONFIGURATION = ('controller_identity', 'node_endpoints', 'route_overrides', 'server_route_settings',
                  'node_certificates', 'node_agent_deployments')
-COMPOSE = ('docker-compose.yml', 'docker-compose.management.yml', 'docker-compose.node-control.yml',
-           'docker-compose.server-routes.yml', 'docker-compose.transfer.yml', 'docker-compose.egress.yml')
+# Activation switches one Compose file into the working mode through .env.
+ACTIVE_ENVIRONMENT = {'CONTROLLER_STANDBY': '0', 'SUB_LISTEN': '0.0.0.0', 'BOT_EGRESS_MARK': '44050'}
+# Layered Compose selection from earlier releases; dropped on every rewrite.
+OBSOLETE_ENVIRONMENT = ('COMPOSE_FILE', 'MIGRATION_DATA_DIR')
 
 
 def data_dir():
@@ -476,6 +478,8 @@ def verify_dns(address):
 def _write_environment(path, updates):
     import re
     text = _read_private(path, 1024*1024).decode()
+    for key in OBSOLETE_ENVIRONMENT:
+        text = re.sub(r'^' + re.escape(key) + r'=.*\n?', '', text, flags=re.M)
     for key, value in updates.items():
         expression = re.compile(r'^' + re.escape(key) + r'=.*$', re.M)
         if len(expression.findall(text)) > 1:
@@ -485,11 +489,18 @@ def _write_environment(path, updates):
     write_private(path, text.encode())
 
 
+def _data_directory(values):
+    # Carry a transfer-staged data path over to the single Compose file.
+    directory = values.get('DATA_DIR') or values.get('MIGRATION_DATA_DIR')
+    return {'DATA_DIR': directory} if directory else {}
+
+
 def _environment(environment):
     from . import docker_util
     raw = _read_private(environment, 1024*1024)
     values = dotenv_values(stream=io.StringIO(raw.decode()), interpolate=False)
-    if values.get('MIGRATION_DATA_DIR') not in (None, docker_util.host_data_dir(str(data_dir()))):
+    current = docker_util.host_data_dir(str(data_dir()))
+    if any(values.get(key) not in (None, current) for key in ('DATA_DIR', 'MIGRATION_DATA_DIR')):
         raise MigrationError('Окружение относится к другому каталогу данных')
     if values.get('DB_PATH', '/data/bot.db') != '/data/bot.db':
         raise MigrationError('Неподдерживаемый путь БД')
@@ -544,8 +555,7 @@ async def activate(environment, *, clients_tested=False):
                 connection.close()
         # Do not publish subscriptions or polling until all checks pass. The
         # source's frozen marker survives service restarts and host reboot.
-        compose = [name for name in COMPOSE if name != 'docker-compose.transfer.yml' or values.get('MIGRATION_DATA_DIR')]
-        _write_environment(environment, {'CONTROLLER_STANDBY': '0', 'SUB_LISTEN': '0.0.0.0', 'COMPOSE_FILE': ':'.join(compose)})
+        _write_environment(environment, dict(ACTIVE_ENVIRONMENT, **_data_directory(values)))
         state['phase'], state['activated_at'] = 'active', time.time()
         state['activation_environment'] = hashlib.sha256(_read_private(environment, 1024*1024)).hexdigest()
         write_private(marker_path(), canonical(state))
@@ -629,8 +639,7 @@ async def resume_source(receipt_path, environment):
             proof = await verify_paths(conn)
             verify_dns(proof['address'])
         previous = state.get('previous') or {'version': 1, 'id': state['id']}
-        compose = [name for name in COMPOSE if name != 'docker-compose.transfer.yml' or values.get('MIGRATION_DATA_DIR')]
-        _write_environment(environment, {'CONTROLLER_STANDBY': '0', 'SUB_LISTEN': '0.0.0.0', 'COMPOSE_FILE': ':'.join(compose)})
+        _write_environment(environment, dict(ACTIVE_ENVIRONMENT, **_data_directory(values)))
         previous.update(phase='active', resumed_at=time.time())
         previous['resumed_receipt'] = receipt_hash
         previous['resume_environment'] = hashlib.sha256(_read_private(environment, 1024*1024)).hexdigest()
