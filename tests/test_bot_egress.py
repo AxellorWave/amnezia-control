@@ -346,3 +346,34 @@ def test_vless_failed_exit_proof_restores_previous_transport(deployment, monkeyp
     assert store.get(job)['error_code'] == 'verification_failed'
     assert [(entry['enabled'], entry['active']) for entry in activations] == [(True, 'link_a'), (False, 'link_b')]
     assert vless_links.active_transport(store.conn, node) == 'awg'
+
+
+def test_daily_refresh_queues_once_per_day_and_keeps_last_good_networks(deployment, monkeypatch):
+    from app import routes, server_route_jobs, service_groups
+    store, _, vault, _, _ = deployment
+    monkeypatch.setattr(routes, 'SERVICES', {'two': {'title': 'Two', 'sources': [('cidr', 'https://example.com/ip')]}})
+    monkeypatch.setattr(server_route_jobs, 'connect', egress.connect)
+    applied = []
+    async def rpc(logical, request, **kwargs):
+        if request['operation'] == 'status':
+            return {'node_id': 'local', 'version': 1, 'fence': 50, 'capabilities': ['user-policy-v1']}
+        applied.append(request['payload']['policy']['foreign'])
+        return {'state': 'applied', 'digest': request['payload']['digest']}
+    monkeypatch.setattr(server_route_jobs, 'remote_call', rpc)
+    handlers = {'apply_routes': server_route_jobs.routes_dispatch(lambda: vault)}
+    day = 86400 * 20000
+    assert service_groups.schedule_refresh(store, day) is None          # no policy applied yet
+    monkeypatch.setattr(service_groups, 'fetch_ips', lambda url: b'126.0.0.0/8')
+    service_groups.enqueue_change(store, ['two'], 'enable', request_id=str(uuid.uuid4()))
+    assert run_once(store, handlers) and applied[-1] == ['126.0.0.0/8']
+    monkeypatch.setattr(service_groups, 'fetch_ips', lambda url: b'5.0.0.0/8')
+    job = service_groups.schedule_refresh(store, day + 10)
+    assert job and service_groups.schedule_refresh(store, day + 20) is None   # queued already
+    assert run_once(store, handlers) and store.get(job)['state'] == 'succeeded'
+    assert applied[-1] == ['5.0.0.0/8']
+    assert service_groups.schedule_refresh(store, day + 3600) == job          # same day: nothing new
+    assert not run_once(store, handlers)
+    monkeypatch.setattr(service_groups, 'fetch_ips', lambda url: (_ for _ in ()).throw(OSError('down')))
+    next_job = service_groups.schedule_refresh(store, day + 86400)
+    assert next_job != job and run_once(store, handlers)
+    assert applied[-1] == ['5.0.0.0/8']                                       # failed source keeps last good list

@@ -36,6 +36,31 @@ def enqueue_change(store, keys, mode, *, request_id):
         return store.enqueue('local', 'apply_routes', request_id=request_id, parameters={'plan_ref': identifier})
 
 
+AUTO_REFRESH_INTERVAL = 86400
+
+
+def schedule_refresh(store, now):
+    """Queue the daily refresh of the enabled groups' sources; job id or None.
+
+    Same job as the «Обновить списки» button: a failed source keeps its last
+    working networks, so a bad download never empties a group. One request
+    id per day, so repeated calls within the day queue nothing new.
+    """
+    policy.migrate(store.conn)
+    settings = store.conn.execute('SELECT current_version FROM server_route_settings WHERE singleton=1').fetchone()
+    if not settings or not settings[0]:
+        return None  # No server policy applied yet.
+    services = [key for key in requested(store.conn) if key in routes.SERVICES]
+    if not any(kind == 'cidr' for key in services for kind, _ in routes.SERVICES[key].get('sources', [])):
+        return None
+    if store.conn.execute("SELECT 1 FROM server_jobs WHERE operation='apply_routes' AND state NOT IN "
+                          "('succeeded','failed','cancelled')").fetchone():
+        return None  # An administrator change is in progress.
+    day = int(now // AUTO_REFRESH_INTERVAL)
+    request_id = str(uuid.uuid5(uuid.NAMESPACE_URL, 'amnezia-control:service-groups:refresh:%d' % day))
+    return enqueue_change(store, services, 'refresh', request_id=request_id)
+
+
 def is_current(conn, identifier):
     return conn.execute('SELECT id FROM server_route_group_plans ORDER BY revision DESC LIMIT 1').fetchone()[0] == identifier
 
