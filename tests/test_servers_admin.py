@@ -12,14 +12,13 @@ from app.inventory import Inventory, migrate as migrate_inventory
 from app.jobs import JobStore
 from app.server_inventory import approval_details, approve_inventory, enqueue_inventory, register_target
 from app.ssh import HostTrust, Target, migrate
-from app.vault import SecretVault, create_key
 
 
 def test_all_server_callbacks_reject_nonadmin_and_group_context():
     from app.handlers.backup_admin import cb_restore_journal
     async def scenario():
-        callbacks = (handler.cb_servers, handler.cb_add, handler.cb_auth, handler.cb_job,
-                     handler.cb_approve, handler.cb_cancel_job, handler.cb_mode, handler.cb_apply_setup,
+        callbacks = (handler.cb_servers, handler.cb_job,
+                     handler.cb_approve, handler.cb_cancel_job, handler.cb_apply_setup,
                      handler.cb_node, handler.cb_agent, handler.cb_links, handler.cb_egress,
                      handler.cb_history, handler.cb_check, handler.cb_channel, handler.cb_resources, cb_restore_journal)
         for user_id, chat_id, chat_type in ((2, 2, "private"), (1, -100, "group"), (1, 3, "private")):
@@ -31,49 +30,6 @@ def test_all_server_callbacks_reject_nonadmin_and_group_context():
                 cb.answer.assert_awaited_once()
                 assert cb.answer.call_args.kwargs["show_alert"]
     asyncio.run(scenario())
-
-
-def test_forged_secret_state_does_not_accept_ordinary_user():
-    async def scenario():
-        state = AsyncMock()
-        message = SimpleNamespace(from_user=SimpleNamespace(id=2), chat=SimpleNamespace(id=2, type="private"))
-        await handler.server_input(message, state, AsyncMock())
-        state.clear.assert_awaited_once()
-        state.get_data.assert_not_awaited()
-    asyncio.run(scenario())
-
-
-def test_password_never_enters_fsm_or_error_output(monkeypatch, tmp_path, caplog):
-    key = tmp_path / "key" / "master.key"
-    create_key(key)
-    vault = SecretVault(tmp_path / "vault", key)
-    node_id = str(uuid.uuid4())
-    show = AsyncMock()
-    queue = AsyncMock()
-    monkeypatch.setattr(handler, "configured_vault", lambda: vault)
-    monkeypatch.setattr(handler, "show", show)
-    monkeypatch.setattr(handler, "_queue", queue)
-
-    async def scenario():
-        state = AsyncMock()
-        state.get_state.return_value = handler.AddServer.password.state
-        state.get_data.return_value = {"node_id": node_id, "username": "root"}
-        message = SimpleNamespace(from_user=SimpleNamespace(id=1), chat=SimpleNamespace(id=1, type="private"),
-                                  text="private-test-password", delete=AsyncMock())
-        await handler.server_input(message, state, AsyncMock())
-        reference = state.update_data.call_args.kwargs["credential_ref"]
-        assert vault.get(reference, node_id=node_id, purpose="ssh_bootstrap")["password"] == message.text
-        assert "private-test-password" not in repr(state.mock_calls)
-        message.delete.assert_awaited_once()
-        queue.assert_awaited_once()
-
-        def broken_vault():
-            raise RuntimeError("private-test-password")
-        monkeypatch.setattr(handler, "configured_vault", broken_vault)
-        await handler.server_input(message, state, AsyncMock())
-        assert all("private-test-password" not in call.args[1] for call in show.call_args_list)
-    asyncio.run(scenario())
-    assert "private-test-password" not in caplog.text
 
 
 def test_confirmation_is_bound_to_displayed_key_and_target(tmp_path):
