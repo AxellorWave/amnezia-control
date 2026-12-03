@@ -19,7 +19,10 @@ def main():
     stage.add_argument('package')
     stage.add_argument('--destination', required=True)
     stage.add_argument('--confirmation', required=True)
-    for command in (export, inspect, stage):
+    prepare = commands.add_parser('prepare', help='inspect and prepare a new standby in one operation')
+    prepare.add_argument('package')
+    prepare.add_argument('--destination', required=True)
+    for command in (export, inspect, stage, prepare):
         command.add_argument('--password-file', help='optional private 0600 password file; otherwise a hidden prompt')
     args = parser.parse_args()
     load_dotenv()
@@ -43,8 +46,11 @@ def main():
             result = export_package(args.package, password, configured_vault(), include_token=args.include_bot_token)
         elif args.operation == 'inspect':
             result = inspect_package(args.package, password)
-        else:
+        elif args.operation == 'stage':
             result = stage_package(args.package, password, args.destination, args.confirmation)
+        else:
+            plan = inspect_package(args.package, password)
+            result = stage_package(args.package, password, args.destination, plan['confirmation'])
         print(json.dumps(result, ensure_ascii=False))
     except Exception:
         parser.exit(1, 'Операция не выполнена: проверь версию, состав пакета, пароль и права. Рабочая установка не изменена; секреты не выводятся.\n')

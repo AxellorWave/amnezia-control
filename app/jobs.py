@@ -18,6 +18,7 @@ ERROR_CODES = frozenset({"operation_failed", "unsupported_operation", "ssh_unava
                          "host_key_changed", "credential_unavailable", "validation_failed",
                          "lease_expired", "verification_failed"})
 ERROR_CODES = ERROR_CODES | {"unsupported_platform", "root_privileges_required", "compatible_installation_required",
+                             "migration_conflict", "migration_setup_failed",
                              "vless_path_unavailable", "vless_setup_failed",
                              "node_identity_mismatch", "node_busy", "node_setup_failed", "agent_connection_unverified", "node_update_required",
                              "link_setup_failed", "link_verification_failed", "egress_setup_failed", "selected_link_unavailable"}
@@ -160,7 +161,7 @@ class JobStore:
                 WHERE id=?""", (state, timestamp, timestamp, row["id"]))
             self._event(row["id"], "lease_expired", timestamp)
 
-    def claim(self, *, lease_seconds=60):
+    def claim(self, *, lease_seconds=60, node_id=None):
         if type(lease_seconds) is not int or not 1 <= lease_seconds <= 3600:
             raise ValueError("lease must be between 1 and 3600 seconds")
         with self._write():
@@ -168,9 +169,10 @@ class JobStore:
             self._recover(timestamp)
             row = self.conn.execute("""SELECT queued.id FROM server_jobs AS queued
                 WHERE queued.state='queued' AND queued.available_at<=?
+                AND (? IS NULL OR queued.node_id=?)
                 AND NOT EXISTS (SELECT 1 FROM server_jobs AS busy
                     WHERE busy.node_id=queued.node_id AND busy.state IN ('running', 'waiting'))
-                ORDER BY queued.created_at, queued.rowid LIMIT 1""", (timestamp,)).fetchone()
+                ORDER BY queued.created_at, queued.rowid LIMIT 1""", (timestamp, node_id, node_id)).fetchone()
             if not row:
                 return None
             node_id = self.get(row["id"])["node_id"]
@@ -251,7 +253,7 @@ class JobStore:
             self._event(job_id, "cancelled", timestamp)
 
 
-def run_once(store: JobStore, handlers: dict) -> bool:
+def run_once(store: JobStore, handlers: dict, *, node_id=None) -> bool:
     """Dispatch only trusted application handlers, never a command from a message.
 
     Handlers must checkpoint/renew their lease, recheck ownership before changes,
@@ -259,7 +261,7 @@ def run_once(store: JobStore, handlers: dict) -> bool:
     by itself stop an expired remote process. Unknown exceptions are not logged or
     saved because their text can contain connection credentials.
     """
-    job = store.claim()
+    job = store.claim(node_id=node_id)
     if job is None:
         return False
     try:

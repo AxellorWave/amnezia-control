@@ -59,6 +59,17 @@ def main():
     transport.add_argument("action", choices=("prepare", "activate", "rollback"))
     transport.add_argument("--active", choices=("link_a", "link_b"), default="link_a")
     transport.add_argument("--port", type=int, default=443)
+    commands.add_parser('migration-network', help='prepare only this standby host and guarded VLESS routes')
+    commands.add_parser('migration-protocols', help='restore standby protocols after guarded network preparation')
+    wizard = commands.add_parser('migration-wizard', help='guide local standby setup and report durable progress')
+    wizard.add_argument('--address', required=True)
+    wizard.add_argument('--port', type=int, default=22)
+    wizard.add_argument('--username', default='root')
+    wizard_auth = wizard.add_mutually_exclusive_group(required=True)
+    wizard_auth.add_argument('--password', action='store_true')
+    wizard_auth.add_argument('--key-file')
+    wizard.add_argument('--ask-passphrase', action='store_true')
+    wizard.add_argument('--ask-sudo-password', action='store_true')
     agent = commands.add_parser("agent", help="enroll or rotate a node reporting identity")
     agent.add_argument("node_id")
     agent.add_argument("--controller-url", required=True)
@@ -123,6 +134,12 @@ def main():
             elif args.command == "service-links":
                 print(enqueue_vless(store, configured_vault(), args.node_id, action=args.action,
                                     active=args.active, port=args.port, request_id=str(uuid.uuid4())))
+            elif args.command in ('migration-network', 'migration-protocols'):
+                from .migration_jobs import enqueue_target
+                print(enqueue_target(store, args.command.removeprefix('migration-'), request_id=str(uuid.uuid4())))
+            elif args.command == 'migration-wizard':
+                from .target_wizard import run
+                run(store, args)
             elif args.command == "bot-egress":
                 print(enqueue_egress(store, args.node_id, request_id=str(uuid.uuid4()), active=args.active))
             elif args.command == "approve-bot-egress":
