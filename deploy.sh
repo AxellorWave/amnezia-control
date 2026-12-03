@@ -356,7 +356,7 @@ EOF
 }
 
 uninstall() {
-  step "Удаление бота"
+  step "Остановка бота"
   info "VPN-контейнеры (amnezia-*, vpnbot-*) не трогаются — VPN продолжит работать."
   yes_no "Остановить и удалить контейнер $BOT_CONTAINER?" n || { info "Отменено."; exit 0; }
   if [[ -f "$INSTALL_DIR/docker-compose.yml" ]]; then
@@ -917,6 +917,124 @@ migrate_push() {
   info "sudo bash $INSTALL_DIR/deploy.sh → «Удалить бота с этого сервера»."
 }
 
+# ======================================================== удаление ===
+manage_cli() { compose_cli run --rm --no-deps "${MANAGE_MOUNTS[@]}" worker python -m app.manage "$@"; }
+MANAGE_MOUNTS=()
+
+purge_items() {   # печатает список из JSON предпросмотра
+  python3 -c 'import json,sys
+data = json.loads(sys.stdin.read().strip().splitlines()[-1])
+names = {"unit": "служба", "nft_table": "таблица nftables", "iptables_rule": "правило iptables",
+         "iptables_chain": "цепочка iptables", "ip_rule": "правило маршрутизации", "route_table": "таблица маршрутов",
+         "container": "контейнер", "image": "образ", "file": "файл", "final": "служебный доступ"}
+for item in data["items"]:
+    print("   - %s: %s" % (names.get(item["kind"], item["kind"]), item["name"]))
+for item in data.get("skipped", []):
+    print("   ~ не наше, останется: %s" % item["name"])
+print("TOKEN=" + data["token"])'
+}
+
+# Обновить исполнитель узла до текущей версии (нужно root-доступ один раз).
+update_executor() {   # update_executor local|foreign
+  local side="$1" key
+  if [[ "$side" == local ]]; then
+    # This host: a temporary root key, removed right after the update.
+    install -d -m 700 "${TRANSFER_DIR:?}"
+    key="${TRANSFER_DIR:?}/local-update-key"
+    rm -f "$key" "$key.pub"
+    ssh-keygen -q -t ed25519 -N '' -C amnezia-update-temp -f "$key"
+    install -d -m 700 /root/.ssh
+    cat "$key.pub" >>/root/.ssh/authorized_keys
+    MANAGE_MOUNTS=(--volume "$key:/update/key:ro")
+    manage_cli node-update local --key-file /update/key --approve-plan || true
+    sed -i '/ amnezia-update-temp$/d' /root/.ssh/authorized_keys
+    rm -f "$key" "$key.pub"
+    MANAGE_MOUNTS=()
+  else
+    info "На зарубежном сервере старая версия исполнителя. Для обновления нужен вход под root один раз."
+    choose "Как входить на зарубежный сервер?" "Пароль root" "SSH-ключ с этого сервера"
+    case "$REPLY" in
+      1) manage_cli node-update --password --approve-plan || true ;;
+      2) ask "Путь к приватному ключу" "/root/.ssh/id_ed25519"; key="$REPLY"
+         [[ -f "$key" ]] || { warn "Нет файла $key."; return 1; }
+         MANAGE_MOUNTS=(--volume "$key:/update/key:ro")
+         manage_cli node-update --key-file /update/key --approve-plan || true
+         MANAGE_MOUNTS=() ;;
+      *) return 1 ;;
+    esac
+  fi
+}
+
+purge_side() {   # purge_side local|foreign — 0 удалено, 1 отменено/не удалось
+  local side="$1" command="purge-$1" out list token attempt
+  for attempt in 1 2; do
+    out="$(manage_cli "$command" --preview 2>&1)" && break
+    if [[ "$out" == *node_update_required* && "$attempt" == 1 ]]; then
+      update_executor "$side" || return 1
+      continue
+    fi
+    [[ "$out" != *no_managed_foreign_node* ]] || { info "Зарубежный сервер не подключён — пропускаю."; return 0; }
+    warn "Предпросмотр не получен: $(printf '%s' "$out" | tail -1)"
+    return 1
+  done
+  list="$(printf '%s\n' "$out" | purge_items)" || { warn "Не удалось прочитать предпросмотр."; return 1; }
+  token="$(printf '%s\n' "$list" | sed -n 's/^TOKEN=//p')"
+  printf '%s\n' "$list" | grep -v '^TOKEN='
+  ask "Удалить перечисленное? Введи УДАЛИТЬ" ""
+  [[ "$REPLY" == УДАЛИТЬ ]] || { info "Отменено."; return 1; }
+  if manage_cli "$command" --confirm "$token"; then
+    ok "Удалено"
+  else
+    warn "Удалено не всё; служебный доступ сохранён, можно повторить удаление."
+    return 1
+  fi
+}
+
+private_root() {   # каталог секретов каскада из .env
+  local vault
+  vault="$(env_get "$INSTALL_DIR/.env" SERVER_VAULT_HOST_DIR | tr -d '"')"
+  [[ -n "$vault" ]] && dirname -- "$vault"
+}
+
+full_removal() {
+  local private
+  installed || die "Установка не найдена."
+  step "Полное удаление проекта с этого сервера"
+  warn "Будут удалены бот, база и копии на сервере, VPN-протоколы (у пользователей пропадёт доступ),"
+  warn "каналы до зарубежного сервера, серверная маршрутизация и служебные секреты каскада."
+  info "Docker и чужие контейнеры не удаляются."
+  if yes_no "Сначала сделать полную копию и отправить админам в Telegram?" y; then
+    make_backup send || yes_no "Копию сделать не удалось. Продолжить без неё?" n || return 0
+  fi
+  if yes_no "Удалить проект и с зарубежного сервера? Другие проекты там не трогаются" n; then
+    step "Зарубежный сервер"
+    purge_side foreign || yes_no "Продолжить удаление на этом сервере?" n || return 0
+  fi
+  step "Этот сервер"
+  purge_side local || yes_no "Не всё удалено исполнителем. Всё равно удалить бота и данные?" n || return 0
+  private="$(private_root || true)"
+  compose_cli down --remove-orphans || true
+  docker image rm amnezia-control:local amnezia-cascade-bootstrap:local >/dev/null 2>&1 || true
+  if [[ -n "$private" && "$private" == /var/lib/amnezia-control/* && -d "$private" ]]; then
+    rm -rf -- "${private:?}" && ok "Секреты каскада удалены: $private"
+  elif [[ -n "$private" ]]; then
+    warn "Секреты лежат в нестандартном каталоге $private — удали его вручную, если он больше не нужен."
+  fi
+  rm -rf -- "${TRANSFER_DIR:?}"
+  rmdir /var/lib/amnezia-control 2>/dev/null || true
+  [[ "$INSTALL_DIR" == /*/* ]] || die "Странный INSTALL_DIR=$INSTALL_DIR — каталог не удаляю."
+  rm -rf -- "${INSTALL_DIR:?}" && ok "$INSTALL_DIR удалён"
+  ok "Проект удалён с этого сервера."
+}
+
+remove_menu() {
+  choose "Удаление" "Остановить бота (данные и VPN остаются)" "Полностью удалить проект с этого сервера"
+  case "$REPLY" in
+    1) uninstall ;;
+    2) full_removal ;;
+  esac
+}
+
 # ============================================================ меню ===
 # choose "Заголовок" "пункт 1" "пункт 2" ... → номер в REPLY (0 — выход)
 choose() {
@@ -992,7 +1110,7 @@ run_menu() {
            case "$REPLY" in 1) make_backup ;; 2) make_backup send ;; esac ;;
         5) show_logs ;;
         6) exec bash "$self" --migrate ;;
-        7) uninstall; return 0 ;;
+        7) remove_menu; return 0 ;;
       esac
     done
   elif [[ -f "$INSTALL_DIR/data/cascade-bootstrap.json" ]]; then

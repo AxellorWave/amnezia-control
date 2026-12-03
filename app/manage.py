@@ -96,6 +96,13 @@ def main():
     confirm_egress = commands.add_parser("approve-bot-egress")
     confirm_egress.add_argument("job_id")
     confirm_egress.add_argument("--plan-hash", required=True)
+    update = commands.add_parser('node-update', help='reinstall the current executor on a managed node, following progress')
+    update.add_argument('node', nargs='?', default=None, help="'local' or a foreign node id; defaults to the only foreign node")
+    update_auth = update.add_mutually_exclusive_group(required=True)
+    update_auth.add_argument('--password', action='store_true')
+    update_auth.add_argument('--key-file')
+    update.add_argument('--trusted-fingerprint', action='append')
+    update.add_argument('--approve-plan', action='store_true')
     for name, text in (("purge-foreign", "remove everything installed on the foreign node, after a preview"),
                        ("purge-local", "remove the host-level parts installed on this controller host, after a preview")):
         purge = commands.add_parser(name, help=text)
@@ -149,6 +156,9 @@ def main():
             elif args.command in ('migration-network', 'migration-protocols'):
                 from .migration_jobs import enqueue_target
                 print(enqueue_target(store, args.command.removeprefix('migration-'), request_id=str(uuid.uuid4())))
+            elif args.command == 'node-update':
+                from .target_wizard import update_node
+                update_node(store, args)
             elif args.command == 'migration-wizard':
                 from .target_wizard import run
                 run(store, args)
