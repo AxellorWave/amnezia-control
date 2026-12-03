@@ -83,12 +83,12 @@ def main_menu(uid: int) -> tuple[str, InlineKeyboardMarkup]:
                  f"конфигов отключена. Администратор уже в курсе.</blockquote>")
     if subs:
         rows.append([btn("Подписка · VLESS и Hysteria 2", "sub",
-                         style=None if st else "primary", icon="subscription")])
+                         style="success", icon="subscription")])
     if st:
-        rows.append([btn("Устройства AmneziaWG", "devs", icon="devices")])
         if st == "running":
             rows.append([btn("Добавить устройство AmneziaWG", "add", style="primary",
                              icon="add")])
+        rows.append([btn("Устройства AmneziaWG", "devs", icon="devices")])
     rows.append([btn("Как подключиться", "help", icon="help"), btn("Статус", "status", icon="status")])
     rows.append([btn("Приложения без VPN · Android", "asplit", icon="android")])
     rows.append([btn("Не работает VPN", "sos", icon="sos"),
