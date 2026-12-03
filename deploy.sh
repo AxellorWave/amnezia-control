@@ -623,6 +623,7 @@ extra_mounts+=(--cap-add NET_ADMIN --env BOT_EGRESS_MARK=44050 \
 run_cli activate --environment /bootstrap-install/.env --confirmed
 "${compose[@]}" up -d --no-build bot worker node-controller
 ok "Бот включён. Отправь /start и открой админку."
+sync_foreign_alerts
 info "Код: $INSTALL_DIR; данные: $INSTALL_DIR/data; служебные секреты: $private_root."
 trap - EXIT
 }
@@ -975,7 +976,8 @@ update_executor() {   # update_executor local|foreign [NODE_ID]
     install -d -m 700 /root/.ssh
     cat "$key.pub" >>/root/.ssh/authorized_keys
     MANAGE_MOUNTS=(--volume "$key:/update/key:ro")
-    manage_cli node-update local --key-file /update/key --approve-plan || true
+    # No stdin: the menu's next answers must stay for the script itself.
+    manage_cli node-update local --key-file /update/key --approve-plan </dev/null || true
     sed -i '/ amnezia-update-temp$/d' /root/.ssh/authorized_keys
     rm -f "$key" "$key.pub"
     MANAGE_MOUNTS=()
@@ -987,7 +989,7 @@ update_executor() {   # update_executor local|foreign [NODE_ID]
       2) ask "Путь к приватному ключу" "/root/.ssh/id_ed25519"; key="$REPLY"
          [[ -f "$key" ]] || { warn "Нет файла $key."; return 1; }
          MANAGE_MOUNTS=(--volume "$key:/update/key:ro")
-         manage_cli node-update ${node:+"$node"} --key-file /update/key --approve-plan || true
+         manage_cli node-update ${node:+"$node"} --key-file /update/key --approve-plan </dev/null || true
          MANAGE_MOUNTS=() ;;
       *) return 1 ;;
     esac
@@ -1094,6 +1096,7 @@ replace_foreign() {
     warn "Замена не завершена. Прогресс сохранён: повтори «Заменить зарубежный сервер» в меню."
     return 1
   fi
+  sync_foreign_alerts
   old="$(replace_cli --status 2>/dev/null | json_field old_node || true)"
   [[ -n "$old" && "$old" != None ]] || return 0
   if yes_no "Удалить компоненты проекта со старого зарубежного сервера? Другие проекты там не трогаются" n; then
