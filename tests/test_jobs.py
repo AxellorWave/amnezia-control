@@ -175,3 +175,31 @@ def test_job_migration_rejects_future_version_and_preserves_jobs(queue):
     with pytest.raises(RuntimeError, match="newer"):
         migrate_jobs(store.conn)
     assert store.get(job)["state"] == "queued"
+
+
+def test_scoped_claim_does_not_run_or_recover_unrelated_jobs(queue):
+    store, node, clock, _ = queue
+    unrelated = enqueue(store, node)
+    owned = Inventory(store.conn).add_foreign_node('Bootstrap')
+    selected = enqueue(store, owned)
+    running = store.claim(job_ids=(unrelated,), lease_seconds=1)
+    clock[0] += 2
+    assert store.claim(job_ids=()) is None
+    assert store.get(unrelated)['state'] == 'running'
+    current = store.claim(job_ids=(selected,))
+    assert current['id'] == selected
+    assert store.get(unrelated)['state'] == 'running'
+    recovered = store.claim(job_ids=(unrelated,))
+    assert recovered['id'] == unrelated
+    assert recovered['lease_token'] != running['lease_token']
+
+
+def test_scoped_dispatch_cannot_claim_an_earlier_unapproved_operation(queue):
+    store, node, _, _ = queue
+    foreign_job = enqueue(store, node)
+    other = Inventory(store.conn).add_foreign_node('Selected')
+    selected = enqueue(store, other)
+    assert not run_once(store, {}, job_ids=())
+    assert run_once(store, {}, job_ids=(selected,))
+    assert store.get(foreign_job)['state'] == 'queued'
+    assert store.get(selected)['state'] == 'failed'

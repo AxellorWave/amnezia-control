@@ -110,6 +110,12 @@ def server_location_html() -> str:
 
 def public_server_row(conn):
     """Show the configured foreign EXIT, keeping transport details in admin."""
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE name='vless_gateways' AND type='table'").fetchone():
+        active = conn.execute("""SELECT e.address FROM vless_gateways g
+            JOIN node_endpoints e ON e.node_id=g.node_id AND e.role='exit'
+            WHERE g.state='active'""").fetchall()
+        if len(active) == 1:
+            return f"{em('globe')} Зарубежный выход", f"🇩🇪 Германия · <code>{esc(active[0][0])}</code>"
     endpoint = conn.execute("""SELECT e.address FROM gateway_state g
         JOIN node_endpoints e ON e.node_id=g.node_id AND e.role='exit'
         WHERE g.singleton=1""").fetchone()

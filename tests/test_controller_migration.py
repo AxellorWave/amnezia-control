@@ -143,6 +143,29 @@ def test_broken_standby_marker_never_enables_polling(tmp_path):
         assert not migration.local_setup_allowed(marker)
 
 
+def test_staging_a_cascade_preserves_data_and_resets_host_bootstrap_ownership(package, tmp_path):
+    _, files, _, source = package
+    with sqlite3.connect(source) as conn:
+        conn.execute("INSERT INTO cascade_run VALUES (1,?,1,'active',NULL,?,?,?,0,0)",
+                     (str(uuid.uuid4()), 'a'*64, 'controller.example.com', '/private/source'))
+    full = tmp_path / 'cascade-full.tar.gz'
+    backup.build_archive(str(full), 'full', {'bot.db': source.read_bytes(), '.env': b'BOT_TOKEN=123:secret\n'},
+                         {'protocols': {}, 'token_included': True})
+    files = dict(files, **{'full.tar.gz': full.read_bytes()})
+    path = tmp_path / 'cascade.acm'
+    migration.seal(path, files, PASSWORD)
+    plan = migration.inspect_package(path, PASSWORD)
+    destination = tmp_path / 'replacement'
+    migration.stage_package(path, PASSWORD, destination, plan['confirmation'])
+    from app.cascade_bootstrap import worker_job_ids
+    with sqlite3.connect(destination / 'data/bot.db') as conn:
+        assert not conn.execute('SELECT 1 FROM cascade_run').fetchone()
+        assert not conn.execute('SELECT 1 FROM cascade_jobs').fetchone()
+        assert conn.execute('SELECT count(*) FROM users').fetchone()[0] == 1
+        assert worker_job_ids(conn) is None
+    assert migration.local_setup_allowed(destination / 'data/controller-migration.json')
+
+
 def test_standby_main_never_creates_a_telegram_client_or_detects_protocols(monkeypatch):
     import asyncio
     from unittest.mock import AsyncMock

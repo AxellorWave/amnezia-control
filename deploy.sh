@@ -44,6 +44,7 @@ usage() {
   bash deploy.sh --reconfigure  заново заполнить .env (текущие значения — по умолчанию)
   bash deploy.sh --uninstall    остановить и удалить контейнер бота (VPN-контейнеры не трогаются)
   bash deploy.sh --stage-controller PACKAGE.acm  подготовить новый VPS в standby из пакета переноса
+  bash deploy.sh --cascade      установить новый каскад Россия → Германия через SSH-мастер
   bash deploy.sh -h             эта справка
 
 Переменные: INSTALL_DIR, REPO_URL, BRANCH, NONINTERACTIVE=1 (+ BOT_TOKEN, ADMIN_IDS, VPN_HOST, ...).
@@ -235,7 +236,7 @@ fetch_repo() {
     git -C "$INSTALL_DIR" fetch -q origin "$BRANCH"
     git -C "$INSTALL_DIR" checkout -q "$BRANCH"
     git -C "$INSTALL_DIR" pull -q --ff-only origin "$BRANCH" \
-      || warn "git pull не прошёл (локальные изменения?) — продолжаю с текущим кодом"
+      || die "Код не обновлён. Проверь локальные изменения и связь с GitHub; установка остановлена."
   elif [[ -e "$INSTALL_DIR" && -n "$(ls -A "$INSTALL_DIR" 2>/dev/null)" ]]; then
     die "$INSTALL_DIR уже существует и это не git-репозиторий. Укажите другой INSTALL_DIR."
   else
@@ -260,7 +261,10 @@ prompt_var() {   # prompt_var VAR "Вопрос" default [secret]
   while true; do
     if [[ -n "$secret" ]]; then ask_secret "$q" "$def"; else ask "$q" "$def"; fi
     if validate "$var" "$REPLY"; then VALUES[$var]="$REPLY"; return; fi
-    have_tty || die "$var: неверное или пустое значение «$REPLY»"
+    if ! have_tty; then
+      [[ -z "$secret" ]] || die "$var: неверное или пустое секретное значение."
+      die "$var: неверное или пустое значение «$REPLY»"
+    fi
     warn "Неверное значение, попробуйте ещё раз."
   done
 }
@@ -408,6 +412,79 @@ uninstall() {
 }
 
 # ============================================================ main ===
+cascade_private_path() {
+  local path="$1"
+  [[ "$path" =~ ^/[A-Za-z0-9_./-]+$ && "$path" != / && "$(realpath -m "$path")" == "$path" ]] \
+    || die "CASCADE_PRIVATE_ROOT: нужен абсолютный простой путь без symlink."
+  [[ "$path" != "$INSTALL_DIR" && "$path" != "$INSTALL_DIR/"* && "$INSTALL_DIR" != "$path/"* ]] \
+    || die "Служебные секреты должны находиться вне репозитория и каталога данных."
+}
+
+cascade_preflight() {
+  local marker="$INSTALL_DIR/data/cascade-bootstrap.json" resume=0 name labels private_hint
+  [[ "$INSTALL_DIR" =~ ^/[A-Za-z0-9_./-]+$ && "$(realpath -m "$INSTALL_DIR")" == "$INSTALL_DIR" ]] \
+    || die "INSTALL_DIR должен быть абсолютным путём без symlink; допустимы латинские буквы, цифры, _, -, / и точка."
+  [[ "$(realpath -m "$INSTALL_DIR/data")" == "$INSTALL_DIR/data" ]] \
+    || die "Каталог data не должен быть symlink."
+  private_hint="${CASCADE_PRIVATE_ROOT:-/var/lib/amnezia-control/bootstrap}"
+  if [[ -f "$marker" && -f "$INSTALL_DIR/.env" && ! -L "$INSTALL_DIR/.env" ]]; then
+    private_hint="$(env_get "$INSTALL_DIR/.env" CASCADE_PRIVATE_ROOT)"
+  fi
+  cascade_private_path "$private_hint"
+  if [[ -e "$marker" ]]; then
+    command -v python3 >/dev/null || die "Для проверки существующего мастера нужен python3."
+    [[ -f "$marker" && ! -L "$marker" && ! -L "$INSTALL_DIR/.env" ]] \
+      || die "Повреждено состояние мастера; существующая установка не изменена."
+    python3 -c '
+import json, pathlib, sys, uuid
+p=pathlib.Path(sys.argv[1]); v=json.loads(p.read_text())
+assert v.get("purpose")=="cascade-bootstrap" and v.get("version")==1
+uuid.UUID(v["id"])
+assert v.get("phase") in ("initializing","configuring","ready","active")
+assert len(v["config_digest"])==64 and isinstance(v["controller_hostname"],str)
+if v["phase"]=="active":
+    assert (p.parent/"bot.db").is_file() and (p.parent.parent/".env").is_file()
+' "$marker" >/dev/null 2>&1 || die "Это не незавершённый мастер каскада. Для работающего бота используй обновление или перенос."
+    if [[ -f "$INSTALL_DIR/data/bot.db" ]]; then
+      python3 -c '
+import json, pathlib, sqlite3, sys
+p=pathlib.Path(sys.argv[1]); v=json.loads(p.read_text())
+with sqlite3.connect((p.parent/"bot.db").as_uri()+"?mode=ro",uri=True) as db:
+    table=db.execute("SELECT 1 FROM sqlite_master WHERE name=\"cascade_run\"").fetchone()
+    row=db.execute("SELECT id,config_digest FROM cascade_run WHERE singleton=1").fetchone() if table else None
+    assert (row==(v["id"],v["config_digest"])) or (row is None and v["phase"]=="initializing")
+' "$marker" >/dev/null 2>&1 || die "База не принадлежит незавершённому мастеру; установка остановлена."
+    fi
+    resume=1
+  else
+    [[ ! -L "$marker" ]] || die "Недопустимый symlink состояния мастера."
+    [[ ! -e "$INSTALL_DIR/.env" && ! -L "$INSTALL_DIR/.env" \
+       && ! -e "$INSTALL_DIR/data/bot.db" && ! -L "$INSTALL_DIR/data/bot.db" ]] \
+      || die "Найдена существующая установка. --cascade не ставит поверх неё; для переезда используй migrate-import.sh."
+    [[ ! -d "$INSTALL_DIR/data" || -z "$(ls -A "$INSTALL_DIR/data")" ]] \
+      || die "Каталог data не пуст; нужна инвентаризация, данные не изменены."
+    [[ ! -e "${CASCADE_PRIVATE_ROOT:-/var/lib/amnezia-control/bootstrap}" \
+       && ! -L "${CASCADE_PRIVATE_ROOT:-/var/lib/amnezia-control/bootstrap}" ]] \
+      || die "Каталог служебных секретов уже существует и не принадлежит этому мастеру."
+  fi
+  if command -v docker >/dev/null 2>&1; then
+    docker info >/dev/null 2>&1 || die "Не удалось проверить Docker. Восстанови связь с демоном до установки."
+    local containers
+    containers="$(docker ps -a --format '{{.Names}}')" || die "Не удалось проверить контейнеры."
+    while IFS= read -r name; do
+      case "$name" in
+        amnezia-bot|amnezia-awg|amnezia-awg2|vpnbot-xray|vpnbot-hysteria|ac-vless-a|ac-vless-b|ac-link-a|ac-link-b)
+          [[ "$resume" == 1 ]] || die "Найден существующий VPN-контейнер $name. Автоматическая установка поверх запрещена."
+          labels="$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project.working_dir"}}|{{index .Config.Labels "amnezia-control.node"}}' "$name")" \
+            || die "Не удалось проверить владельца контейнера $name."
+          [[ "$labels" == "$INSTALL_DIR|"* || "$labels" == *'|local' ]] \
+            || die "Контейнер $name не принадлежит подготовленной установке."
+          ;;
+      esac
+    done <<<"$containers"
+  fi
+}
+
 stage_controller() {
   local package="$1" parent destination
   [[ -f "$package" && ! -L "$package" ]] || die "Нет обычного файла пакета: $package"
@@ -445,10 +522,12 @@ main() {
     --reconfigure) mode=reconfigure ;;
     --uninstall) mode=uninstall ;;
     --stage-controller) mode=stage; package="${2:-}" ;;
+    --cascade) mode=cascade; [[ "$#" == 1 ]] || die "У --cascade нет дополнительных аргументов." ;;
     "") ;;
     *) usage; die "Неизвестный параметр: $1" ;;
   esac
   need_root "$@"
+  [[ "$mode" != cascade ]] || cascade_preflight
   if [[ "$mode" == stage ]]; then
     [[ -n "$package" && -f "$package" ]] || die "Укажи путь к зашифрованному пакету .acm"
     [[ ! -e "$INSTALL_DIR/.env" && ! -e "$INSTALL_DIR/data/bot.db" ]] || die "На этом хосте уже есть установка. Для переезда нужен новый каталог/чистый VPS; данные не изменены."
@@ -467,6 +546,7 @@ main() {
 
   step "Код бота"
   fetch_repo
+  [[ "$mode" != cascade ]] || { bash "$INSTALL_DIR/cascade-setup.sh" --bootstrap; return; }
   [[ "$mode" != stage ]] || { stage_controller "$package"; return; }
 
   local envf="$INSTALL_DIR/.env"

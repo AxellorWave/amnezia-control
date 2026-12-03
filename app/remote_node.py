@@ -419,7 +419,7 @@ class Node:
         # All remote/foreign nodes still require globally unique UUID identities.
         node_id = "local" if request["node_id"] == "local" else str(uuid.UUID(request["node_id"]))
         operation_id = str(uuid.UUID(request["operation_id"]))
-        if request["operation"] not in ("bootstrap", "configure_awg", "adopt_awg", "configure_agent", "configure_vless_link", "activate_vless_links", "probe_vless_link", "probe_awg_link", "configure_bot_egress", "apply_user_policy", "probe_bot_egress", "status", "network_status", "probe_link", "resources"):
+        if request["operation"] not in ("bootstrap", "configure_awg", "adopt_awg", "configure_agent", "configure_vless_link", "activate_vless_links", "probe_vless_link", "probe_awg_link", "configure_bot_egress", "apply_user_policy", "probe_bot_egress", "routing_status", "status", "network_status", "probe_link", "resources"):
             raise NodeError("unsupported_operation")
         if not isinstance(request["payload"], dict):
             raise NodeError("invalid_request")
@@ -474,6 +474,15 @@ class Node:
                 return {"node_id": node_id, "version": VERSION,
                         "addresses": json.loads(self.runner.run(["ip", "-j", "address", "show"])),
                         "routes": json.loads(self.runner.run(["ip", "-j", "route", "show", "table", "main"]))}
+            if request['operation'] == 'routing_status':
+                if node_id != 'local' or request['payload']:
+                    raise NodeError('invalid_request')
+                policy = json.loads(self.path(STATE + '/user-policy.json').read_text())
+                normalized = validate_user_policy(policy['policy'])
+                if digest(canonical(normalized)) != policy['digest']:
+                    raise NodeError('invalid_policy_digest')
+                return {'intact': self.routing_intact(), 'digest': policy['digest'],
+                        'ipv6': normalized['ipv6']}
             if request["operation"] == "probe_link":
                 return self.probe_link(node_id, request["payload"])
             if request["operation"] == "probe_awg_link":

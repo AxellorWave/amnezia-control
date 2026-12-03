@@ -33,6 +33,7 @@ def main():
     for signum in (signal.SIGTERM, signal.SIGINT):
         signal.signal(signum, lambda *_: stop.set())
     from .controller_migration import standby, local_setup_allowed
+    from .cascade_bootstrap import worker_job_ids
     restricted = standby()
     if restricted:
         logging.info('Controller standby: only local setup tasks are allowed; foreign management and certificate maintenance are disabled')
@@ -53,13 +54,17 @@ def main():
         while not stop.is_set():
             # A source can be frozen while this worker is already running.
             restricted = standby()
-            if restricted and not local_setup_allowed():
+            bootstrap_jobs = worker_job_ids(store.conn)
+            if restricted and bootstrap_jobs is None and not local_setup_allowed():
                 if args.once:
                     break
                 stop.wait(1)
                 continue
-            processed = (run_once(store, handlers, node_id='local' if restricted else None)
-                         if not restricted or local_setup_allowed() else False)
+            if bootstrap_jobs is not None:
+                processed = run_once(store, handlers, job_ids=bootstrap_jobs)
+            else:
+                processed = (run_once(store, handlers, node_id='local' if restricted else None)
+                             if not restricted or local_setup_allowed() else False)
             try:
                 vault = configured_vault()
                 cleanup_credentials(store, vault)

@@ -312,6 +312,10 @@ def stage_package(path, password, destination, confirmation):
             write_private(target / 'data/controller-migration.json', canonical({'version': 1, 'phase': 'standby', 'incomplete': True}))
             write_private(target / 'data/bot.db', (root / 'managed.db').read_bytes())
             with sqlite3.connect(target / 'data/bot.db') as conn:
+                # Bootstrap run ownership is machine-local. The replacement is
+                # governed by its migration marker and fresh local setup jobs.
+                conn.execute('DELETE FROM cascade_jobs')
+                conn.execute('DELETE FROM cascade_run')
                 conn.execute("UPDATE server_jobs SET state='cancelled',lease_token=NULL,lease_until=NULL WHERE state IN ('queued','running','waiting')")
                 conn.execute("UPDATE node_services SET state='pending',helper_hash=NULL WHERE node_id='local'")
                 conn.execute("UPDATE ssh_hosts SET trusted_key=NULL,candidate_key=NULL,candidate_until=NULL,revision=revision+1 WHERE node_id='local'")
@@ -363,6 +367,9 @@ def stage_package(path, password, destination, confirmation):
 
 def standby(path=None):
     data = Path(os.getenv('DB_PATH', 'bot.db')).absolute().parent
+    from .cascade_bootstrap import blocked
+    if path is None and blocked():
+        return True
     marker = Path(path) if path is not None else data / 'controller-migration.json'
     if os.getenv('CONTROLLER_STANDBY', '0') == '1':
         return True
