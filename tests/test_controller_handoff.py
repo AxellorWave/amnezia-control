@@ -588,6 +588,18 @@ def test_service_inventory_rejects_live_foreign_writer_and_missing_service(monke
         handoff.service_inventory(stopped=True)
 
 
+@pytest.mark.parametrize('final_synced', [False, True])
+def test_standby_cannot_become_a_source_before_activation(prepared, final_synced):
+    _, destination, snapshot, _, _ = prepared
+    if final_synced:
+        package, confirmation = snapshot()
+        handoff.apply_final(package, PASSWORD, confirmation)
+    ready = destination.parent / 'target-ready.json'
+    with pytest.raises(migration.MigrationError, match='заверши подготовку'):
+        handoff.freeze_source(ready)
+    assert handoff.marker()['phase'] == 'standby'
+
+
 def test_failed_export_can_be_cancelled_using_signed_stop_proof(prepared, monkeypatch, tmp_path):
     _, _, _, _, freeze_id = prepared
     acceptance = handoff.marker()['acceptance']

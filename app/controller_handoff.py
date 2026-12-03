@@ -160,8 +160,7 @@ def freeze_source(target_receipt):
             if any(previous['freeze'].get(key) != target[key] for key in ('target_id', 'challenge')):
                 raise MigrationError('Источник уже связан с другим целевым узлом')
             return {'freeze_id': previous['freeze']['id'], 'frozen': True}
-        if previous and (previous.get('phase') not in ('active', 'standby') or previous.get('finalizing')
-                         or (previous.get('phase') == 'standby' and not previous.get('final_data'))):
+        if previous and (previous.get('phase') != 'active' or previous.get('finalizing')):
             raise MigrationError('Сначала заверши подготовку или восстановление текущего хоста')
         services = service_inventory()
         proof = _proof(conn)
