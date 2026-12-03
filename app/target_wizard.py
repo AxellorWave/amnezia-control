@@ -12,7 +12,8 @@ from .ssh import HostTrust, Target
 from .vault import _read_private
 
 
-def wait(store, identifier, *, deadline_seconds=1800):
+def wait(store, identifier, *, deadline_seconds=1800, fingerprints=(), approve_plan=False):
+    """Follow a job; fingerprints already verified by the caller and approve_plan skip prompts."""
     from .handlers.servers_admin import _step_title, ERROR_NAMES
     deadline, previous, announced = time.monotonic() + deadline_seconds, None, 0
     while time.monotonic() < deadline:
@@ -32,15 +33,22 @@ def wait(store, identifier, *, deadline_seconds=1800):
             if job['step'] == 'approve_setup':
                 preview = preview_details(store, identifier)
                 print('План: ' + json.dumps({key: preview[key] for key in ('os', 'architecture', 'missing_packages')}, ensure_ascii=False))
-                if input('Настроить выбранный сервер по этому плану? [да/нет]: ').strip().lower() not in ('да', 'yes'):
+                if not approve_plan and input('Настроить выбранный сервер по этому плану? [да/нет]: ').strip().lower() not in ('да', 'yes'):
                     store.cancel(identifier)
                     raise ValueError('Подготовка отменена')
                 approve_setup(store, identifier, preview['confirmation'])
             elif job['step'] == 'verify_host_key':
                 details = approval_details(store, identifier)
                 print(f"SSH {details['username']}@{details['address']}:{details['port']}\nОтпечаток: {details['fingerprint']}")
-                print('Сверь отпечаток через независимую консоль хостера. Он нужен администратору при настройке, пользователям VPN вводить его не требуется.')
-                if input('Введи подтверждённый SHA256-отпечаток: ').strip() != details['fingerprint']:
+                if not fingerprints:
+                    print('Сверь отпечаток через независимую консоль хостера. Он нужен администратору при настройке, пользователям VPN вводить его не требуется.')
+                if fingerprints:
+                    # Verified over the operator's own SSH session; a different key is never accepted.
+                    if details['fingerprint'] not in fingerprints:
+                        store.cancel(identifier)
+                        raise ValueError('Отпечаток сервера не совпал с проверенным при подключении')
+                    print('Отпечаток совпадает с проверенным при подключении.', flush=True)
+                elif input('Введи подтверждённый SHA256-отпечаток: ').strip() != details['fingerprint']:
                     store.cancel(identifier)
                     raise ValueError('Отпечаток не подтверждён')
                 approve_inventory(store, identifier, details['confirmation'])
@@ -67,10 +75,12 @@ def run(store, args):
     del credentials
     identifier = enqueue_setup(store, 'local', reference, request_id=str(uuid.uuid4()))
     print('Локальный SSH-исполнитель · задача ' + identifier, flush=True)
-    wait(store, identifier)
+    fingerprints = tuple(getattr(args, 'trusted_fingerprint', None) or ())
+    approve_plan = bool(getattr(args, 'approve_plan', False))
+    wait(store, identifier, fingerprints=fingerprints, approve_plan=approve_plan)
     vault.delete(reference)
     for kind, title in (('network', 'Каналы и защищённая маршрутизация'), ('protocols', 'Клиентские протоколы и сертификаты')):
         identifier = enqueue_target(store, kind, request_id=str(uuid.uuid4()))
         print(title + ' · задача ' + identifier, flush=True)
-        wait(store, identifier)
+        wait(store, identifier, fingerprints=fingerprints, approve_plan=approve_plan)
     print('Локальная подготовка завершена. Polling остаётся выключенным. Проверь прежние клиентские конфиги через временный DNS override; финальный снимок и DNS-переход выполняются отдельно.', flush=True)

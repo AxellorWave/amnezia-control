@@ -43,7 +43,7 @@ TLS контроллера — `tls/`, пароль его ключа — `tls-p
 
 | Путь | Что там |
 |---|---|
-| `/opt/amnezia-bot` | git-клон: код, `.env` (права 600), `docker-compose.yml`, `deploy.sh`, скрипты переноса |
+| `/opt/amnezia-bot` | git-клон: код, `.env` (права 600), `docker-compose.yml`, `deploy.sh` (меню управления) |
 | `/opt/amnezia-bot/data` | `bot.db`, конфиги `xray/`, `hy2/`, сертификаты `certs/`, списки `routes/`, копии `backups/`, база стран, метка переноса |
 | `/var/lib/amnezia-control/controller` | `credentials/` (зашифрованное хранилище), `key/master.key`, `tls/` (CA и сертификат контроллера), `tls-password/` |
 | `/var/lib/amnezia-control/node` | состояние исполнителя: журнал операций, политика маршрутизации `user-policy.json`, конфиги каналов `vless/`, подтверждение выхода Telegram `bot-egress-ready.json` |

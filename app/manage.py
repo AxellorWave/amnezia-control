@@ -71,6 +71,9 @@ def main():
     wizard_auth.add_argument('--key-file')
     wizard.add_argument('--ask-passphrase', action='store_true')
     wizard.add_argument('--ask-sudo-password', action='store_true')
+    wizard.add_argument('--trusted-fingerprint', action='append',
+                        help='SHA256 host-key fingerprint already verified by the operator; repeatable')
+    wizard.add_argument('--approve-plan', action='store_true', help='accept the setup plan without a prompt')
     agent = commands.add_parser("agent", help="enroll or rotate a node reporting identity")
     agent.add_argument("node_id")
     agent.add_argument("--controller-url", required=True)
