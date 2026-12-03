@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -39,6 +40,7 @@ VLESS_HEALTH_PORT = 19090
 NETWORKD_ROUTING = ("# managed amnezia-control routing\n[Network]\n"
                     "ManageForeignRoutingPolicyRules=no\nManageForeignRoutes=no\n")
 RESOURCE_CAPABILITY = "resources-v1"
+PURGE_CAPABILITY = "purge-v1"
 BOT_MARK = 44050
 USER_MARK = 44051
 IMAGE = "amneziavpn/amneziawg-go@sha256:e6ac67745f024e3e41a4897b8e72f090cd15c375e42c7e3e6f9c981e057edafd"
@@ -51,6 +53,45 @@ START = ('set -euo pipefail; amneziawg-go {iface}; '
          'ip address add {address} dev {iface}; ip link set mtu 1280 up dev {iface}; '
          "trap 'ip link delete {iface}; exit' TERM INT; "
          'while ip link show dev {iface} >/dev/null 2>&1; do sleep 5 & wait $!; done; exit 1')
+
+# Removal inventory. Every entry is a fixed name created by this helper; each
+# is listed only after its ownership marker (header, label, comment, exact
+# content or matching identity) is verified on the host.
+PURGE_UNITS = (  # Stop order: the watchdog first so nothing re-applies routing.
+    ("amnezia-control-routing-watchdog", "# managed amnezia-control routing watchdog\n"),
+    ("amnezia-control-egress-routes", "# managed amnezia-control egress\n"),
+    ("amnezia-control-egress-guard", "# managed amnezia-control egress\n"),
+    ("amnezia-control-link-health", "# managed amnezia-control link health\n"),
+    ("amnezia-control-agent", "# managed amnezia-control node agent\n"))
+PURGE_LINK_CONTAINERS = (("ac-vless-a", "link_a"), ("ac-vless-b", "link_b"), ("ac-link-a", "link_a"), ("ac-link-b", "link_b"))
+# Controller-only VPN containers started by the bot (fixed names plus label/image).
+PURGE_VPN_CONTAINERS = (("vpnbot-xray", ("label", "vpnbot.proto", "xray")),
+                        ("vpnbot-hysteria", ("label", "vpnbot.proto", "hy2")),
+                        ("amnezia-awg2", ("image", "amnezia-awg2")))
+PURGE_CHAINS = (("filter", "AC_BOT_GUARD"), ("filter", "AC_DE_FWD"), ("filter", "AC_USER_FWD"),
+                ("mangle", "AC_DE_TAG"), ("nat", "AC_DE_NAT"))
+_FALLBACK = ["-m", "comment", "--comment", "amnezia-control-egress-fallback", "-j", "DROP"]
+PURGE_JUMPS = (  # (table, chain, rule, owning chain or None for uniquely commented rules)
+    ("filter", "OUTPUT", ["-m", "mark", "--mark", str(BOT_MARK)] + _FALLBACK, None),
+    ("filter", "OUTPUT", ["-m", "mark", "--mark", str(BOT_MARK), "-j", "AC_BOT_GUARD"], "AC_BOT_GUARD"),
+    ("filter", "FORWARD", ["-i", "ac-link-a"] + _FALLBACK, None),
+    ("filter", "FORWARD", ["-i", "ac-link-b"] + _FALLBACK, None),
+    ("filter", "FORWARD", ["-j", "AC_DE_FWD"], "AC_DE_FWD"),
+    ("filter", "FORWARD", ["-j", "AC_USER_FWD"], "AC_USER_FWD"),
+    ("mangle", "PREROUTING", ["-j", "AC_DE_TAG"], "AC_DE_TAG"),
+    ("nat", "POSTROUTING", ["-j", "AC_DE_NAT"], "AC_DE_NAT"))
+PURGE_NFT_TABLES = ("ac_user_routes", "ac_user_emergency")
+PURGE_RULES = ((1041, 44001, 44001), (1042, 44002, 44002), (1050, BOT_MARK, BOT_MARK), (1051, USER_MARK, BOT_MARK))
+PURGE_ROUTE_TABLES = (44001, 44002, BOT_MARK)
+PURGE_FILES = ("/usr/lib/amnezia-control/node.py", "/usr/lib/amnezia-control/link-health.py",
+               "/etc/amnezia-control/agent-key-password", "/var/lib/amnezia-control/agent")
+PURGE_EMPTY_DIRS = ("/usr/lib/amnezia-control", "/etc/amnezia-control")
+NETWORKD_DROPIN = "/etc/systemd/networkd.conf.d/70-amnezia-routing.conf"
+SERVICE_HOME = "/var/lib/amnezia-control/service"
+SUDOERS = "/etc/sudoers.d/amnezia-control"
+SUDOERS_RULE = f"{SERVICE_USER} ALL=(root) NOPASSWD: /usr/bin/python3 {HELPER} --stdio\n"
+PURGE_FINAL_UNIT = "amnezia-control-purge-final"
+PURGE_FINAL_DELAY = 10
 
 
 def start_command(interface, address):
@@ -419,7 +460,7 @@ class Node:
         # All remote/foreign nodes still require globally unique UUID identities.
         node_id = "local" if request["node_id"] == "local" else str(uuid.UUID(request["node_id"]))
         operation_id = str(uuid.UUID(request["operation_id"]))
-        if request["operation"] not in ("bootstrap", "configure_awg", "adopt_awg", "configure_agent", "configure_vless_link", "activate_vless_links", "probe_vless_link", "probe_awg_link", "configure_bot_egress", "apply_user_policy", "probe_bot_egress", "routing_status", "status", "network_status", "probe_link", "resources"):
+        if request["operation"] not in ("bootstrap", "configure_awg", "adopt_awg", "configure_agent", "configure_vless_link", "activate_vless_links", "probe_vless_link", "probe_awg_link", "configure_bot_egress", "apply_user_policy", "probe_bot_egress", "routing_status", "status", "network_status", "probe_link", "resources", "purge_preview", "purge"):
             raise NodeError("unsupported_operation")
         if not isinstance(request["payload"], dict):
             raise NodeError("invalid_request")
@@ -463,7 +504,11 @@ class Node:
                 if request["payload"]:
                     raise NodeError("invalid_request")
                 return {"version": VERSION, "node_id": node_id, "fence": owner[1],
-                        "capabilities": [REPORT_SOURCE_CAPABILITY, LINK_SETUP_CAPABILITY, BOT_EGRESS_CAPABILITY, USER_POLICY_CAPABILITY, VLESS_LINK_CAPABILITY, RESOURCE_CAPABILITY]}
+                        "capabilities": [REPORT_SOURCE_CAPABILITY, LINK_SETUP_CAPABILITY, BOT_EGRESS_CAPABILITY, USER_POLICY_CAPABILITY, VLESS_LINK_CAPABILITY, RESOURCE_CAPABILITY, PURGE_CAPABILITY]}
+            if request["operation"] == "purge_preview":
+                if request["payload"]:
+                    raise NodeError("invalid_request")
+                return self.purge_plan(node_id)
             if request['operation'] == 'resources':
                 if request['payload']:
                     raise NodeError('invalid_request')
@@ -519,6 +564,8 @@ class Node:
                 result = self.activate_vless_links(node_id, request["payload"])
             elif operation == "apply_user_policy":
                 result = self.apply_user_policy(node_id, request["payload"])
+            elif operation == "purge":
+                result = self.purge(node_id, request["payload"])
             else:
                 if request["payload"]:
                     raise NodeError("invalid_request")
@@ -1455,6 +1502,320 @@ class Node:
         self.runner.run(["systemctl", "restart", "amnezia-control-agent.service"])
         self.runner.run(["systemctl", "is-active", "--quiet", "amnezia-control-agent.service"])
         return {"node_id": node_id, "agent": "started_unverified", "version": VERSION}
+
+    # Removal of everything this helper installed. The plan is recomputed from
+    # fixed names on every call; callers only confirm it by token and can never
+    # name an object themselves.
+    def _quiet(self, argv):
+        """Read-only probe: a missing tool or object reads as None."""
+        try:
+            return self.runner.run(argv, optional=True)
+        except (NodeError, OSError):
+            return None
+
+    def _safe_path(self, path):
+        try:
+            return self.path(path)
+        except (NodeError, OSError):
+            return None
+
+    def _purge_container_owned(self, node_id, name, rule):
+        raw = self._quiet(["docker", "inspect", "--type", "container", name])
+        if raw is None:
+            return None
+        try:
+            container = json.loads(raw)[0]
+            config = container.get("Config") or {}
+            labels = config.get("Labels") or {}
+        except (ValueError, IndexError, TypeError, AttributeError):
+            return False
+        if rule[0] == "role":
+            return labels.get("amnezia-control.node") == node_id and labels.get("amnezia-control.role") == rule[1]
+        if rule[0] == "label":
+            return labels.get(rule[1]) == rule[2]
+        return config.get("Image") == rule[1]
+
+    def _purge_chain_owned(self, table, chain):
+        raw = self._quiet(["iptables", "-w", "5", "-t", table, "-S", chain])
+        if raw is None:
+            return None
+        return all("amnezia-control-egress" in line for line in raw.splitlines() if line.startswith("-A "))
+
+    def _purge_rules(self):
+        raw = self._quiet(["ip", "-j", "rule", "show"])
+        try:
+            return json.loads(raw) if raw and raw.strip() else []
+        except ValueError:
+            return []
+
+    @staticmethod
+    def _rule_matches(rule, priority, mark, table):
+        try:
+            return (rule.get("priority") == priority and str(rule.get("table")) == str(table)
+                    and int(str(rule.get("fwmark", "0")), 0) == mark)
+        except ValueError:
+            return False
+
+    def purge_plan(self, node_id):
+        local = node_id == "local"
+        items, skipped = [], []
+
+        def record(kind, name, owned):
+            if owned is not None:
+                (items if owned else skipped).append({"kind": kind, "name": name})
+
+        # 1. Services first: the watchdog and boot units would re-apply routing.
+        for name, marker in PURGE_UNITS:
+            unit = self._safe_path("/etc/systemd/system/" + name + ".service")
+            if unit is None:
+                record("unit", name, False)
+            elif unit.is_file():
+                record("unit", name, unit.read_text(errors="replace").startswith(marker))
+        # 2. Policy routing and firewall. These only steer marked traffic
+        # (44001/44002/44050/44051); removal returns it to the main table.
+        # Unmarked traffic, including management SSH (44060), is unaffected.
+        for name in PURGE_NFT_TABLES:
+            try:
+                owned = self._nft_owned(name) or None
+            except NodeError:
+                owned = False
+            except (OSError, ValueError, KeyError, AttributeError):
+                owned = None
+            record("nft_table", "inet " + name, owned)
+        chains = {chain: self._purge_chain_owned(table, chain) for table, chain in PURGE_CHAINS}
+        for table, chain, rule, owner in PURGE_JUMPS:
+            if owner is not None and chains.get(owner) is False:
+                continue  # The chain is foreign; so is any jump into it.
+            if self._quiet(["iptables", "-w", "5", "-t", table, "-C", chain] + rule) is not None:
+                record("iptables_rule", " ".join([table, chain] + rule), True)
+        for table, chain in PURGE_CHAINS:
+            record("iptables_chain", table + " " + chain, chains[chain])
+        rules = self._purge_rules()
+        routed = set()
+        for priority, mark, table in PURGE_RULES:
+            matches = [rule for rule in rules if rule.get("priority") == priority]
+            if matches:
+                owned = any(self._rule_matches(rule, priority, mark, table) for rule in matches)
+                if owned:
+                    routed.add(table)
+                record("ip_rule", "priority %d fwmark %d lookup %d" % (priority, mark, table), owned)
+        for table in PURGE_ROUTE_TABLES:
+            raw = self._quiet(["ip", "-j", "route", "show", "table", str(table)])
+            try:
+                routes = json.loads(raw) if raw and raw.strip() else []
+            except ValueError:
+                routes = []
+            if routes:
+                marker = "bot-egress.json" if table == BOT_MARK else "transport-routing.json"
+                owned = table in routed or ((local or table != BOT_MARK) and (self.state / marker).exists())
+                record("route_table", str(table), owned)
+        dropin = self._safe_path(NETWORKD_DROPIN)
+        if dropin is not None and dropin.is_file():
+            record("file", NETWORKD_DROPIN, dropin.read_text(errors="replace").startswith("# managed amnezia-control routing\n"))
+        # 3. Containers and their pinned images (fixed names; never a pattern or prune).
+        containers = [(name, ("role", role)) for name, role in PURGE_LINK_CONTAINERS]
+        if local:
+            containers = list(PURGE_VPN_CONTAINERS) + containers
+        for name, rule in containers:
+            record("container", name, self._purge_container_owned(node_id, name, rule))
+        for image in (VLESS_IMAGE, IMAGE) + (("amnezia-awg2",) if local else ()):
+            record("image", image, True if self._quiet(["docker", "image", "inspect", image]) is not None else None)
+        # 4. Files outside the helper's own access path.
+        agent = (self.state / "agent-installation.json").is_file()
+        for name in PURGE_FILES:
+            target = self._safe_path(name)
+            if target is None:
+                record("file", name, False)
+            elif target.exists():
+                if name.endswith(".py"):
+                    owned = target.is_file() and target.read_bytes().startswith(b'"""Standalone managed-node executor')
+                else:
+                    owned = agent
+                record("file", name, owned)
+        # 5. The access path itself, removed only after the result is returned.
+        helper = self._safe_path(HELPER)
+        if helper is None or helper.exists():
+            record("final", "helper", helper is not None and helper.is_file()
+                   and helper.read_bytes().startswith(b'"""Standalone managed-node executor'))
+        if self.state.is_dir():
+            record("final", "state", True)
+        home = self._safe_path(SERVICE_HOME)
+        if home is None or home.exists():
+            keys = self._safe_path(SERVICE_HOME + "/.ssh/authorized_keys") if home is not None else None
+            prefix = f'restrict,command="{FORCED}" ssh-ed25519 '.encode()
+            owned = keys is not None and (not keys.exists() or all(
+                line.startswith(prefix) for line in keys.read_bytes().splitlines() if line.strip()))
+            record("final", "service_home", owned)
+        sudoers = self._safe_path(SUDOERS)
+        if sudoers is None or sudoers.exists():
+            record("final", "sudoers", sudoers is not None and sudoers.is_file()
+                   and sudoers.read_bytes() == SUDOERS_RULE.encode())
+        account = self._quiet(["getent", "passwd", SERVICE_USER])
+        if account and account.strip():
+            fields = account.strip().split(":")
+            record("final", "service_user", len(fields) == 7 and fields[5] == SERVICE_HOME and fields[6] == "/bin/sh")
+        token = digest(canonical({"node_id": node_id, "items": items}))[:16]
+        return {"version": VERSION, "node_id": node_id, "items": items, "skipped": skipped, "token": token}
+
+    def _purge_item(self, item):
+        kind, name = item["kind"], item["name"]
+        if kind == "unit":
+            if name not in dict(PURGE_UNITS):
+                raise NodeError("invalid_purge_item")
+            self.runner.run(["systemctl", "disable", "--now", name + ".service"], optional=True, timeout=120)
+            if self._quiet(["systemctl", "is-active", "--quiet", name + ".service"]) is not None:
+                raise NodeError("unit_still_active")
+            unit = self.path("/etc/systemd/system/" + name + ".service")
+            if unit.exists():
+                unit.unlink()
+        elif kind == "nft_table":
+            table = name.split(" ", 1)[-1]
+            if table not in PURGE_NFT_TABLES:
+                raise NodeError("invalid_purge_item")
+            self.runner.run(["nft", "delete", "table", "inet", table])
+        elif kind == "iptables_rule":
+            match = [(table, chain, rule) for table, chain, rule, _ in PURGE_JUMPS if " ".join([table, chain] + rule) == name]
+            if not match:
+                raise NodeError("invalid_purge_item")
+            table, chain, rule = match[0]
+            for _ in range(16):  # Duplicates are removed too; stop once none is left.
+                if self._quiet(["iptables", "-w", "5", "-t", table, "-C", chain] + rule) is None:
+                    break
+                self.runner.run(["iptables", "-w", "5", "-t", table, "-D", chain] + rule)
+            else:
+                raise NodeError("rule_still_present")
+        elif kind == "iptables_chain":
+            if tuple(name.split(" ")) not in PURGE_CHAINS:
+                raise NodeError("invalid_purge_item")
+            table, chain = name.split(" ")
+            self.runner.run(["iptables", "-w", "5", "-t", table, "-F", chain])
+            # Fails, and is reported, if anything else still jumps into it.
+            self.runner.run(["iptables", "-w", "5", "-t", table, "-X", chain])
+        elif kind == "ip_rule":
+            match = [entry for entry in PURGE_RULES if "priority %d fwmark %d lookup %d" % entry == name]
+            if not match:
+                raise NodeError("invalid_purge_item")
+            priority, mark, table = match[0]
+            for _ in range(16):
+                if not any(self._rule_matches(rule, priority, mark, table) for rule in self._purge_rules()):
+                    break
+                self.runner.run(["ip", "rule", "del", "priority", str(priority), "fwmark", str(mark), "lookup", str(table)])
+            else:
+                raise NodeError("rule_still_present")
+        elif kind == "route_table":
+            if not name.isdigit() or int(name) not in PURGE_ROUTE_TABLES:
+                raise NodeError("invalid_purge_item")
+            self.runner.run(["ip", "route", "flush", "table", name])
+        elif kind == "container":
+            if name not in {entry[0] for entry in PURGE_LINK_CONTAINERS + PURGE_VPN_CONTAINERS}:
+                raise NodeError("invalid_purge_item")
+            self.runner.run(["docker", "rm", "-f", name], timeout=120)
+        elif kind == "image":
+            if name not in (VLESS_IMAGE, IMAGE, "amnezia-awg2"):
+                raise NodeError("invalid_purge_item")
+            # Without force: Docker keeps an image that another container still uses.
+            if self.runner.run(["docker", "image", "rm", name], optional=True, timeout=120) is None:
+                return "kept_in_use"
+        elif kind == "file":
+            if name not in PURGE_FILES + (NETWORKD_DROPIN,):
+                raise NodeError("invalid_purge_item")
+            target = self.path(name)
+            if target.is_dir():
+                shutil.rmtree(target)
+            elif target.exists():
+                target.unlink()
+        else:
+            raise NodeError("invalid_purge_item")
+        return "removed"
+
+    def purge(self, node_id, payload):
+        if set(payload) != {"token"} or not isinstance(payload["token"], str):
+            raise NodeError("invalid_purge")
+        plan = self.purge_plan(node_id)
+        if plan["token"] != payload["token"]:
+            raise NodeError("purge_preview_changed")
+        results, units = [], []
+        for item in plan["items"]:
+            if item["kind"] == "final":
+                continue
+            try:
+                state = self._purge_item(item)
+                if item["kind"] == "unit":
+                    units.append(item["name"] + ".service")
+                results.append(dict(item, result=state))
+            except Exception as error:  # Report it and continue with the next object.
+                results.append(dict(item, result="failed",
+                                    error=str(error) if isinstance(error, NodeError) else type(error).__name__))
+        if units:
+            self._quiet(["systemctl", "daemon-reload"])
+            self._quiet(["systemctl", "reset-failed"] + units)
+        for directory in PURGE_EMPTY_DIRS:
+            target = self._safe_path(directory)
+            if target is not None and target.is_dir() and not any(target.iterdir()):
+                target.rmdir()
+        complete = all(entry["result"] in ("removed", "kept_in_use") for entry in results)
+        final = [item["name"] for item in plan["items"] if item["kind"] == "final"]
+        if not complete:
+            # Keep the service access so the controller can retry the failures.
+            outcome = {"state": "deferred", "unit": None, "items": final}
+        elif not final:
+            outcome = {"state": "not_needed", "unit": None, "items": []}
+        else:
+            outcome = self._schedule_final(final)
+        return {"version": VERSION, "node_id": node_id, "token": plan["token"], "results": results,
+                "skipped": plan["skipped"], "final": outcome,
+                "complete": complete and outcome["state"] in ("scheduled", "already_scheduled", "not_needed")}
+
+    def _schedule_final(self, names):
+        """Remove the service access after this call has returned its result.
+
+        The running helper holds the journal and operation lock, and its SSH
+        session belongs to the service user. A transient systemd timer runs
+        outside that session: it revokes sudo first, waits for the session to
+        end, then deletes the account, the helper and the state directory.
+        """
+        script = purge_final_script(names)
+        try:
+            self.runner.run(["systemd-run", "--unit", PURGE_FINAL_UNIT, "--description",
+                             "Remove amnezia-control service access", "--collect",
+                             "--on-active=" + str(PURGE_FINAL_DELAY), "--timer-property=AccuracySec=1s",
+                             "/bin/sh", "-c", script])
+            return {"state": "scheduled", "unit": PURGE_FINAL_UNIT, "items": sorted(names)}
+        except (NodeError, OSError):
+            pass
+        if self._quiet(["systemctl", "is-active", "--quiet", PURGE_FINAL_UNIT + ".timer"]) is not None:
+            return {"state": "already_scheduled", "unit": PURGE_FINAL_UNIT, "items": sorted(names)}
+        try:
+            # Without systemd-run: a detached session that outlives the SSH call.
+            self.runner.run(["setsid", "-f", "/bin/sh", "-c", "sleep " + str(PURGE_FINAL_DELAY) + "\n" + script])
+            return {"state": "scheduled", "unit": None, "items": sorted(names)}
+        except (NodeError, OSError):
+            return {"state": "failed", "unit": None, "items": sorted(names)}
+
+
+def purge_final_script(names):
+    """Fixed shell text for the last removal step; no caller input reaches it."""
+    names = set(names)
+    lines = ["set -u"]
+    if "sudoers" in names:
+        # Revoke privilege first, so no further helper call can start as root.
+        lines.append('if [ "$(cat ' + SUDOERS + ' 2>/dev/null)" = ' + shlex.quote(SUDOERS_RULE.rstrip("\n"))
+                     + " ]; then rm -f " + SUDOERS + "; fi")
+    # The purge's own SSH session runs as the service user; let it end first.
+    lines += ["i=0", "while pgrep -u " + SERVICE_USER + ' >/dev/null 2>&1 && [ "$i" -lt 120 ]; do sleep 1; i=$((i+1)); done']
+    if "service_user" in names:
+        lines += ["pkill -KILL -u " + SERVICE_USER + " >/dev/null 2>&1 && sleep 1",
+                  "if getent passwd " + SERVICE_USER + " | grep -q ':" + SERVICE_HOME + ":/bin/sh$'; then userdel "
+                  + SERVICE_USER + "; fi"]
+    if "service_home" in names:
+        lines.append("rm -rf " + SERVICE_HOME)
+    if "helper" in names:
+        lines += ["rm -rf " + os.path.dirname(HELPER), "rmdir " + os.path.dirname(os.path.dirname(HELPER)) + " 2>/dev/null"]
+    if "state" in names:
+        lines.append("rm -rf " + STATE)
+    # Anything else there (for example the controller's private root) keeps the parent.
+    lines += ["rmdir " + os.path.dirname(STATE) + " 2>/dev/null", "exit 0"]
+    return "\n".join(lines) + "\n"
 
 
 def agent_report(directory=Path("/var/lib/amnezia-control/agent"), *, password_file=None, addresses=None):

@@ -18,6 +18,7 @@ from .node_agent_setup import enqueue_agent, revoke_agent, migrate as migrate_ag
 from .ssh import HostTrust, Target
 from .link_setup import enqueue_links, approve_links, preview_details as links_preview
 from .bot_egress import enqueue_egress, approve_egress, preview_details as egress_preview
+from .server_purge import PurgeError
 
 
 def main():
@@ -92,6 +93,14 @@ def main():
     confirm_egress = commands.add_parser("approve-bot-egress")
     confirm_egress.add_argument("job_id")
     confirm_egress.add_argument("--plan-hash", required=True)
+    for name, text in (("purge-foreign", "remove everything installed on the foreign node, after a preview"),
+                       ("purge-local", "remove the host-level parts installed on this controller host, after a preview")):
+        purge = commands.add_parser(name, help=text)
+        if name == "purge-foreign":
+            purge.add_argument("node_id", nargs="?", help="defaults to the only managed foreign node")
+        purge_mode = purge.add_mutually_exclusive_group(required=True)
+        purge_mode.add_argument("--preview", action="store_true", help="list what would be removed; changes nothing")
+        purge_mode.add_argument("--confirm", metavar="TOKEN", help="token printed by --preview for the same list")
     args = parser.parse_args()
     try:
         if args.command == "init-vault":
@@ -183,6 +192,17 @@ def main():
                                links_preview(store, job["id"]) if job["step"] == "approve_links" else
                                preview_details(store, job["id"]) if job["step"] == "approve_setup" else approval_details(store, job["id"]))
                     print(json.dumps(details))
+            elif args.command in ("purge-foreign", "purge-local"):
+                from .server_purge import foreign_node, preview, purge
+                logical = "local" if args.command == "purge-local" else foreign_node(store.conn, args.node_id)
+                vault = configured_vault()
+                if args.preview:
+                    print(json.dumps(preview(store, vault, logical), ensure_ascii=False))
+                else:
+                    result = purge(store, vault, logical, args.confirm)
+                    print(json.dumps(result, ensure_ascii=False))
+                    if not result.get("complete"):
+                        parser.exit(2, "Purge incomplete; service access kept for a retry. See failed items.\n")
             elif args.command == "approve-setup":
                 approve_setup(store, str(uuid.UUID(args.job_id)), args.plan_hash)
                 print("Setup plan approved; operation queued.")
@@ -195,6 +215,8 @@ def main():
                 print("Host key approved; inventory queued.")
         finally:
             store.close()
+    except PurgeError as error:
+        parser.exit(1, "Purge refused: " + str(error) + "\n")
     except SetupError:
         parser.exit(1, "Update the node executor through an approved SSH setup plan before agent enrollment.\n")
     except Exception:
