@@ -134,7 +134,8 @@ async def deliver_notifications(conn, bot, admin_ids, *, send=None):
               "replacement_candidate": "Обнаружен кандидат на замену LINK. Он ещё не проверен и не принят в резерв",
               "ambiguous_address_change": "Изменение IP неоднозначно: требуется проверка ролей",
               "certificate_expiring": "Срок служебного сертификата истекает: требуется ротация",
-              "agent_revoked": "Служебные сертификаты узла отозваны"}
+              "agent_revoked": "Служебные сертификаты узла отозваны",
+              "controller_address_changed": "IP российского сервера изменился"}
     events = conn.execute("SELECT * FROM node_report_events WHERE delivered=0 ORDER BY created_at LIMIT 50").fetchall()
     for event in events:
         for admin_id in admin_ids:
@@ -146,6 +147,10 @@ async def deliver_notifications(conn, bot, admin_ids, *, send=None):
                 metric = {'cpu': 'Процессор', 'memory': 'Память', 'disk': 'Диск'}.get(data['metric'], 'Ресурс')
                 node = conn.execute('SELECT name FROM nodes WHERE id=?', (event['node_id'],)).fetchone()
                 details = (node[0] if node else 'Сервер') + ' · ' + metric + f": {data['percent']:.1f}%"
+            elif event['kind'] == 'controller_address_changed':
+                data = json.loads(details)
+                details = (f"{data['old']} → {data['new']}. Управление переключено само. "
+                           "Если A-записи доменов VPN и подписок ещё указывают на старый IP, поменяй их у DNS-провайдера.")
             text = (f"<h3>{esc(titles.get(event['kind'], 'Событие управляемого узла'))}</h3>"
                     f"<p>Узел: <code>{esc(event['node_id'])}</code></p>"
                     f"<p>{esc(details)}</p>")

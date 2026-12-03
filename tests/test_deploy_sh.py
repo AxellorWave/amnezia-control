@@ -155,3 +155,63 @@ def test_stage_controller_uses_standard_layout(tmp_path):
     assert f'SERVER_VAULT_HOST_DIR="{state}/controller/credentials"' in env
     assert f'NODE_TLS_PASSWORD_DIR="{state}/controller/tls-password"' in env
     assert (install / ".env").stat().st_mode & 0o777 == 0o600
+
+
+MENU_STUBS = '''
+answers=($ANSWERS); turn=0
+choose() { REPLY="${answers[$turn]}"; turn=$((turn + 1)); echo "menu: $1"; }
+ask() { REPLY="${answers[$turn]}"; turn=$((turn + 1)); }
+exec() { echo "exec: $*"; exit 0; }
+show_status() { echo status; }
+make_backup() { echo "backup:${1:-local}"; }
+show_logs() { echo logs; }
+migration_help() { echo migration; }
+uninstall() { echo uninstall; }
+'''
+
+
+@pytest.mark.parametrize("layout,answers,expected", [
+    ("installed", "1", "exec: bash /x/deploy.sh --update"),
+    ("installed", "3", "exec: bash /x/deploy.sh --reconfigure"),
+    ("installed", "2 4 2 0", "status\nmenu: Что сделать?\nmenu: Резервная копия\nbackup:send"),
+    ("installed", "7", "uninstall"),
+    ("bootstrap", "1", "exec: bash /x/deploy.sh --cascade"),
+    ("fresh", "1", "exec: bash /x/deploy.sh --cascade"),
+    ("fresh", "2 /root/p.acm", "exec: bash /x/deploy.sh --stage-controller /root/p.acm"),
+    ("fresh", "0", "menu: На этом сервере бота нет"),
+])
+def test_menu_routes_choices(tmp_path, layout, answers, expected):
+    install = tmp_path / "bot"
+    (install / "data").mkdir(parents=True)
+    if layout != "fresh":
+        (install / ".env").write_text("BOT_TOKEN=x\n")
+    if layout == "bootstrap":
+        (install / "data" / "cascade-bootstrap.json").write_text("{}")
+    result = run(MENU_STUBS + 'run_menu /x/deploy.sh',
+                 {"INSTALL_DIR": str(install), "ANSWERS": answers})
+    assert result.returncode == 0, result.stderr
+    assert expected in result.stdout
+
+
+def test_choose_rejects_numbers_outside_the_list(tmp_path):
+    answers = tmp_path / "answers"
+    script = f'''
+replies=(9 abc 2); turn=0
+have_tty() {{ return 0; }}
+ask() {{ REPLY="${{replies[$turn]}}"; turn=$((turn + 1)); }}
+TTY=/dev/null
+choose "Пункты" "первый" "второй"; echo "chosen=$REPLY"
+'''
+    result = run(script)
+    assert "chosen=2" in result.stdout
+    assert result.stderr.count("Введи номер из списка") == 2
+
+
+def test_no_terminal_keeps_unattended_routing(tmp_path):
+    install = tmp_path / "bot"
+    (install / "data").mkdir(parents=True)
+    (install / ".env").write_text("BOT_TOKEN=x\n")
+    result = run('need_root() { :; }; normalize_env() { echo normalized; exit 0; }; '
+                 'install_packages() { :; }; install_docker() { :; }; detect_os() { :; }; fetch_repo() { :; }; main',
+                 {"INSTALL_DIR": str(install)})
+    assert "normalized" in result.stdout
