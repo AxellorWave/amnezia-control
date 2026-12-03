@@ -82,14 +82,32 @@ VPN-контейнеры при этом не перезапускаются. П
 | [usage.md](docs/usage.md) | Работа с ботом: пользователи, протоколы, подписки, приложения, маршрутизация, решение проблем |
 | [architecture.md](docs/architecture.md) | Как устроены каналы, исполнитель, агент, маршрутизация и хранение секретов |
 
-## Где что лежит
+## Что где на серверах
 
-| Что | Путь |
-|---|---|
-| Код и `.env` | `/opt/amnezia-bot` |
-| База, конфиги протоколов, резервные копии | `/opt/amnezia-bot/data` |
-| Секреты каскада (хранилище, ключ, TLS) | `/var/lib/amnezia-control/controller` |
-| Состояние хоста (маршруты, каналы) | `/var/lib/amnezia-control/node` |
+**Россия (контроллер)** — всё ставит `deploy.sh`:
+
+| Что | Где | Как запущено |
+|---|---|---|
+| Код, `.env`, `docker-compose.yml` | `/opt/amnezia-bot` | git-клон |
+| База, конфиги протоколов, копии | `/opt/amnezia-bot/data` | том `/data` у служб |
+| Бот, worker, приём отчётов Германии | контейнеры `amnezia-bot`, `amnezia-bot-worker-1`, `amnezia-bot-node-controller-1` | `docker compose` |
+| Клиентские протоколы | контейнеры `amnezia-awg2`, `vpnbot-xray`, `vpnbot-hysteria` | запускает бот через Docker |
+| Каналы до Германии | контейнеры `ac-vless-a`, `ac-vless-b` (интерфейсы с теми же именами) | ставит worker по SSH |
+| Защита и маршруты | службы `amnezia-control-egress-guard`, `-egress-routes`, `-routing-watchdog` | systemd |
+| Секреты каскада | `/var/lib/amnezia-control/controller` | только чтение для служб |
+| Состояние узла, служебный SSH | `/var/lib/amnezia-control/node`, `service`; `/opt/amnezia-control/node/helper.py` | исполнитель через `sudo` |
+
+**Германия (зарубежный узел)** — всё ставит бот по SSH, вручную ничего не запускается:
+
+| Что | Где | Как запущено |
+|---|---|---|
+| Каналы из России | контейнеры `ac-vless-a`, `ac-vless-b` на LINK-A и LINK-B, порт 443 | Docker |
+| Агент (отчёты в Россию) | `/usr/lib/amnezia-control/node.py`, ключи в `/var/lib/amnezia-control/agent` | systemd `amnezia-control-agent` |
+| Проверка каналов | `/usr/lib/amnezia-control/link-health.py` | systemd `amnezia-control-link-health` |
+| Защита и маршруты | службы `amnezia-control-egress-guard`, `-egress-routes` | systemd |
+| Состояние узла, служебный SSH | `/var/lib/amnezia-control/node`, `service`; `/opt/amnezia-control/node/helper.py` | исполнитель через `sudo` |
+
+Подробнее — в [архитектуре](docs/architecture.md#что-где-на-серверах).
 
 ## Разработка
 

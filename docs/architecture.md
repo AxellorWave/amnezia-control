@@ -37,6 +37,60 @@ TLS контроллера — `tls/`, пароль его ключа — `tls-p
 которое пишет исполнитель (маршруты, конфиги каналов, служебный пользователь), —
 `/var/lib/amnezia-control/node` и `service`.
 
+## Что где на серверах
+
+### Россия (контроллер)
+
+| Путь | Что там |
+|---|---|
+| `/opt/amnezia-bot` | git-клон: код, `.env` (права 600), `docker-compose.yml`, `deploy.sh`, скрипты переноса |
+| `/opt/amnezia-bot/data` | `bot.db`, конфиги `xray/`, `hy2/`, сертификаты `certs/`, списки `routes/`, копии `backups/`, база стран, метка переноса |
+| `/var/lib/amnezia-control/controller` | `credentials/` (зашифрованное хранилище), `key/master.key`, `tls/` (CA и сертификат контроллера), `tls-password/` |
+| `/var/lib/amnezia-control/node` | состояние исполнителя: журнал операций, политика маршрутизации `user-policy.json`, конфиги каналов `vless/`, подтверждение выхода Telegram `bot-egress-ready.json` |
+| `/var/lib/amnezia-control/service` | домашний каталог служебного пользователя `amnezia-control` (только ключ для SSH) |
+| `/opt/amnezia-control/node/helper.py` | ограниченный исполнитель; `amnezia-control` может запускать только его через `sudo` (`/etc/sudoers.d/amnezia-control`) |
+
+Как запущено:
+
+- **`docker compose`** (`/opt/amnezia-bot`): `amnezia-bot` (бот и подписки, сеть хоста),
+  `amnezia-bot-worker-1` (задачи, сеть хоста), `amnezia-bot-node-controller-1` (порт 18443).
+- **Бот через Docker API**: `amnezia-awg2` (AmneziaWG, UDP-порт протокола),
+  `vpnbot-xray` (VLESS 443/TCP и XHTTP 8443/TCP), `vpnbot-hysteria` (443/UDP).
+  Конфиги монтируются из `/opt/amnezia-bot/data`.
+- **Worker по SSH через исполнитель**: `ac-vless-a`, `ac-vless-b` — клиенты sing-box,
+  создают одноимённые TUN-интерфейсы до Германии.
+- **systemd**: `amnezia-control-egress-guard` и `-egress-routes` восстанавливают защиту и
+  маршруты при загрузке до Docker; `amnezia-control-routing-watchdog` возвращает свои
+  правила, если их что-то удалило.
+
+Как идёт трафик: nftables-таблица `ac_user_routes` метит пакеты к выбранным адресам
+(44051), а Bot API — меткой 44050. Правила `ip rule` отправляют обе метки в таблицу 44050,
+где маршрут по умолчанию ведёт в активный канал (`ac-vless-a` или `ac-vless-b`), а запасной
+маршрут — `unreachable`: при падении канала прямого выхода нет. Всё остальное идёт по
+обычной таблице через российский интерфейс.
+
+### Германия (зарубежный узел)
+
+| Путь | Что там |
+|---|---|
+| `/var/lib/amnezia-control/agent` | сертификат и ключ агента, CA контроллера, настройки и счётчик отчётов |
+| `/var/lib/amnezia-control/node` | состояние исполнителя: журнал, конфиги каналов `vless/`, маршрутизация транспорта, проверка каналов; `links/` — конфиги прежних AWG-каналов (не запущены) |
+| `/var/lib/amnezia-control/service` | домашний каталог служебного пользователя `amnezia-control` |
+| `/opt/amnezia-control/node/helper.py` | ограниченный исполнитель, как в России |
+| `/usr/lib/amnezia-control` | `node.py` (агент) и `link-health.py` (приём проверок каналов) |
+
+Как запущено:
+
+- **Docker**: `ac-vless-a` и `ac-vless-b` — серверы sing-box на 443/TCP адресов LINK-A и
+  LINK-B; в интернет выходят только с адреса EXIT.
+- **systemd**: `amnezia-control-agent` (раз в 15 секунд отправляет отчёт об
+  адресах в Россию на `NODE_CONTROL_URL` по mTLS), `amnezia-control-link-health`
+  (отвечает на проверки каналов), `amnezia-control-egress-guard` и `-egress-routes`.
+- `ip rule` 44001/44002 возвращают ответы каждого LINK через его собственный адрес.
+
+Германию настраивает и обновляет бот по SSH; вручную там ничего запускать не нужно.
+Другие проекты на этом сервере (свои контейнеры и каталоги) мастер не трогает.
+
 Перенос контроллера — [migration.md](migration.md). Разделы ниже описывают
 отдельные подсистемы подробно.
 
