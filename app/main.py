@@ -19,6 +19,8 @@ from .traffic import traffic_loop
 from .ui import btn, em, kb, notify
 from .node_reports import notifications_loop as node_notifications_loop
 from .bot_transport import create_session as create_bot_session
+from .site_requests import notifications_loop as site_notifications_loop
+from .handlers import site_requests as site_requests_handler
 
 log = logging.getLogger("amnezia-bot")
 _bg: list[asyncio.Task] = []      # держим ссылки на фоновые задачи
@@ -63,6 +65,7 @@ async def main():
     dp.update.outer_middleware(health.incident_middleware)
     dp.include_router(servers_admin.router)
     dp.include_router(server_policy.router)
+    dp.include_router(site_requests_handler.router)
     dp.include_router(user.router)
     dp.include_router(subscription.router)
     dp.include_router(admin.router)
@@ -90,6 +93,7 @@ async def main():
     await asyncio.to_thread(geo.refresh_location)
     log.info("Сервер %s: %s", geo.location()["ip"], geo.location()["country"] or "страна неизвестна")
     _bg.extend([asyncio.create_task(geo.geo_loop()),
+                asyncio.create_task(site_notifications_loop(bot)),
                 asyncio.create_task(node_notifications_loop(bot)),
                 asyncio.create_task(traffic_loop()),
                 asyncio.create_task(detect.detect_loop()),

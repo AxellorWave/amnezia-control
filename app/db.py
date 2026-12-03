@@ -134,6 +134,8 @@ def _initialize(db):
     migrate_server_routes(db)
     from .migration_jobs import migrate as migrate_transfer_jobs
     migrate_transfer_jobs(db)
+    from .site_requests import migrate as migrate_site_requests
+    migrate_site_requests(db)
     db.commit()
 
 

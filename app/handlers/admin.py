@@ -39,6 +39,7 @@ def admin_menu() -> tuple[str, InlineKeyboardMarkup]:
     q = lambda sql: db.execute(sql).fetchone()[0]
     approved = q("SELECT COUNT(*) FROM users WHERE status='approved'")
     pending = q("SELECT COUNT(*) FROM users WHERE status='pending'")
+    site_pending = q("SELECT COUNT(*) FROM site_requests WHERE status IN ('new','in_progress')")
     denied = q("SELECT COUNT(*) FROM users WHERE status IN ('denied', 'revoked')")
     devices = q("SELECT COUNT(*) FROM devices")
     awg_e = detect.get("awg")
@@ -74,6 +75,7 @@ def admin_menu() -> tuple[str, InlineKeyboardMarkup]:
              btn(f"Заявки ({pending})", "adm:pending", icon="pending")],
             [btn("Из приложения", "adm:app", icon="app"), btn("Дашборд", "adm:dash", icon="status")],
             [btn("Серверы", "srv", icon="server"), btn("Маршрутизация", "sp", icon="globe")],
+            [btn(f"Заявки по сайтам ({site_pending})", "sr:queue:open:0", icon="message")],
             [btn(f"Отклонённые ({denied})", "adm:denied", icon="denied")],
             [btn("Меню", "menu", icon="back")]]
     return text, kb(*rows)

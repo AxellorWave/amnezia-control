@@ -92,6 +92,8 @@ def main_menu(uid: int) -> tuple[str, InlineKeyboardMarkup]:
     rows.append([btn("Как подключиться", "help", icon="help"), btn("Статус", "status", icon="status")])
     rows.append([btn("Не работает VPN", "sos", icon="sos"),
                  btn("Написать админу", "umsg", icon="message")])
+    rows.append([btn("Не работает сайт", "sr:new", icon="globe"),
+                 btn("Мои заявки", "sr:mine:0", icon="message")])
     if is_admin(uid):
         rows.append([btn("Админка", "adm", icon="admin")])
     return text, kb(*rows)
