@@ -94,6 +94,69 @@ def test_legacy_plan_and_trusted_schema_preserve_identity(legacy_copy):
     assert hs["pin_sha256"] == json.loads(files["hy2/settings.json"])["pin_sha256"]
 
 
+def _pending_hysteria(monkeypatch, tmp_path, legacy_copy, *, matching=True):
+    files, meta, archive, directory = legacy_copy
+    preview = inspect_restore(directory, kind='full')
+    monkeypatch.setattr(backup, 'PENDING', str(tmp_path / 'pending.json'))
+    monkeypatch.setattr(backup, 'RESTORE_DIR', str(tmp_path / 'audit'))
+    monkeypatch.setattr(backup, 'ADMIN_IDS', {1})
+    backup._write_pending({'dir': str(directory), 'protocols': ['awg', 'xray', 'hy2'],
+                           'done': ['awg', 'xray'], 'confirmation': preview['confirmation']})
+    settings = validated_settings('hy2', files['hy2/settings.json'])
+    if not matching:
+        settings['port'] = 449
+    current = {'settings.json': json.dumps(settings).encode(),
+               'files/config.json': json.dumps(hysteria.build_config(settings)).encode(),
+               'files/cert.pem': files['hy2/files/cert.pem'], 'files/key.pem': files['hy2/files/key.pem']}
+    monkeypatch.setitem(backup.COLLECTORS, 'hy2', lambda: (current, {}))
+    monkeypatch.setattr('app.detect.installed', lambda protocol: protocol == 'hy2')
+    monkeypatch.setattr('app.detect.running', lambda protocol: protocol == 'hy2')
+    monkeypatch.setattr(hysteria, 'host_path', lambda part: '/owned/' + part)
+    monkeypatch.setattr('app.docker_util.inspect', lambda _: {
+        'Config': {'Labels': {'vpnbot.proto': 'hy2'}, 'Cmd': ['server', '-c', hysteria.MOUNT + '/config.json']},
+        'HostConfig': {'NetworkMode': 'host'}, 'State': {'Running': True},
+        'Mounts': [{'Source': '/owned/hy2', 'Destination': hysteria.MOUNT, 'RW': False}]})
+    monkeypatch.setattr(backup, 'restore_protocol', lambda *args: pytest.fail('must not reinstall an existing protocol'))
+
+
+def test_restart_recognizes_completed_hysteria_without_changing_keys(monkeypatch, tmp_path, legacy_copy):
+    _pending_hysteria(monkeypatch, tmp_path, legacy_copy)
+    sent = AsyncMock(return_value=True)
+    monkeypatch.setattr('app.ui.notify', sent)
+    asyncio.run(backup.resume_pending(object()))
+    asyncio.run(backup.resume_pending(object()))
+    assert not Path(backup.PENDING).exists()
+    assert sent.await_count == 1
+    assert 'идентичность проверена' in sent.call_args.args[2]
+    assert 'частично' not in sent.call_args.args[2]
+
+
+def test_incompatible_installed_protocol_stays_paused_without_restart_spam(monkeypatch, tmp_path, legacy_copy):
+    _pending_hysteria(monkeypatch, tmp_path, legacy_copy, matching=False)
+    sent = AsyncMock(return_value=True)
+    monkeypatch.setattr('app.ui.notify', sent)
+    asyncio.run(backup.resume_pending(object()))
+    asyncio.run(backup.resume_pending(object()))
+    assert json.loads(Path(backup.PENDING).read_text())['paused'] is True
+    assert sent.await_count == 1
+    assert 'ожидает проверки' in sent.call_args.args[2]
+    state = backup.pending_summary()
+    with pytest.raises(backup.BackupError):
+        backup.close_pending('stale')
+    backup.close_pending(state['confirmation'])
+    assert not Path(backup.PENDING).exists()
+    assert len(list((tmp_path / 'audit').glob('closed-journal-*.json'))) == 1
+
+
+def test_failed_pending_notification_is_retried_on_next_start(monkeypatch, tmp_path, legacy_copy):
+    _pending_hysteria(monkeypatch, tmp_path, legacy_copy, matching=False)
+    sent = AsyncMock(side_effect=[False, True])
+    monkeypatch.setattr('app.ui.notify', sent)
+    for _ in range(3):
+        asyncio.run(backup.resume_pending(object()))
+    assert sent.await_count == 2
+
+
 def test_modified_staging_cannot_reuse_confirmation(legacy_copy):
     _, _, _, directory = legacy_copy
     inspect_restore(directory)
