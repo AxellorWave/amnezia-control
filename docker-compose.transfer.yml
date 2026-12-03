@@ -15,6 +15,7 @@ services:
     environment:
       CONTROLLER_STANDBY: ${CONTROLLER_STANDBY:-1}
     volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
       - type: bind
         source: ${MIGRATION_DATA_DIR:?stage the encrypted controller package first}
         target: /data

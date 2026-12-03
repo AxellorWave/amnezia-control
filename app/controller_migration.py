@@ -251,6 +251,8 @@ def export_package(path, password, vault, *, include_token=False):
     from . import backup
     from . import detect
     detect.refresh()
+    if not detect.STATE.get('docker'):
+        raise MigrationError('Для полного переноса нужен доступ к Docker исходного сервера')
     archive = backup.create_backup('full', include_token=include_token)
     files = {'full.tar.gz': Path(archive).read_bytes(),
              'secrets/master.key': _read_private(vault.key_file, 1024),
