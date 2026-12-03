@@ -27,6 +27,7 @@ MAX_ENCRYPTED = 120 * 1024 * 1024
 FIXED_FILES = {'full.tar.gz', 'secrets/master.key', 'secrets/tls-password',
                'tls/ca.crt', 'tls/server.crt', 'tls/server.key', 'controller.env'}
 OPTIONAL_FILES = {'subscription/cert.pem', 'subscription/key.pem'}
+EXTRA_FILES = {'handoff.json'}
 
 
 class MigrationError(ValueError):
@@ -41,7 +42,7 @@ def _cipher(password, salt):
 
 
 def _allowed(name):
-    return name in FIXED_FILES | OPTIONAL_FILES or bool(re.fullmatch(r'vault/[a-f0-9-]{36}\.enc', name))
+    return name in FIXED_FILES | OPTIONAL_FILES | EXTRA_FILES or bool(re.fullmatch(r'vault/[a-f0-9-]{36}\.enc', name))
 
 
 def seal(path, files, password, *, final=False):
@@ -163,6 +164,9 @@ def copy_managed_database(source_path, destination_path):
         if source.execute("SELECT 1 FROM sqlite_master WHERE name='sqlite_sequence'").fetchone():
             for name, sequence in source.execute('SELECT name,seq FROM sqlite_sequence'):
                 if name in tables:
+                    destination.execute('INSERT INTO sqlite_sequence(name,seq) SELECT ?,? '
+                                        'WHERE NOT EXISTS(SELECT 1 FROM sqlite_sequence WHERE name=?)',
+                                        (name, sequence, name))
                     destination.execute('UPDATE sqlite_sequence SET seq=MAX(seq,?) WHERE name=?', (sequence, name))
         if destination.execute('PRAGMA foreign_key_check').fetchone():
             raise MigrationError('Связи записей базы повреждены')
@@ -246,13 +250,17 @@ def inspect_package(path, password):
                 'warning': 'Проверка пакета не подтверждает восстановление протоколов или готовность DNS-перехода'}
 
 
-def export_package(path, password, vault, *, include_token=False):
+def export_package(path, password, vault, *, include_token=False, final=False):
     """Prepare a draft without stopping or changing the running installation."""
     from . import backup
     from . import detect
     detect.refresh()
     if not detect.STATE.get('docker'):
         raise MigrationError('Для полного переноса нужен доступ к Docker исходного сервера')
+    receipt = None
+    if final:
+        from .controller_handoff import stopped_source_receipt
+        receipt = stopped_source_receipt()
     archive = backup.create_backup('full', include_token=include_token)
     files = {'full.tar.gz': Path(archive).read_bytes(),
              'secrets/master.key': _read_private(vault.key_file, 1024),
@@ -276,7 +284,13 @@ def export_package(path, password, vault, *, include_token=False):
     env = backup.env_text(include_token)
     env += '\nNODE_CONTROL_URL=' + json.dumps(os.getenv('NODE_CONTROL_URL', '')) + '\n'
     files['controller.env'] = env.encode()
-    seal(path, files, password)
+    if receipt is not None:
+        files['handoff.json'] = canonical(receipt)
+        # Freeze must still hold after collecting protocols and SQLite.
+        from .controller_handoff import stopped_source_receipt
+        if stopped_source_receipt() != receipt:
+            raise MigrationError('Состояние источника изменилось во время копирования')
+    seal(path, files, password, final=final)
     return inspect_package(path, password)
 
 
@@ -322,6 +336,8 @@ def stage_package(path, password, destination, confirmation):
             allowed = set(backup.ENV_KEYS) | {'NODE_CONTROL_URL'}
             values = {key: value for key, value in values.items() if key in allowed and key != 'HOST_DATA_DIR' and value is not None}
             values.update(CONTROLLER_STANDBY='1', DB_PATH='/data/bot.db', SUB_LISTEN='127.0.0.1')
+            values['COMPOSE_FILE'] = ':'.join(('docker-compose.yml', 'docker-compose.management.yml',
+                'docker-compose.node-control.yml', 'docker-compose.server-routes.yml', 'docker-compose.transfer.yml'))
             values.update(MIGRATION_DATA_DIR=str(target / 'data'),
                           SERVER_VAULT_HOST_DIR=str(target / 'private/credentials'),
                           SERVER_VAULT_HOST_KEY_DIR=str(target / 'private/key'),
@@ -330,9 +346,12 @@ def stage_package(path, password, destination, confirmation):
             if not values.get('BOT_TOKEN'):
                 values['BOT_TOKEN'] = '1:standby'
             write_private(target / 'controller.env.standby', ''.join(key + '=' + json.dumps(value, ensure_ascii=False) + '\n' for key, value in values.items()).encode())
-            state = {'version': 1, 'id': manifest['id'], 'phase': 'standby', 'package_phase': manifest['phase'],
+            state = {'version': 1, 'id': str(uuid.uuid4()), 'phase': 'standby', 'package_phase': manifest['phase'],
                      'confirmation': confirmation, 'completed': ['package_validated', 'data_staged'],
                      'required': plan['next'][1:]}
+            state['subscription_certificate'] = plan['subscription_certificate']
+            state['origin'] = 'staged'
+            state['source_created_at'] = manifest['created_at']
             write_private(target / 'data/controller-migration.json', canonical(state))
             write_private(target / 'migration-plan.json', canonical(plan))
         except Exception:
@@ -350,6 +369,16 @@ def standby(path=None):
     if not marker.exists():
         return False
     try:
-        return json.loads(marker.read_text()).get('phase') != 'active'
+        value = json.loads(marker.read_text())
+        return value.get('version') != 1 or bool(value.get('incomplete')) or value.get('phase') != 'active'
     except Exception:
         return True  # A broken handoff marker must never enable a second poller.
+
+
+def local_setup_allowed(path=None):
+    marker = Path(path) if path is not None else Path(os.getenv('DB_PATH', 'bot.db')).absolute().parent / 'controller-migration.json'
+    try:
+        value = json.loads(marker.read_text())
+        return value.get('version') == 1 and value.get('phase') == 'standby' and not value.get('incomplete') and not value.get('final_data') and not value.get('finalizing')
+    except Exception:
+        return False

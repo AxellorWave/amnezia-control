@@ -134,8 +134,13 @@ def test_broken_standby_marker_never_enables_polling(tmp_path):
     marker = tmp_path / 'controller-migration.json'
     marker.write_text('broken')
     assert migration.standby(marker)
-    marker.write_text('{"phase":"active"}')
+    marker.write_text('{"version":1,"phase":"active"}')
     assert not migration.standby(marker)
+    for value in ({'phase': 'active'}, {'version': 99, 'phase': 'active'},
+                  {'version': 1, 'phase': 'active', 'incomplete': True}):
+        marker.write_text(json.dumps(value))
+        assert migration.standby(marker)
+        assert not migration.local_setup_allowed(marker)
 
 
 def test_standby_main_never_creates_a_telegram_client_or_detects_protocols(monkeypatch):

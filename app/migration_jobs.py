@@ -64,6 +64,8 @@ def _desired_network(conn):
 def enqueue_target(store, kind, *, request_id):
     migrate(store.conn)
     marker = _marker(store.conn)
+    if marker.get('final_data') or marker.get('finalizing'):
+        raise ValueError('final handoff is already pending; local setup is locked')
     if kind == 'network':
         desired = _desired_network(store.conn)
     elif kind == 'protocols':
