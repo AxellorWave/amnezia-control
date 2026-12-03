@@ -337,6 +337,22 @@ start_bot() {
   fi
   printf '%s--- последние строки лога ---%s\n' "$C_C" "$C_0"
   docker logs --tail 20 "$BOT_CONTAINER" 2>&1 || true
+  sync_foreign_alerts
+}
+
+# Зарубежный сервер сам пишет админам, если оба канала легли (только отправка, без polling).
+sync_foreign_alerts() {
+  [[ -n "$(env_get "$INSTALL_DIR/.env" SERVER_VAULT_HOST_DIR)" ]] || return 0
+  local out
+  if out="$(manage_cli foreign-alerts 2>&1)"; then
+    ok "Уведомления с зарубежного сервера настроены"
+  elif [[ "$out" == *node_update_required* ]]; then
+    info "Чтобы зарубежный сервер сам сообщал о падении обоих каналов, обнови его исполнитель:"
+    info "sudo bash $INSTALL_DIR/deploy.sh --update-executor (ответь «да» на вопрос о зарубежном сервере)."
+  elif [[ "$out" != *no_managed_foreign_node* ]]; then
+    warn "Уведомления с зарубежного сервера не настроены: $(printf '%s' "$out" | tail -1)"
+  fi
+  return 0
 }
 
 summary() {
@@ -1216,7 +1232,7 @@ main() {
       need_root "$@"; installed || die "Установка не найдена."
       step "Обновление исполнителя на этом сервере"
       update_executor local
-      if yes_no "Обновить исполнитель и на зарубежном сервере?" n; then update_executor foreign; fi
+      if yes_no "Обновить исполнитель и на зарубежном сервере?" n; then update_executor foreign; sync_foreign_alerts; fi
       return ;;
     "") ;;
     *) usage; die "Неизвестный параметр: $1" ;;

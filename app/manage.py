@@ -103,6 +103,8 @@ def main():
     update_auth.add_argument('--key-file')
     update.add_argument('--trusted-fingerprint', action='append')
     update.add_argument('--approve-plan', action='store_true')
+    alerts = commands.add_parser('foreign-alerts', help='let the foreign node message administrators when both links are down')
+    alerts.add_argument('node_id', nargs='?', default=None)
     for name, text in (("purge-foreign", "remove everything installed on the foreign node, after a preview"),
                        ("purge-local", "remove the host-level parts installed on this controller host, after a preview")):
         purge = commands.add_parser(name, help=text)
@@ -205,6 +207,11 @@ def main():
                                links_preview(store, job["id"]) if job["step"] == "approve_links" else
                                preview_details(store, job["id"]) if job["step"] == "approve_setup" else approval_details(store, job["id"]))
                     print(json.dumps(details))
+            elif args.command == 'foreign-alerts':
+                from .config import ADMIN_IDS, BOT_TOKEN
+                from .server_purge import configure_alerts, foreign_node
+                result = configure_alerts(store, configured_vault(), foreign_node(store.conn, args.node_id), BOT_TOKEN, ADMIN_IDS)
+                print(json.dumps(result, ensure_ascii=False))
             elif args.command in ("purge-foreign", "purge-local"):
                 from .server_purge import foreign_node, preview, purge
                 logical = "local" if args.command == "purge-local" else foreign_node(store.conn, args.node_id)
