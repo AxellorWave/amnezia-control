@@ -309,15 +309,22 @@ def stage_package(path, password, destination, confirmation):
             write_private(target / 'private/key/master.key', (root / 'secrets/master.key').read_bytes())
             write_private(target / 'private/tls-password/key-password', (root / 'secrets/tls-password').read_bytes())
             write_private(target / 'import/full.tar.gz', (root / 'full.tar.gz').read_bytes())
+            write_private(target / 'data/controller-transfer/full.tar.gz', (root / 'full.tar.gz').read_bytes())
             for name in OPTIONAL_FILES:
                 if (root / name).exists():
                     write_private(target / 'import' / name, (root / name).read_bytes())
+                    write_private(target / 'data/controller-transfer' / name, (root / name).read_bytes())
             from dotenv import dotenv_values
             import io
             values = dotenv_values(stream=io.StringIO((root / 'controller.env').read_text()), interpolate=False)
             allowed = set(backup.ENV_KEYS) | {'NODE_CONTROL_URL'}
             values = {key: value for key, value in values.items() if key in allowed and key != 'HOST_DATA_DIR' and value is not None}
             values.update(CONTROLLER_STANDBY='1', DB_PATH='/data/bot.db', SUB_LISTEN='127.0.0.1')
+            values.update(MIGRATION_DATA_DIR=str(target / 'data'),
+                          SERVER_VAULT_HOST_DIR=str(target / 'private/credentials'),
+                          SERVER_VAULT_HOST_KEY_DIR=str(target / 'private/key'),
+                          NODE_TLS_BUNDLE_DIR=str(target / 'private/tls'),
+                          NODE_TLS_PASSWORD_DIR=str(target / 'private/tls-password'))
             if not values.get('BOT_TOKEN'):
                 values['BOT_TOKEN'] = '1:standby'
             write_private(target / 'controller.env.standby', ''.join(key + '=' + json.dumps(value, ensure_ascii=False) + '\n' for key, value in values.items()).encode())

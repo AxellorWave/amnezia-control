@@ -43,6 +43,7 @@ usage() {
   bash deploy.sh --update       обновить код и пересобрать без вопросов
   bash deploy.sh --reconfigure  заново заполнить .env (текущие значения — по умолчанию)
   bash deploy.sh --uninstall    остановить и удалить контейнер бота (VPN-контейнеры не трогаются)
+  bash deploy.sh --stage-controller PACKAGE.acm  подготовить новый VPS в standby из пакета переноса
   bash deploy.sh -h             эта справка
 
 Переменные: INSTALL_DIR, REPO_URL, BRANCH, NONINTERACTIVE=1 (+ BOT_TOKEN, ADMIN_IDS, VPN_HOST, ...).
@@ -407,17 +408,54 @@ uninstall() {
 }
 
 # ============================================================ main ===
+stage_controller() {
+  local package="$1" parent destination
+  [[ -f "$package" && ! -L "$package" ]] || die "Нет обычного файла пакета: $package"
+  package="$(realpath "$package")"
+  parent="${MIGRATION_WORK_DIR:-/root/amnezia-controller-transfers}"
+  [[ "$parent" == /* && "$(realpath -m "$parent")" == "$parent" ]] || die "Укажите абсолютный MIGRATION_WORK_DIR без symlink"
+  install -d -m 700 "$parent"
+  destination="$parent/standby-$(date -u +%Y%m%dT%H%M%SZ)"
+  [[ ! -e "$destination" ]] || die "Каталог назначения уже существует"
+  step "Проверка зашифрованного пакета и подготовка standby"
+  (cd "$INSTALL_DIR" && docker build -t amnezia-controller-bootstrap:local .)
+  docker run --rm -it --mount "type=bind,src=$package,dst=/migration-package.acm,readonly" \
+    --mount "type=bind,src=$parent,dst=$parent" amnezia-controller-bootstrap:local \
+    python -m app.migrate_controller prepare /migration-package.acm --destination "$destination"
+  [[ ! -e "$INSTALL_DIR/.env" ]] || die "Во время подготовки появился .env; существующую установку не перезаписываю"
+  install -m 600 "$destination/controller.env.standby" "$INSTALL_DIR/.env"
+  local compose=(docker compose --project-directory "$INSTALL_DIR" --env-file "$INSTALL_DIR/.env"
+    -f "$INSTALL_DIR/docker-compose.yml" -f "$INSTALL_DIR/docker-compose.management.yml"
+    -f "$INSTALL_DIR/docker-compose.node-control.yml" -f "$INSTALL_DIR/docker-compose.server-routes.yml"
+    -f "$INSTALL_DIR/docker-compose.transfer.yml")
+  "${compose[@]}" up -d --build bot worker node-controller
+  step "Standby запущен; Telegram polling выключен"
+  info "Данные и служебные секреты: $destination (каталоги разделены, права закрыты)."
+  info "Для локальной подготовки выполни в каталоге $INSTALL_DIR:"
+  info "docker compose -f docker-compose.yml -f docker-compose.management.yml -f docker-compose.node-control.yml -f docker-compose.server-routes.yml -f docker-compose.transfer.yml exec worker python -m app.manage migration-wizard --address НОВЫЙ_РОССИЙСКИЙ_IP --password"
+  info "Мастер предложит проверку SSH-отпечатка и покажет прогресс. Для ключа вместо --password укажи --key-file /путь/в/контейнере."
+  info "Старый VPS и DNS пока не меняй. После тестов нужен отдельный финальный снимок и переход."
+}
+
 main() {
-  local mode=install
+  local mode=install package=""
   case "${1:-}" in
     -h|--help) usage; exit 0 ;;
     --update) mode=update ;;
     --reconfigure) mode=reconfigure ;;
     --uninstall) mode=uninstall ;;
+    --stage-controller) mode=stage; package="${2:-}" ;;
     "") ;;
     *) usage; die "Неизвестный параметр: $1" ;;
   esac
   need_root "$@"
+  if [[ "$mode" == stage ]]; then
+    [[ -n "$package" && -f "$package" ]] || die "Укажи путь к зашифрованному пакету .acm"
+    [[ ! -e "$INSTALL_DIR/.env" && ! -e "$INSTALL_DIR/data/bot.db" ]] || die "На этом хосте уже есть установка. Для переезда нужен новый каталог/чистый VPS; данные не изменены."
+    if command -v docker >/dev/null 2>&1 && docker container inspect "$BOT_CONTAINER" >/dev/null 2>&1; then
+      die "Найден существующий контейнер бота. Сначала нужна инвентаризация, установка поверх запрещена."
+    fi
+  fi
 
   printf '%s%sУстановка VPN-бота%s\n' "$C_BOLD" "$C_C" "$C_0"
   [[ "$mode" == uninstall ]] && { uninstall; exit 0; }
@@ -429,6 +467,7 @@ main() {
 
   step "Код бота"
   fetch_repo
+  [[ "$mode" != stage ]] || { stage_controller "$package"; return; }
 
   local envf="$INSTALL_DIR/.env"
   if [[ "$mode" == update ]]; then

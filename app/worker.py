@@ -18,6 +18,7 @@ from .server_routes import migrate as migrate_routes
 from .server_route_jobs import routes_dispatch, inventory_dispatch
 from .vless_links import migrate as migrate_vless, links_dispatch
 from .node_resources import start_sampler
+from .migration_jobs import migrate as migrate_transfer_jobs, dispatch as target_dispatch
 
 
 def main():
@@ -32,11 +33,9 @@ def main():
     for signum in (signal.SIGTERM, signal.SIGINT):
         signal.signal(signum, lambda *_: stop.set())
     from .controller_migration import standby
-    if standby():
-        logging.info('Controller standby: queued management and certificate maintenance are disabled')
-        if not args.once:
-            stop.wait()
-        return
+    restricted = standby()
+    if restricted:
+        logging.info('Controller standby: only local setup tasks are allowed; foreign management and certificate maintenance are disabled')
     store = JobStore(path)
     migrate_setup(store.conn)
     migrate_agent(store.conn)
@@ -45,16 +44,23 @@ def main():
     migrate_checks(store.conn)
     migrate_routes(store.conn)
     migrate_vless(store.conn)
-    sampler = start_sampler(path, stop) if not args.once else None
-    handlers = {"inventory": inventory_dispatch(), "bootstrap": setup_handler(), "adopt": setup_handler(),
-                "configure_links": links_dispatch(), "apply_routes": routes_dispatch()}
+    migrate_transfer_jobs(store.conn)
+    sampler = start_sampler(path, stop) if not args.once and not restricted else None
+    handlers = {"inventory": inventory_dispatch(), "bootstrap": setup_handler(), "adopt": target_dispatch(setup_handler()),
+                "configure_links": target_dispatch(links_dispatch()), "apply_routes": routes_dispatch()}
     try:
         rotation_checked = 0
         while not stop.is_set():
-            processed = run_once(store, handlers)
+            processed = run_once(store, handlers, node_id='local' if restricted else None)
             try:
                 vault = configured_vault()
                 cleanup_credentials(store, vault)
+                if restricted:
+                    if args.once:
+                        break
+                    if not processed:
+                        stop.wait(1)
+                    continue
                 if store.clock() - rotation_checked > 3600:
                     rotation_checked = store.clock()
                     schedule_rotations(store, vault)
