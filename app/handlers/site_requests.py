@@ -1,5 +1,6 @@
 """Private user reports and administrator review, without route mutation."""
 from datetime import datetime
+import sqlite3
 import uuid
 
 from aiogram import F, Router
@@ -9,10 +10,11 @@ from aiogram.fsm.state import State, StatesGroup
 
 from .. import site_requests as store
 from ..config import ADMIN_IDS
-from ..db import db
+from ..db import DB_PATH
 from ..ui import btn, em, esc, kb, notify, show
 
 router = Router()
+db = store.connect(DB_PATH)
 
 
 class Report(StatesGroup):
@@ -147,6 +149,8 @@ async def callback(cb, state: FSMContext):
             raise ValueError('Действие не найдено.')
     except PermissionError:
         return await cb.answer('Нет доступа к этой заявке', show_alert=True)
+    except sqlite3.OperationalError:
+        return await cb.answer('Не удалось сохранить заявку. Повтори действие через несколько секунд.', show_alert=True)
     except ValueError as error:
         if str(error).startswith(('Заявки уже', 'Заявка уже')):
             return await cb.answer(str(error), show_alert=True)
@@ -195,3 +199,5 @@ async def input_message(message, state: FSMContext):
         await show(message, '<p>' + esc(str(error)) + '</p>', kb([btn('Отмена', 'sr:mine:0', icon='no')]))
     except PermissionError:
         await state.clear()
+    except sqlite3.OperationalError:
+        await show(message, '<p>База временно недоступна. Повтори сообщение через несколько секунд.</p>')
