@@ -72,7 +72,7 @@ def _run_stage(store, name, title, producer, *, refresh=False):
     return identifier
 
 
-def _ssh_stage(store, stage, title, node, *, cache, inventory=False, refresh=False):
+def _ssh_stage(store, stage, title, node, *, cache, inventory=False, refresh=False, run=None):
     from .server_inventory import configured_vault, enqueue_inventory
     from .node_setup import enqueue_setup
     from .ssh import HostTrust, Target
@@ -93,7 +93,7 @@ def _ssh_stage(store, stage, title, node, *, cache, inventory=False, refresh=Fal
         except Exception:
             vault.delete(credential)
             raise
-    identifier = _run_stage(store, stage, title, produce, refresh=refresh)
+    identifier = (run or _run_stage)(store, stage, title, produce, refresh=refresh)
     used = json.loads(store.get(identifier)['parameters']).get('credential_ref')
     if used:
         reference.append(used)
@@ -314,6 +314,168 @@ def configure(store, *, edit_foreign_ssh=False, edit_local_ssh=False):
         cache.clear()
 
 
+# ---------------------------------------------------- foreign node replacement
+REPLACE_RETRY = 'Повтори пункт меню «Заменить зарубежный сервер»: завершённые этапы не повторяются.'
+NO_EGRESS = ('Российский сервер уже переключён на новый зарубежный сервер, а прежние каналы удалены: '
+             'бот не отвечает в Telegram, сайты из «зарубежного» списка у пользователей недоступны. '
+             'Прямые маршруты и VPN-протоколы работают. ' + REPLACE_RETRY)
+UNBIND_KINDS = {'container': 'контейнер канала', 'file': 'файл канала', 'egress_binding': 'защищённый EXIT бота'}
+
+
+def _replacement_runner(identifier):
+    def run(store, name, title, producer, *, refresh=False):
+        from .foreign_replacement import enqueue_stage
+        from .target_wizard import wait
+        job = enqueue_stage(store, identifier, name, producer, refresh=refresh)
+        print(title + ' · задача ' + job, flush=True)
+        wait(store, job)
+        return job
+    return run
+
+
+def _new_foreign(store, row):
+    from .foreign_replacement import set_new_node
+    from .server_inventory import register_target
+    from .ssh import HostTrust
+    if row['new_node']:
+        return row['new_node']
+    target = _target('Новый зарубежный сервер: межсерверная связь и выход в интернет')
+    trust = HostTrust(store.conn)
+    for other in (row['old_node'], 'local'):
+        host = trust.get(other)
+        if host and host['address'] == target.address:
+            raise WizardError('Нужен другой VPS: этот адрес уже используется каскадом')
+    with store._write():
+        try:
+            node = register_target(store, str(uuid.uuid4()), target)
+        except ValueError:
+            raise WizardError('Этот SSH-адрес уже зарегистрирован для другого узла') from None
+        set_new_node(store, row['id'], node)
+    return node
+
+
+def _rebind_local(store, row, node):
+    """The point of no return: local links move from the old node to the new one."""
+    from . import foreign_replacement as replacement
+    from .server_inventory import configured_vault
+    vault = configured_vault()
+    values = replacement.endpoints(store.conn, node)
+    plan = replacement.unbind_preview(store, vault, values)
+    print('Перепривязка российского сервера к новому зарубежному серверу '
+          f"(EXIT {values['exit']}, LINK-A {values['link_a']}, LINK-B {values['link_b']}).", flush=True)
+    print('Будет удалено и изменено только это:', flush=True)
+    for item in plan['items']:
+        print('   - %s: %s' % (UNBIND_KINDS.get(item['kind'], item['kind']), item['name']), flush=True)
+    if not plan['items']:
+        print('   (прежних каналов уже нет)', flush=True)
+    for item in plan.get('skipped', []):
+        print('   ~ не наше, мешает: ' + item['name'], flush=True)
+    if plan.get('skipped'):
+        raise WizardError('Имя канала занято чужим контейнером; удали его вручную и повтори')
+    print('VPN-протоколы (AmneziaWG, VLESS, Hysteria) и прямые маршруты не трогаются. С этого шага до '
+          'подключения новых каналов (обычно несколько минут) бот не отвечает в Telegram, а сайты из '
+          '«зарубежного» списка недоступны. Вернуться к прежнему серверу после этого шага нельзя.', flush=True)
+    if row['state'] == 'preparing':
+        if input('Перепривязать российский сервер? Введи ЗАМЕНИТЬ: ').strip() != 'ЗАМЕНИТЬ':
+            raise WizardError('Перепривязка отменена; работает прежний зарубежный сервер. ' + REPLACE_RETRY)
+    elif not _yes('Продолжить начатую перепривязку?'):
+        raise WizardError('Перепривязка не завершена. ' + NO_EGRESS)
+    result = replacement.unbind(store, vault, row['id'], plan['token'], values)
+    if not result.get('complete'):
+        failed = [entry['name'] for entry in result.get('results', []) if entry.get('result') == 'failed']
+        raise WizardError('Удалено не всё: ' + ', '.join(failed) + '. ' + NO_EGRESS)
+    replacement.switch(store, row['id'])
+    print('Российский сервер отвязан от прежнего зарубежного сервера; база переключена на новый.', flush=True)
+
+
+def _reapply_policy(store):
+    """Apply the current user policy again, now proven through the new EXIT."""
+    from .server_route_jobs import enqueue_policy
+    from .server_routes import build_preview, migrate, save_draft
+    migrate(store.conn)
+    current = store.conn.execute('''SELECT v.policy,v.origins,v.selection FROM server_route_settings s
+        JOIN server_route_versions v ON v.id=s.current_version WHERE s.singleton=1''').fetchone()
+    if current:
+        selection = json.loads(current[2])
+        preview = {'policy': json.loads(current[0]), 'services': selection['services'],
+                   'manual_foreign': selection['manual_foreign'], 'origins': json.loads(current[1])}
+    else:
+        preview = build_preview(store.conn, {}, [])
+    identifier, digest = save_draft(store.conn, preview)
+    # The same lists were already reviewed and applied; only the EXIT changed.
+    return enqueue_policy(store, identifier, digest[:16], request_id=str(uuid.uuid4()), accept_wide=True)
+
+
+def _control_url(store):
+    url = os.environ.get('NODE_CONTROL_URL', '').strip()
+    if url:
+        return url
+    authority = store.conn.execute('SELECT hostname FROM controller_identity WHERE singleton=1').fetchone()
+    if not authority:
+        raise WizardError('Не настроен адрес служебной связи (NODE_CONTROL_URL)')
+    return f'https://{authority[0]}:18443'
+
+
+def _finish_replacement(store, row, node):
+    from .node_agent_setup import enqueue_agent
+    from .server_inventory import configured_vault
+    from .vless_links import enqueue_vless
+    run = _replacement_runner(row['id'])
+    run(store, 'vless', 'Новые VLESS-каналы и выход Telegram через новый EXIT',
+        lambda: enqueue_vless(store, configured_vault(), node, action='connect', request_id=str(uuid.uuid4())))
+    print('Бот снова на связи с Telegram через новый зарубежный сервер.', flush=True)
+    run(store, 'policy', 'Серверная политика пользователей через новый EXIT', lambda: _reapply_policy(store))
+    url = _control_url(store)
+    run(store, 'agent', 'Агент нового зарубежного сервера',
+        lambda: enqueue_agent(store, configured_vault(), node, url, request_id=str(uuid.uuid4())))
+
+
+def replace_foreign(store):
+    """Swap the foreign node of a working cascade; every stage can be resumed."""
+    from . import foreign_replacement as replacement
+    from .server_inventory import configured_vault
+    row = replacement.open_replacement(store.conn)
+    cache = {}
+    try:
+        if row is None:
+            old = replacement.current_foreign(store.conn)
+            if not replacement.local_ready(store, configured_vault()):
+                raise WizardError('node_update_required: сначала обнови исполнитель на этом сервере')
+            print('Замена зарубежного сервера. Пока новый сервер проверяется и готовится, прежний продолжает '
+                  'работать. Пользователи и их конфиги остаются: они подключаются к российскому серверу.', flush=True)
+            print('Новому VPS нужны три публичных IPv4 (EXIT, LINK-A, LINK-B) и вход root или sudo.', flush=True)
+            if not _yes('Начать замену?'):
+                raise WizardError('Замена не начата; ничего не изменено')
+            row = replacement.start(store, old)
+        else:
+            print('Продолжается начатая замена зарубежного сервера.', flush=True)
+        if row['state'] == 'preparing':
+            node = _new_foreign(store, row)
+            row = replacement.open_replacement(store.conn)
+            run = _replacement_runner(row['id'])
+            no_roles = not store.conn.execute('SELECT 1 FROM node_endpoints WHERE node_id=?', (node,)).fetchone()
+            inventory = _ssh_stage(store, 'inventory', 'Проверка нового зарубежного сервера', node,
+                                   inventory=True, cache=cache, refresh=no_roles, run=run)
+            taken_over = _take_over(store, node, cache)
+            _roles(store, node, inventory, taken_over=taken_over)
+            _ssh_stage(store, 'setup', 'Подготовка нового зарубежного сервера', node, cache=cache, run=run)
+        node = row['new_node'] or replacement.open_replacement(store.conn)['new_node']
+        if row['state'] in ('preparing', 'unbinding'):
+            _rebind_local(store, row, node)
+        try:
+            _finish_replacement(store, row, node)
+        except (WizardError, replacement.ReplacementError, ValueError) as error:
+            raise WizardError(str(error) + '\n' + NO_EGRESS) from None
+        replacement.complete(store, row['id'])
+        print('Замена завершена: каскад работает через новый зарубежный сервер. Прежний сервер больше не '
+              'используется; его можно очистить отдельно.', flush=True)
+        print(json.dumps({'replaced': True, 'old_node': row['old_node'], 'new_node': node}), flush=True)
+    finally:
+        for secret in cache.values():
+            secret.clear()
+        cache.clear()
+
+
 def main():
     parser = argparse.ArgumentParser(description='Fresh cascade bootstrap without Telegram polling')
     commands = parser.add_subparsers(dest='command', required=True)
@@ -327,8 +489,15 @@ def main():
     activate = commands.add_parser('activate')
     activate.add_argument('--environment', required=True)
     activate.add_argument('--confirmed', action='store_true')
+    replace = commands.add_parser('replace-foreign', help='replace the foreign node of a working cascade')
+    replace_mode = replace.add_mutually_exclusive_group()
+    replace_mode.add_argument('--check', action='store_true', help='JSON: whether this host executor must be updated first')
+    replace_mode.add_argument('--status', action='store_true', help='JSON: the open or last completed replacement')
+    replace_mode.add_argument('--cancel', action='store_true', help='abandon a replacement before this host was rebound')
     args = parser.parse_args()
     load_dotenv()
+    if args.command == 'replace-foreign':
+        return _replace_main(parser, args)
     from .cascade_bootstrap import BootstrapError
     from .controller_migration import MigrationError
     try:
@@ -359,6 +528,52 @@ def main():
     except (Exception, KeyboardInterrupt):
         parser.exit(1, 'Этап не завершён. Прогресс сохранён; проверь status и повтори configure. '
                     'Бот автоматически не включается, секреты не выводятся.\n')
+
+
+
+def _replace_main(parser, args):
+    from .foreign_replacement import ReplacementError
+    from .jobs import JobStore
+    database = os.environ.get('DB_PATH', '/data/bot.db')
+    if not Path(database).is_file():
+        parser.exit(1, 'База бота не найдена; замена возможна только на установленном контроллере.\n')
+    store = JobStore(database)
+    try:
+        from . import foreign_replacement as replacement
+        if args.check:
+            from .server_inventory import configured_vault
+            print(json.dumps(dict(replacement.summary(store.conn),
+                                  local_update_required=not replacement.local_ready(store, configured_vault()))), flush=True)
+        elif args.status:
+            print(json.dumps(replacement.summary(store.conn)), flush=True)
+        elif args.cancel:
+            row = replacement.open_replacement(store.conn)
+            if not row:
+                raise WizardError('Незавершённой замены нет')
+            replacement.cancel(store, row['id'])
+            print('Замена отменена; работает прежний зарубежный сервер.', flush=True)
+        else:
+            replace_foreign(store)
+    except (WizardError, ReplacementError) as error:
+        hint = _replace_hint(store)
+        parser.exit(1, str(error) + ('' if hint in str(error) or args.check or args.status else '\n' + hint) + '\n')
+    except UnicodeError:
+        parser.exit(1, 'Не удалось прочитать введённые данные; секреты не выводятся. ' + REPLACE_RETRY + '\n')
+    except ValueError as error:  # A failed or cancelled job: controlled text from the job follower.
+        parser.exit(1, str(error) + '\n' + _replace_hint(store) + '\n')
+    except (Exception, KeyboardInterrupt):
+        parser.exit(1, 'Этап замены не завершён. Прогресс сохранён, секреты не выводятся.\n' + _replace_hint(store) + '\n')
+    finally:
+        store.close()
+
+
+def _replace_hint(store):
+    from .foreign_replacement import summary
+    try:
+        state = summary(store.conn)['state']
+    except Exception:
+        state = None
+    return NO_EGRESS if state in ('unbinding', 'switched') else REPLACE_RETRY
 
 
 if __name__ == '__main__':
