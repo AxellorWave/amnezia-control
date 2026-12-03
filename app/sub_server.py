@@ -14,7 +14,7 @@ from aiohttp import web
 
 from . import detect
 from .access import device_limit
-from .config import (HWID_REQUIRED, HY2_AUTH_PORT, SERVER_NAME, SUB_HOST, SUB_LISTEN, SUB_PORT)
+from .config import (HWID_REQUIRED, SERVER_NAME, SUB_HOST, SUB_LISTEN, SUB_PORT)
 from .db import db, devices_count, now
 from .protocols.registry import SUB_PROTOCOLS
 
@@ -257,26 +257,6 @@ def public_app() -> web.Application:
     return app
 
 
-# ===================================================== auth-хук Hysteria 2 ===
-
-async def hy2_auth(request: web.Request) -> web.Response:
-    """Формат — auth type http из документации Hysteria 2:
-    запрос {"addr", "auth", "tx"}, ответ {"ok": bool, "id": str}."""
-    from .protocols.hysteria import auth_check
-    try:
-        data = await request.json()
-    except Exception:
-        return web.json_response({"ok": False, "id": ""})
-    uid = await asyncio.to_thread(auth_check, str(data.get("auth") or ""))
-    return web.json_response({"ok": bool(uid), "id": uid or ""})
-
-
-def internal_app() -> web.Application:
-    app = web.Application()
-    app.router.add_post("/hy2/auth", hy2_auth)
-    return app
-
-
 def reload_tls() -> bool:
     """Перечитать сертификат подписок (после продления)."""
     paths = tls_paths()
@@ -288,11 +268,8 @@ def reload_tls() -> bool:
 
 async def start(*, standby=False) -> None:
     global _ssl_ctx
-    runner = web.AppRunner(internal_app(), access_log=None)
-    await runner.setup()
-    await web.TCPSite(runner, "127.0.0.1", HY2_AUTH_PORT).start()
-    _runners.append(runner)
-    log.info("auth-хук Hysteria2: http://127.0.0.1:%s/hy2/auth", HY2_AUTH_PORT)
+    # The Hysteria 2 auth hook is served by the worker (app/hy2_auth.py), so
+    # VPN logins keep working while the bot is stopped.
 
     paths = tls_paths()
     if paths:

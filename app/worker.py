@@ -60,6 +60,10 @@ def main():
     migrate_vless(store.conn)
     migrate_transfer_jobs(store.conn)
     sampler = start_sampler(path, stop) if not args.once and not restricted else None
+    if not args.once:
+        from .config import HY2_AUTH_PORT
+        from .hy2_auth import start as start_hy2_auth
+        start_hy2_auth(path, HY2_AUTH_PORT, stop)
     handlers = {"inventory": inventory_dispatch(), "bootstrap": setup_handler(), "adopt": target_dispatch(setup_handler()),
                 "configure_links": target_dispatch(links_dispatch()), "apply_routes": routes_dispatch()}
     try:
