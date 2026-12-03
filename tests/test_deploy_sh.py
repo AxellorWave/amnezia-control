@@ -77,14 +77,6 @@ def test_help():
     assert r.returncode == 0 and "--update" in r.stdout
 
 
-def test_handoff_script_syntax_and_help():
-    script = os.path.join(ROOT, 'migrate-switch.sh')
-    subprocess.run(['bash', '-n', script], check=True)
-    result = subprocess.run(['bash', script, '--help'], capture_output=True, text=True, timeout=5)
-    assert result.returncode == 0
-    assert 'prepare-handoff' in result.stdout and 'resume-source' in result.stdout
-
-
 LAYERED = ("docker-compose.yml:docker-compose.management.yml:docker-compose.node-control.yml:"
            "docker-compose.server-routes.yml:docker-compose.transfer.yml:docker-compose.egress.yml")
 
@@ -165,7 +157,6 @@ exec() { echo "exec: $*"; exit 0; }
 show_status() { echo status; }
 make_backup() { echo "backup:${1:-local}"; }
 show_logs() { echo logs; }
-migration_help() { echo migration; }
 uninstall() { echo uninstall; }
 '''
 
@@ -175,9 +166,9 @@ uninstall() { echo uninstall; }
     ("installed", "3", "exec: bash /x/deploy.sh --reconfigure"),
     ("installed", "2 4 2 0", "status\nmenu: Что сделать?\nmenu: Резервная копия\nbackup:send"),
     ("installed", "7", "uninstall"),
+    ("installed", "6", "exec: bash /x/deploy.sh --migrate"),
     ("bootstrap", "1", "exec: bash /x/deploy.sh --cascade"),
     ("fresh", "1", "exec: bash /x/deploy.sh --cascade"),
-    ("fresh", "2 /root/p.acm", "exec: bash /x/deploy.sh --stage-controller /root/p.acm"),
     ("fresh", "0", "menu: На этом сервере бота нет"),
 ])
 def test_menu_routes_choices(tmp_path, layout, answers, expected):
@@ -215,3 +206,152 @@ def test_no_terminal_keeps_unattended_routing(tmp_path):
                  'install_packages() { :; }; install_docker() { :; }; detect_os() { :; }; fetch_repo() { :; }; main',
                  {"INSTALL_DIR": str(install)})
     assert "normalized" in result.stdout
+
+
+HANDOFF_STUBS = '''
+compose_cli() { echo "compose $*"; }
+handoff_cli() { echo "cli $*"; [[ "$1" != inspect ]] || echo '{"confirmation": "0123456789abcdef"}'; }
+'''
+
+
+@pytest.mark.parametrize("op,expected", [
+    ("export-draft", ["cli export /transfer/draft.acm --include-bot-token --password-file /transfer/package.pass"]),
+    ("freeze-export", ["cli freeze --target-receipt /transfer/target-ready.json",
+                       "compose stop bot worker node-controller",
+                       "cli freeze-proof --output /transfer/source-frozen.json",
+                       "cli export /transfer/final.acm --final --include-bot-token --password-file /transfer/package.pass"]),
+    ("apply", ["cli inspect /transfer/final.acm --password-file /transfer/package.pass",
+               "compose stop bot worker node-controller",
+               "cli apply-final /transfer/final.acm --confirmation 0123456789abcdef --password-file /transfer/package.pass",
+               "compose up -d --no-build bot worker node-controller"]),
+    ("activate", ["cli activate --environment /handoff-install/.env --clients-tested",
+                  "compose up -d --no-build bot worker node-controller"]),
+    ("abort", ["compose stop bot worker node-controller",
+               "cli abort-target /transfer/source-frozen.json --output /transfer/target-aborted.json --source-receipt"]),
+    ("resume", ["compose stop bot worker node-controller",
+                "cli resume-source /transfer/target-aborted.json --environment /handoff-install/.env",
+                "compose up -d --no-build bot worker node-controller"]),
+])
+def test_handoff_steps_run_in_order(tmp_path, op, expected):
+    install = tmp_path / "bot"
+    install.mkdir()
+    (install / ".env").write_text("BOT_TOKEN=x\n")
+    result = run(HANDOFF_STUBS + f"handoff_step {op}",
+                 {"INSTALL_DIR": str(install), "TRANSFER_DIR": str(tmp_path / "t")})
+    assert result.returncode == 0, result.stderr
+    lines = [line for line in result.stdout.splitlines() if line.startswith(("cli", "compose stop", "compose up"))]
+    assert [line for line in lines if not line.startswith("cli inspect")] == [e for e in expected if not e.startswith("cli inspect")]
+    assert (tmp_path / "t").stat().st_mode & 0o777 == 0o700
+
+
+def test_handoff_abort_uses_final_package_when_present(tmp_path):
+    install = tmp_path / "bot"
+    install.mkdir()
+    (install / ".env").write_text("x=1\n")
+    (tmp_path / "t").mkdir()
+    (tmp_path / "t" / "final.acm").write_text("x")
+    result = run(HANDOFF_STUBS + "handoff_step abort", {"INSTALL_DIR": str(install), "TRANSFER_DIR": str(tmp_path / "t")})
+    assert "cli abort-target /transfer/final.acm --output /transfer/target-aborted.json --password-file" in result.stdout
+
+
+def test_dns_pending_requires_both_resolvers(tmp_path):
+    script = '''
+dig() { case "$*" in *"vpn.example.com @1.1.1.1"*|*"vpn.example.com @8.8.8.8"*) echo 9.9.9.9 ;;
+        *"sub.example.com @1.1.1.1"*) echo 9.9.9.9 ;; *) echo 1.1.1.1 ;; esac; }
+dns_pending 9.9.9.9 vpn.example.com sub.example.com
+'''
+    assert run(script).stdout.split() == ["sub.example.com"]
+
+
+MIGRATE_STUBS = '''
+log() { echo "$*" >>"$LOG"; }
+installed() { return 0; }
+public_ip() { echo 1.1.1.1; }
+answers=($ANSWERS); turn=0
+ask() { REPLY="${answers[$turn]}"; turn=$((turn + 1)); }
+migration_connect() { MIG_FINGERPRINTS=(SHA256:aaa SHA256:bbb); log "connect $1 $2"; }
+remote() { log "remote $*"; case "$*" in *"echo busy"*) echo free ;; *migration-wizard*) return ${WIZARD_RC:-0} ;;
+  *"--handoff apply"*) return ${APPLY_RC:-0} ;; esac; }
+remote_put() { log "put $2"; }
+remote_get() { log "get $1"; : >"$2"; }
+handoff_step() { log "local $1"; [[ "$1" != freeze-export ]] || : >"$TRANSFER_DIR/final.acm"; }
+migration_hosts() { echo vpn.example.com; }
+wait_dns() { log "dns $*"; return ${DNS_RC:-0}; }
+migration_rollback() { log rollback; }
+'''
+
+
+def _migrate(tmp_path, answers, **env):
+    install = tmp_path / "bot"
+    install.mkdir()
+    (install / ".env").write_text("VPN_HOST=vpn.example.com\n")
+    log = tmp_path / "log"
+    log.write_text("")
+    result = run(MIGRATE_STUBS + "migrate_push", dict({"INSTALL_DIR": str(install), "TRANSFER_DIR": str(tmp_path / "t"),
+                                                        "ANSWERS": answers, "LOG": str(log)}, **env))
+    return result, log.read_text().splitlines()
+
+
+def test_migration_happy_path_order_and_cleanup(tmp_path):
+    result, log = _migrate(tmp_path, "2.2.2.2 22 ДА")
+    assert result.returncode == 0, result.stderr
+    order = [next(i for i, line in enumerate(log) if marker in line) for marker in (
+        "connect 2.2.2.2 22", "local export-draft", "--stage-controller", "ssh-keygen",
+        "migration-wizard", "sed -i", "--handoff prepare", "local freeze-export",
+        "put " + str(tmp_path / "t") + "/final.acm", "--handoff apply", "dns 2.2.2.2 vpn.example.com", "--handoff activate")]
+    assert order == sorted(order)
+    wizard = next(line for line in log if "migration-wizard" in line)
+    assert "--trusted-fingerprint SHA256:aaa --trusted-fingerprint SHA256:bbb" in wizard and "--approve-plan" in wizard
+    assert not (tmp_path / "t" / "package.pass").exists()
+    assert "rollback" not in log
+
+
+def test_migration_removes_temporary_key_when_wizard_fails(tmp_path):
+    result, log = _migrate(tmp_path, "2.2.2.2 22 ДА", WIZARD_RC="1")
+    assert result.returncode != 0
+    assert any("sed -i" in line and "amnezia-migration-temp" in line for line in log)
+    assert not any("freeze-export" in line for line in log)
+
+
+def test_migration_without_confirmation_keeps_source_running(tmp_path):
+    result, log = _migrate(tmp_path, "2.2.2.2 22 нет")
+    assert result.returncode == 0
+    assert not any("freeze" in line for line in log)
+
+
+@pytest.mark.parametrize("variables", [{"APPLY_RC": "1"}, {"DNS_RC": "1"}])
+def test_migration_failures_after_freeze_roll_back(tmp_path, variables):
+    result, log = _migrate(tmp_path, "2.2.2.2 22 ДА", **variables)
+    assert "rollback" in log
+    assert not any("--handoff activate" in line for line in log)
+
+
+def test_migration_refuses_own_address_and_standby(tmp_path):
+    result, _ = _migrate(tmp_path, "1.1.1.1")
+    assert result.returncode != 0 and "IP текущего сервера" in result.stderr
+    install = tmp_path / "bot"
+    (install / ".env").write_text("CONTROLLER_STANDBY=1\n")
+    result = run(MIGRATE_STUBS + "migrate_push", {"INSTALL_DIR": str(install), "LOG": str(tmp_path / "log"), "ANSWERS": ""})
+    assert result.returncode != 0 and "режиме ожидания" in result.stderr
+
+
+def test_unattended_staging_passes_password_file_without_tty(tmp_path):
+    install = tmp_path / "bot"
+    install.mkdir()
+    package = tmp_path / "draft.acm"
+    package.write_text("x")
+    script = '''
+docker() { echo "docker $*" >>"$LOG"; [[ "$1" != run ]] || { mkdir -p "$DEST/data" "$DEST/private"; : >"$DEST/controller.env.standby"; }; }
+date() { echo 20260101T000000Z; }
+stage_controller "$PKG"
+'''
+    log = tmp_path / "log"
+    state = tmp_path / "state"
+    result = run(script, {"INSTALL_DIR": str(install), "STATE_ROOT": str(state), "PKG": str(package), "LOG": str(log),
+                          "PACKAGE_PASSWORD_FILE": str(tmp_path / "pass"),
+                          "DEST": str(state / "transfer" / "standby-20260101T000000Z")})
+    assert result.returncode == 0, result.stderr
+    call = next(line for line in log.read_text().splitlines() if line.startswith("docker run"))
+    assert " -it " not in call and "--password-file /package.pass" in call
+    assert "dst=/package.pass,readonly" in call
+    assert "migration-wizard" not in result.stdout

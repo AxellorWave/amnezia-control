@@ -41,7 +41,7 @@ usage() {
   bash deploy.sh --cascade      установить новый каскад Россия → Германия через SSH-мастер
   bash deploy.sh --update       обновить код и перезапустить без вопросов
   bash deploy.sh --reconfigure  изменить токен, админов и другие настройки .env
-  bash deploy.sh --stage-controller PACKAGE.acm  подготовить новый VPS в standby из пакета переноса
+  bash deploy.sh --migrate      перенести бота на другой российский сервер (запускать на старом)
   bash deploy.sh --uninstall    остановить и удалить контейнеры бота (VPN-контейнеры не трогаются)
   bash deploy.sh -h             эта справка
 
@@ -422,7 +422,7 @@ with sqlite3.connect((p.parent/"bot.db").as_uri()+"?mode=ro",uri=True) as db:
     [[ ! -L "$marker" ]] || die "Недопустимый symlink состояния мастера."
     [[ ! -e "$INSTALL_DIR/.env" && ! -L "$INSTALL_DIR/.env" \
        && ! -e "$INSTALL_DIR/data/bot.db" && ! -L "$INSTALL_DIR/data/bot.db" ]] \
-      || die "Найдена существующая установка. --cascade не ставит поверх неё; для переезда используй migrate-import.sh."
+      || die "Найдена существующая установка. --cascade не ставит поверх неё; для переезда запусти deploy.sh на старом сервере и выбери «Перенос на другой сервер»."
     [[ ! -d "$INSTALL_DIR/data" || -z "$(ls -A "$INSTALL_DIR/data")" ]] \
       || die "Каталог data не пуст; нужна инвентаризация, данные не изменены."
     [[ ! -e "${CASCADE_PRIVATE_ROOT:-/var/lib/amnezia-control/controller}" \
@@ -582,7 +582,7 @@ info "VPN и подписочный домен должны указывать A
 info "AAAA — запись IPv6. Пользовательский IPv6 блокируется; несовместимую AAAA не публикуй."
 info "CDN proxy для VPN и управляющего порта не включай. Проверь firewall хостера."
 info "Клиентские протоколы и сертификат HTTPS для подписок настраиваются отдельно в админке после запуска бота."
-info "Обычную full-копию можно восстановить через админку; перенос управляемого .acm делается migrate-import.sh."
+info "Обычную full-копию можно восстановить через админку; переезд с другого сервера запускается на старом сервере из меню deploy.sh."
 [[ -f /var/lib/amnezia-control/node/bot-egress-ready.json ]] \
   || die "Защищённый выход Telegram ещё не готов. Устрани причину и повтори --cascade."
 info "Один BOT_TOKEN должен использоваться только этим экземпляром: останови polling прежнего бота, если он существует."
@@ -642,9 +642,13 @@ stage_controller() {
   [[ ! -e "$destination" ]] || die "Каталог назначения уже существует"
   step "Проверка зашифрованного пакета и подготовка standby"
   (cd "$INSTALL_DIR" && docker build -t amnezia-control:local .)
-  docker run --rm -it --mount "type=bind,src=$package,dst=/migration-package.acm,readonly" \
-    --mount "type=bind,src=$work,dst=$work" amnezia-control:local \
-    python -m app.migrate_controller prepare /migration-package.acm --destination "$destination"
+  # Unattended transfer: the source server supplies a random one-time password file.
+  local tty_args=(-it)
+  [[ -z "${PACKAGE_PASSWORD_FILE:-}" ]] || tty_args=()
+  docker run --rm "${tty_args[@]}" --mount "type=bind,src=$package,dst=/migration-package.acm,readonly" \
+    --mount "type=bind,src=$work,dst=$work" ${PACKAGE_PASSWORD_FILE:+--mount "type=bind,src=$PACKAGE_PASSWORD_FILE,dst=/package.pass,readonly"} \
+    amnezia-control:local python -m app.migrate_controller prepare /migration-package.acm --destination "$destination" \
+    ${PACKAGE_PASSWORD_FILE:+--password-file /package.pass}
   [[ ! -e "$envf" ]] || die "Во время подготовки появился .env; существующую установку не перезаписываю"
   # Standard layout: data next to the code (it is what backups contain), secrets in /var/lib.
   rmdir "$INSTALL_DIR/data" 2>/dev/null || true
@@ -660,10 +664,257 @@ stage_controller() {
   (cd "$INSTALL_DIR" && docker compose up -d --build bot worker node-controller)
   step "Standby запущен; Telegram polling выключен"
   info "Данные: $INSTALL_DIR/data; служебные секреты: $private."
+  [[ -z "${PACKAGE_PASSWORD_FILE:-}" ]] || return 0
   info "Для локальной подготовки выполни в каталоге $INSTALL_DIR:"
   info "docker compose exec worker python -m app.manage migration-wizard --address НОВЫЙ_РОССИЙСКИЙ_IP --password"
   info "Мастер предложит проверку SSH-отпечатка и покажет прогресс. Для ключа вместо --password укажи --key-file /путь/в/контейнере."
   info "Старый VPS и DNS пока не меняй. После тестов нужен отдельный финальный снимок и переход."
+}
+
+# ========================================================= перенос ===
+# Перенос контроллера ведёт старый сервер: он ставит новый по SSH, передаёт
+# зашифрованные пакеты и переключает. Этапы на обеих сторонах — `--handoff`.
+TRANSFER_DIR="${TRANSFER_DIR:-/root/amnezia-controller-transfer}"
+HANDOFF_MOUNTS=()
+MIG_SSH=()
+MIG_FINGERPRINTS=()
+
+compose_cli() { docker compose --project-directory "$INSTALL_DIR" --env-file "$INSTALL_DIR/.env" "$@"; }
+
+handoff_cli() {
+  compose_cli run --rm --no-deps --volume /var/run/docker.sock:/var/run/docker.sock \
+    --volume "$INSTALL_DIR:/handoff-install" --volume "${TRANSFER_DIR:?}:/transfer" "${HANDOFF_MOUNTS[@]}" \
+    worker python -m app.migrate_controller "$@"
+}
+
+json_field() {   # json_field KEY < output — поле из последней JSON-строки вывода
+  python3 -c 'import json,sys
+for line in reversed(sys.stdin.read().splitlines()):
+    try:
+        print(json.loads(line)[sys.argv[1]]); break
+    except (ValueError, KeyError, TypeError):
+        pass' "$1"
+}
+
+# Один этап переноса без вопросов: подтверждения собирает ведущий сервер.
+handoff_step() {
+  local op="$1" out confirmation pass=(--password-file /transfer/package.pass)
+  [[ -f "$INSTALL_DIR/.env" ]] || die "Нет установки в $INSTALL_DIR."
+  install -d -m 700 "${TRANSFER_DIR:?}"
+  case "$op" in
+    export-draft)
+      compose_cli build worker >/dev/null
+      handoff_cli export /transfer/draft.acm --include-bot-token "${pass[@]}" ;;
+    prepare)
+      compose_cli build bot worker node-controller >/dev/null
+      handoff_cli prepare-handoff --output /transfer/target-ready.json ;;
+    freeze-export)
+      compose_cli build bot worker node-controller >/dev/null
+      handoff_cli freeze --target-receipt /transfer/target-ready.json
+      compose_cli stop bot worker node-controller
+      handoff_cli freeze-proof --output /transfer/source-frozen.json
+      handoff_cli export /transfer/final.acm --final --include-bot-token "${pass[@]}" ;;
+    apply)
+      out="$(handoff_cli inspect /transfer/final.acm "${pass[@]}")"
+      confirmation="$(printf '%s\n' "$out" | json_field confirmation)"
+      [[ "$confirmation" =~ ^[0-9a-f]{16}$ ]] || die "Финальный пакет не прошёл проверку."
+      compose_cli stop bot worker node-controller
+      handoff_cli apply-final /transfer/final.acm --confirmation "$confirmation" "${pass[@]}"
+      compose_cli up -d --no-build bot worker node-controller ;;
+    activate)
+      HANDOFF_MOUNTS=(--cap-add NET_ADMIN --env BOT_EGRESS_MARK=44050
+        --env BOT_EGRESS_READY_FILE=/egress/bot-egress-ready.json
+        --volume /var/lib/amnezia-control/node/bot-egress-ready.json:/egress/bot-egress-ready.json:ro)
+      handoff_cli activate --environment /handoff-install/.env --clients-tested
+      compose_cli up -d --no-build bot worker node-controller ;;
+    abort)
+      compose_cli stop bot worker node-controller
+      if [[ -f "${TRANSFER_DIR:?}/final.acm" ]]; then
+        handoff_cli abort-target /transfer/final.acm --output /transfer/target-aborted.json "${pass[@]}"
+      else
+        handoff_cli abort-target /transfer/source-frozen.json --output /transfer/target-aborted.json --source-receipt
+      fi ;;
+    resume)
+      compose_cli stop bot worker node-controller
+      handoff_cli resume-source /transfer/target-aborted.json --environment /handoff-install/.env
+      compose_cli up -d --no-build bot worker node-controller ;;
+    status) handoff_cli status ;;
+    *) die "Неизвестный этап переноса: $op" ;;
+  esac
+}
+
+remote() { "${MIG_SSH[@]}" "$@"; }
+remote_put() { remote "umask 077; cat > '$2'" <"$1"; }   # remote_put LOCAL REMOTE
+remote_get() { remote "cat '$1'" >"$2"; }                 # remote_get REMOTE LOCAL
+
+# Открыть одно проверенное SSH-соединение к новому серверу; дальше оно переиспользуется.
+migration_connect() {
+  local address="$1" port="$2" dir fingerprints key
+  dir="${TRANSFER_DIR:?}/ssh"
+  install -d -m 700 "$dir"
+  ssh-keyscan -T 10 -p "$port" "$address" 2>/dev/null >"$dir/known_hosts" || true
+  [[ -s "$dir/known_hosts" ]] || die "Новый сервер $address:$port не отвечает по SSH."
+  fingerprints="$(ssh-keygen -lf "$dir/known_hosts" -E sha256 | awk '{print $2"  "$NF}' | sort -u)"
+  step "Отпечаток SSH нового сервера"
+  printf '%s\n' "$fingerprints" | sed 's/^/   /'
+  info "Сверь его с консолью хостера нового сервера (или с выводом ssh-keygen -lf там)."
+  yes_no "Отпечаток совпадает?" n || die "Перенос отменён до каких-либо изменений."
+  mapfile -t MIG_FINGERPRINTS < <(printf '%s\n' "$fingerprints" | awk '{print $1}')
+  MIG_SSH=(ssh -p "$port" -o UserKnownHostsFile="$dir/known_hosts" -o StrictHostKeyChecking=yes
+    -o ControlMaster=auto -o ControlPath="$dir/cm-%C" -o ControlPersist=2h -o ServerAliveInterval=15
+    -o ConnectTimeout=15)
+  choose "Как входить на новый сервер под root?" "Пароль" "SSH-ключ с этого сервера"
+  case "$REPLY" in
+    1) command -v sshpass >/dev/null || apt_install sshpass
+       ask_secret "Пароль root нового сервера" ""
+       # The password only opens the shared control connection; later calls reuse it.
+       SSHPASS="$REPLY" sshpass -e "${MIG_SSH[@]}" -o PreferredAuthentications=password,keyboard-interactive \
+         -o PubkeyAuthentication=no "root@$address" true || die "Вход по паролю не удался."
+       REPLY=""
+       MIG_SSH+=("root@$address") ;;
+    2) ask "Путь к приватному ключу" "/root/.ssh/id_ed25519"; key="$REPLY"
+       [[ -f "$key" ]] || die "Нет файла $key."
+       MIG_SSH+=(-i "$key" -o IdentitiesOnly=yes -o BatchMode=yes "root@$address")
+       remote true || die "Вход по ключу не удался." ;;
+    *) die "Перенос отменён." ;;
+  esac
+  ok "Соединение с новым сервером установлено"
+}
+
+dns_pending() {   # dns_pending IP HOST... — печатает хосты, которые ещё не указывают на IP
+  local ip="$1" host resolver; shift
+  for host in "$@"; do
+    for resolver in 1.1.1.1 8.8.8.8; do
+      dig +short A "$host" "@$resolver" 2>/dev/null | grep -qx "$ip" || { printf '%s\n' "$host"; break; }
+    done
+  done
+}
+
+wait_dns() {   # wait_dns NEW_IP HOST... — 1, если администратор отменил
+  local ip="$1" pending answer; shift
+  step "DNS"
+  info "Поменяй у DNS-провайдера A-записи на ${C_BOLD}$ip${C_0}:"
+  printf '%s\n' "$@" | sed 's/^/     /'
+  info "AAAA-записи для них не нужны. Скрипт проверяет DNS сам каждые 15 секунд."
+  info "Enter — проверить сейчас, «отмена» — вернуть работу старому серверу."
+  while true; do
+    pending="$(dns_pending "$ip" "$@")"
+    [[ -n "$pending" ]] || { ok "Все записи указывают на $ip"; return 0; }
+    info "Ещё не обновились: $(printf '%s' "$pending" | tr '\n' ' ')"
+    answer=""
+    IFS= read -r -t 15 answer <"$TTY" || true
+    [[ "${answer,,}" != отмена ]] || return 1
+  done
+}
+
+migration_rollback() {
+  local own_ip="$1" tries=0
+  step "Возврат работы старому серверу"
+  remote "bash /opt/amnezia-bot/deploy.sh --handoff abort" \
+    || die "Новый сервер не удалось отключить. Старый остаётся замороженным; ничего не включай вручную. Состояние: deploy.sh --handoff status на обоих."
+  remote_get "${TRANSFER_DIR:?}/target-aborted.json" "${TRANSFER_DIR:?}/target-aborted.json"
+  info "Если A-записи уже переводил — верни их на ${own_ip:-старый IP}; старый сервер проверит DNS перед включением."
+  until handoff_step resume; do
+    tries=$((tries + 1))
+    ((tries < 20)) || die "Старый сервер не включился. Проверь DNS и повтори: deploy.sh --handoff resume"
+    warn "Не получилось (скорее всего DNS ещё указывает на новый сервер). Повтор через 30 секунд…"
+    sleep 30
+  done
+  ok "Старый сервер снова работает. Новый заблокирован для включения."
+}
+
+migration_hosts() {   # домены, которые должны указывать на контроллер
+  local envf="$INSTALL_DIR/.env" value seen=" "
+  for value in "$(env_get "$envf" VPN_HOST)" "$(env_get "$envf" SUB_HOST)" \
+      "$(env_get "$envf" NODE_CONTROL_URL | sed -E 's#^"?https://([^:/"]+).*#\1#')"; do
+    value="${value//\"/}"
+    [[ -z "$value" || "$seen" == *" $value "* ]] && continue
+    seen+="$value "
+    printf '%s\n' "$value"
+  done
+}
+
+migrate_push() {
+  local address port own_ip fp prepared=0 fp_args="" hosts=()
+  local t="${TRANSFER_DIR:?}"
+  installed || die "На этом сервере нет установленного бота."
+  [[ "$(env_get "$INSTALL_DIR/.env" CONTROLLER_STANDBY | tr -d '"')" != 1 ]] \
+    || die "Этот сервер в режиме ожидания: переносить можно только работающий контроллер."
+  step "Перенос бота на другой российский сервер"
+  info "Новый сервер должен быть чистым: Ubuntu или Debian, вход под root. Зарубежный сервер не меняется,"
+  info "пользователи и их конфиги остаются прежними. Бот будет недоступен несколько минут на переключение."
+  while true; do ask "IP нового сервера" ""; is_ip "$REPLY" && break; warn "Нужен IPv4-адрес."; done
+  address="$REPLY"
+  own_ip="$(public_ip || true)"
+  [[ "$address" != "$own_ip" ]] || die "Это IP текущего сервера."
+  while true; do ask "SSH-порт нового сервера" "22"; valid_port "$REPLY" && break; done
+  port="$REPLY"
+  migration_connect "$address" "$port"
+  [[ "$(remote 'test -e /opt/amnezia-bot/.env -o -e /var/lib/amnezia-control/controller && echo busy || echo free')" == free ]] \
+    || die "На новом сервере уже есть установка бота. Нужен чистый сервер."
+
+  step "1/5 Пакет с данными"
+  install -d -m 700 "$t"
+  rm -f "$t/draft.acm" "$t/final.acm" "$t/target-ready.json" "$t/source-frozen.json" "$t/target-aborted.json"
+  (umask 077; head -c 48 /dev/urandom | base64 | tr -d '\n=+/' >"$t/package.pass")
+  handoff_step export-draft >/dev/null
+  ok "Зашифрованный пакет готов (одноразовый пароль, удаляется после переноса)"
+
+  step "2/5 Установка на новый сервер"
+  remote "install -d -m 700 $t"
+  remote_put "$INSTALL_DIR/deploy.sh" "$t/deploy.sh"
+  remote_put "$t/draft.acm" "$t/draft.acm"
+  remote_put "$t/package.pass" "$t/package.pass"
+  remote "INSTALL_DIR=/opt/amnezia-bot PACKAGE_PASSWORD_FILE=$t/package.pass NONINTERACTIVE=1 BRANCH=$BRANCH bash $t/deploy.sh --stage-controller $t/draft.acm" \
+    || die "Установка на новом сервере не удалась. Старый сервер работает как прежде; новый можно переустановить."
+
+  step "3/5 Каналы до зарубежного сервера и протоколы на новом сервере"
+  for fp in "${MIG_FINGERPRINTS[@]}"; do fp_args+=" --trusted-fingerprint $fp"; done
+  remote "set -e; umask 077; mkdir -p /root/.ssh; rm -f $t/setup-key $t/setup-key.pub
+    ssh-keygen -q -t ed25519 -N '' -C amnezia-migration-temp -f $t/setup-key
+    cat $t/setup-key.pub >> /root/.ssh/authorized_keys"
+  remote "cd /opt/amnezia-bot && docker compose run --rm --no-deps -v $t/setup-key:/setup/key:ro worker python -m app.manage migration-wizard --address $address --port $port --username root --key-file /setup/key --approve-plan$fp_args" \
+    && prepared=1
+  # The temporary key only bootstrapped the local executor; remove it in any case.
+  remote "sed -i '/ amnezia-migration-temp\$/d' /root/.ssh/authorized_keys; rm -f $t/setup-key $t/setup-key.pub" || true
+  ((prepared)) || die "Подготовка нового сервера не завершилась. Старый сервер работает как прежде; перенос можно повторить на чистый сервер."
+  ok "Новый сервер готов и ждёт переключения"
+
+  step "4/5 Переключение"
+  info "Сейчас старый бот остановится, данные синхронизируются на новый сервер, затем нужно будет поменять DNS."
+  info "Клиенты VPN на старом сервере продолжат работать до смены DNS."
+  ask "Начать переключение? Введи ДА" ""
+  [[ "$REPLY" == ДА ]] || { info "Переключение не начато. Новый сервер остаётся в ожидании; повтори перенос позже."; return 0; }
+  remote "bash /opt/amnezia-bot/deploy.sh --handoff prepare" >/dev/null
+  remote_get "$t/target-ready.json" "$t/target-ready.json"
+  if ! handoff_step freeze-export >/dev/null; then
+    [[ -f "$t/source-frozen.json" ]] || die "Остановка старого бота не выполнена; он продолжает работу."
+    remote_put "$t/source-frozen.json" "$t/source-frozen.json"
+    migration_rollback "$own_ip"
+    die "Финальный пакет не создан; работа возвращена старому серверу."
+  fi
+  remote_put "$t/final.acm" "$t/final.acm"
+  if ! remote "bash /opt/amnezia-bot/deploy.sh --handoff apply" >/dev/null; then
+    migration_rollback "$own_ip"
+    die "Данные не применились на новом сервере; работа возвращена старому."
+  fi
+  ok "Данные перенесены на новый сервер"
+
+  mapfile -t hosts < <(migration_hosts)
+  wait_dns "$address" "${hosts[@]}" || { migration_rollback "$own_ip"; return 1; }
+
+  step "5/5 Включение нового сервера"
+  info "Проверяются каналы, EXIT, выход Telegram, DNS и свежий отчёт зарубежного сервера."
+  until remote "bash /opt/amnezia-bot/deploy.sh --handoff activate"; do
+    choose "Новый сервер не прошёл проверку перед включением" "Повторить проверку" "Вернуть работу старому серверу"
+    case "$REPLY" in 1) sleep 10 ;; *) migration_rollback "$own_ip"; return 1 ;; esac
+  done
+  remote "rm -f $t/package.pass $t/draft.acm $t/final.acm $t/deploy.sh" || true
+  rm -f "$t/package.pass" "$t/draft.acm" "$t/final.acm"
+  step "Перенос завершён"
+  ok "Бот работает на $address. Отправь ему /start."
+  info "Этот сервер заморожен и сам не включится. Через несколько дней спокойной работы удали с него бота:"
+  info "sudo bash $INSTALL_DIR/deploy.sh → «Удалить бота с этого сервера»."
 }
 
 # ============================================================ меню ===
@@ -726,15 +977,6 @@ show_logs() {
   esac
 }
 
-migration_help() {
-  step "Перенос на другой российский сервер"
-  info "Сейчас перенос идёт в несколько команд; автоматический перенос из этого меню — в работе."
-  info "Подробно: $INSTALL_DIR/docs/migration.md"
-  if yes_no "Создать черновой зашифрованный пакет переноса сейчас? Бот продолжит работать" n; then
-    bash "$INSTALL_DIR/migrate-export.sh" --include-bot-token
-  fi
-}
-
 run_menu() {
   local self="$1"
   if installed; then
@@ -749,21 +991,17 @@ run_menu() {
         4) choose "Резервная копия" "Сохранить на сервере" "Сохранить и отправить админам в Telegram"
            case "$REPLY" in 1) make_backup ;; 2) make_backup send ;; esac ;;
         5) show_logs ;;
-        6) migration_help ;;
+        6) exec bash "$self" --migrate ;;
         7) uninstall; return 0 ;;
       esac
     done
   elif [[ -f "$INSTALL_DIR/data/cascade-bootstrap.json" ]]; then
     choose "Найдена незавершённая установка каскада" "Продолжить установку"
-    [[ "$REPLY" == 1 ]] && exec bash "$self" --cascade
+    if [[ "$REPLY" == 1 ]]; then exec bash "$self" --cascade; fi
   else
-    choose "На этом сервере бота нет. Что сделать?" \
-      "Установить новый каскад (этот сервер + зарубежный)" \
-      "Принять перенос бота с другого сервера (пакет .acm)"
-    case "$REPLY" in
-      1) exec bash "$self" --cascade ;;
-      2) ask "Путь к пакету .acm" ""; exec bash "$self" --stage-controller "$REPLY" ;;
-    esac
+    info "Чтобы перенести сюда работающего бота, запусти deploy.sh на старом сервере и выбери «Перенос на другой сервер»."
+    choose "На этом сервере бота нет. Что сделать?" "Установить новый каскад (этот сервер + зарубежный)"
+    if [[ "$REPLY" == 1 ]]; then exec bash "$self" --cascade; fi
   fi
 }
 
@@ -776,6 +1014,8 @@ main() {
     --uninstall) mode=uninstall ;;
     --stage-controller) mode=stage; package="${2:-}" ;;
     --cascade) mode=cascade; [[ "$#" == 1 ]] || die "У --cascade нет дополнительных аргументов." ;;
+    --migrate) mode=migrate ;;
+    --handoff) need_root "$@"; handoff_step "${2:-}"; return ;;
     "") ;;
     *) usage; die "Неизвестный параметр: $1" ;;
   esac
@@ -818,6 +1058,7 @@ main() {
   fi
   [[ "$mode" != cascade ]] || { cascade_bootstrap_main; return; }
   [[ "$mode" != stage ]] || { stage_controller "$package"; return; }
+  [[ "$mode" != migrate ]] || { have_tty || die "Перенос ведётся в терминале."; migrate_push; return; }
 
   local envf="$INSTALL_DIR/.env"
   [[ -f "$envf" ]] || die "Нет $envf — для новой установки запусти deploy.sh и выбери установку каскада"
