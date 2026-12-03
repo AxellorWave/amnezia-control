@@ -36,6 +36,8 @@ VLESS_IMAGE = "ghcr.io/sagernet/sing-box@sha256:c1e01e2d32bfae60218f9678e7367ed7
 VLESS_MARK = 44061
 VLESS_PORT = 443
 VLESS_HEALTH_PORT = 19090
+NETWORKD_ROUTING = ("# managed amnezia-control routing\n[Network]\n"
+                    "ManageForeignRoutingPolicyRules=no\nManageForeignRoutes=no\n")
 RESOURCE_CAPABILITY = "resources-v1"
 BOT_MARK = 44050
 USER_MARK = 44051
@@ -944,11 +946,30 @@ class Node:
         self.runner.run(["iptables-restore", "--wait", "5", "--noflush"], data=("\n".join(lines) + "\nCOMMIT\n").encode())
 
     def _egress_baseline(self, mode):
+        self._preserve_networkd_routing()
         if mode == "local":
             self._iptables_rule("filter", "OUTPUT", ["-m", "mark", "--mark", str(BOT_MARK), "-m", "comment", "--comment", "amnezia-control-egress-fallback", "-j", "DROP"])
         else:
             for name in ("ac-link-a", "ac-link-b"):
                 self._iptables_rule("filter", "FORWARD", ["-i", name, "-m", "comment", "--comment", "amnezia-control-egress-fallback", "-j", "DROP"])
+
+    def _preserve_networkd_routing(self):
+        # networkd otherwise removes externally installed rules/routes on restart,
+        # including after unattended OS upgrades. Its public addressing stays in
+        # its existing .network files; only foreign cleanup is disabled here.
+        unit = self.prefix / 'usr/lib/systemd/system/systemd-networkd.service'
+        if not unit.exists():
+            return False
+        target = self.path('/etc/systemd/networkd.conf.d/70-amnezia-routing.conf')
+        if target.exists() and not target.read_text().startswith('# managed amnezia-control routing\n'):
+            raise NodeError('foreign_networkd_configuration')
+        if target.exists() and target.read_text() == NETWORKD_ROUTING:
+            return False
+        target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+        write_private(target, NETWORKD_ROUTING.encode(), 0o644)
+        # The next daemon restart reads this before foreign cleanup. Never restart
+        # the machine's network manager from inside a route transaction.
+        return True
 
     def _egress_context(self, node_id, payload, *, validate_public=True):
         if set(payload) != {"exit", "link_a", "link_b", "active"} or payload["active"] not in ("link_a", "link_b"):

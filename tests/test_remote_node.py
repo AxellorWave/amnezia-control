@@ -199,6 +199,26 @@ def test_user_policy_rejects_nonpublic_ipv6_and_shell_text():
             validate_user_policy(dict(base, foreign=[value]))
 
 
+def test_networkd_keeps_external_policy_without_overwriting_other_configuration(node):
+    from app.remote_node import NETWORKD_ROUTING
+    executor, runner = node
+    assert executor._preserve_networkd_routing() is False
+    unit = executor.prefix / 'usr/lib/systemd/system/systemd-networkd.service'
+    unit.parent.mkdir(parents=True)
+    unit.touch()
+    assert executor._preserve_networkd_routing() is True
+    dropin = executor.path('/etc/systemd/networkd.conf.d/70-amnezia-routing.conf')
+    assert dropin.read_text() == NETWORKD_ROUTING
+    stamp = dropin.stat().st_mtime_ns
+    assert executor._preserve_networkd_routing() is False
+    assert dropin.stat().st_mtime_ns == stamp
+    dropin.write_text('[Network]\nManageForeignRoutes=yes\n')
+    with pytest.raises(NodeError, match='foreign_networkd_configuration'):
+        executor._preserve_networkd_routing()
+    assert 'yes' in dropin.read_text()
+    assert not runner.calls
+
+
 def test_failed_user_policy_restores_previous_version(node):
     executor, runner = node
     old = {"foreign": ["8.8.8.8/32"], "direct": [], "mode": "selected_foreign", "ipv6": "blocked"}
