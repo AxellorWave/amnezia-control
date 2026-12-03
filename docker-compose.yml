@@ -1,14 +1,112 @@
+# Russian controller: Telegram bot, management worker and the German agent endpoint.
+# Host paths and modes are set in .env (see .env.example); no extra Compose files.
+x-app: &app
+  build: .
+  image: amnezia-control:local
+  restart: unless-stopped
+  env_file: .env
+
+x-data: &data
+  type: bind
+  source: ${DATA_DIR:-./data}
+  target: /data
+  bind:
+    create_host_path: false
+
+x-vault: &vault
+  type: bind
+  source: ${SERVER_VAULT_HOST_DIR:?SERVER_VAULT_HOST_DIR is not set in .env}
+  target: /vault/credentials
+  bind:
+    create_host_path: false
+
+x-vault-key: &vault-key
+  type: bind
+  source: ${SERVER_VAULT_HOST_KEY_DIR:?SERVER_VAULT_HOST_KEY_DIR is not set in .env}
+  target: /vault/key
+  read_only: true
+  bind:
+    create_host_path: false
+
 services:
   bot:
-    build: .
+    <<: *app
     container_name: amnezia-bot
-    restart: unless-stopped
-    # сеть хоста: бот видит API Xray и Hysteria на 127.0.0.1, а Hysteria — auth-хук бота;
-    # сервер подписок слушает SUB_PORT прямо на хосте
+    # Host network: the bot reaches the Xray/Hysteria APIs on 127.0.0.1 and serves
+    # subscriptions on SUB_PORT. NET_ADMIN marks Bot API sockets for German egress.
     network_mode: host
-    env_file: .env
+    cap_add: [NET_ADMIN]
     environment:
-      - DB_PATH=/data/bot.db
+      DB_PATH: /data/bot.db
+      SERVER_VAULT_DIR: /vault/credentials
+      SERVER_VAULT_KEY_FILE: /vault/key/master.key
+      SERVER_MANAGEMENT_MARK: "44060"
+      BOT_EGRESS_READY_FILE: /egress/bot-egress-ready.json
     volumes:
-      - /var/run/docker.sock:/var/run/docker.sock   # управление контейнерами VPN
-      - ./data:/data                                # база, конфиги протоколов, копии
+      - /var/run/docker.sock:/var/run/docker.sock
+      - *data
+      - *vault
+      - *vault-key
+      # Written by the host egress guard each boot; read only when BOT_EGRESS_MARK=44050.
+      - type: bind
+        source: /var/lib/amnezia-control/node
+        target: /egress
+        read_only: true
+        bind:
+          create_host_path: true
+
+  worker:
+    <<: *app
+    command: [python, -u, -m, app.worker]
+    # Socket marks must be set in the host namespace; veth crossings scrub them,
+    # which would otherwise let user destination rules capture SSH repair.
+    network_mode: host
+    environment:
+      DB_PATH: /data/bot.db
+      SERVER_VAULT_DIR: /vault/credentials
+      SERVER_VAULT_KEY_FILE: /vault/key/master.key
+      SERVER_TLS_DIR: /tls/bundle
+      SERVER_TLS_PASSWORD_FILE: /tls/password/key-password
+      SERVER_MANAGEMENT_MARK: "44060"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - *data
+      - *vault
+      - *vault-key
+      - type: bind
+        source: ${NODE_TLS_BUNDLE_DIR:?NODE_TLS_BUNDLE_DIR is not set in .env}
+        target: /tls/bundle
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${NODE_TLS_PASSWORD_DIR:?NODE_TLS_PASSWORD_DIR is not set in .env}
+        target: /tls/password
+        bind:
+          create_host_path: false
+
+  node-controller:
+    <<: *app
+    command: [python, -u, -m, app.node_controller]
+    # Only the mTLS listener: no bot token, SSH secrets or CA signing key are used.
+    env_file: []
+    environment:
+      DB_PATH: /data/bot.db
+      SERVER_TLS_DIR: /tls/bundle
+      SERVER_TLS_PASSWORD_FILE: /tls/password/key-password
+      NODE_CONTROL_PORT: 18443
+    ports:
+      - '${NODE_CONTROL_PORT:-18443}:18443/tcp'
+    volumes:
+      - *data
+      - type: bind
+        source: ${NODE_TLS_BUNDLE_DIR:?NODE_TLS_BUNDLE_DIR is not set in .env}
+        target: /tls/bundle
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${NODE_TLS_PASSWORD_DIR:?NODE_TLS_PASSWORD_DIR is not set in .env}
+        target: /tls/password
+        read_only: true
+        bind:
+          create_host_path: false

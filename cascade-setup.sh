@@ -65,7 +65,7 @@ cascade_configuration() {
   VALUES[SUB_LISTEN]=127.0.0.1
   VALUES[DB_PATH]=/data/bot.db
   VALUES[HOST_DATA_DIR]="$INSTALL_DIR/data"
-  VALUES[CASCADE_PRIVATE_ROOT]="${CASCADE_PRIVATE_ROOT:-/var/lib/amnezia-control/bootstrap}"
+  VALUES[CASCADE_PRIVATE_ROOT]="${CASCADE_PRIVATE_ROOT:-/var/lib/amnezia-control/controller}"
   VALUES[SERVER_VAULT_HOST_DIR]="${VALUES[CASCADE_PRIVATE_ROOT]}/credentials"
   VALUES[SERVER_VAULT_HOST_KEY_DIR]="${VALUES[CASCADE_PRIVATE_ROOT]}/key"
   VALUES[NODE_TLS_BUNDLE_DIR]="${VALUES[CASCADE_PRIVATE_ROOT]}/tls"
@@ -74,7 +74,6 @@ cascade_configuration() {
   VALUES[SERVER_VAULT_KEY_FILE]=/vault/key/master.key
   VALUES[SERVER_TLS_DIR]=/tls/bundle
   VALUES[SERVER_TLS_PASSWORD_FILE]=/tls/password/key-password
-  VALUES[COMPOSE_FILE]='docker-compose.yml:docker-compose.management.yml:docker-compose.node-control.yml:docker-compose.server-routes.yml'
   write_env /dev/null "$bootstrap_env"
   ok "Настройки подготовлены с правами 600. Секреты не показываются."
 }

@@ -58,7 +58,7 @@ async def verify_policy(conn):
 
 
 async def activate(environment, *, confirmed=False):
-    from .controller_handoff import COMPOSE
+    from .controller_handoff import ACTIVE_ENVIRONMENT
     from .migration_jobs import _desired_network
     from .node_pki import server_context
     # Serializes activation with initialization and avoids concurrent rewrites.
@@ -109,9 +109,7 @@ async def activate(environment, *, confirmed=False):
                 await bot.session.close()
             # Environment first, DB second, marker last. Any interruption before
             # the last write still blocks polling, even across a host reboot.
-            _write_environment(environment, {'CONTROLLER_STANDBY': '0',
-                'SUB_LISTEN': '0.0.0.0',
-                'COMPOSE_FILE': ':'.join(name for name in COMPOSE if name != 'docker-compose.transfer.yml')})
+            _write_environment(environment, ACTIVE_ENVIRONMENT)
             with _transaction(conn):
                 conn.execute("UPDATE cascade_run SET phase='active',updated_at=? WHERE singleton=1", (time.time(),))
             marker = cascade._publish(conn)

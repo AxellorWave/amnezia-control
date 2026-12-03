@@ -1,13 +1,11 @@
 #!/usr/bin/env bash
-# Установка и обновление бота на сервере.
+# Установка каскада и обновление контроллера на российском VPS.
 #
 #   curl -fsSL https://raw.githubusercontent.com/AxellorWave/amnezia-control/master/deploy.sh -o deploy.sh
-#   sudo bash deploy.sh                # установка (спросит данные для .env)
+#   sudo bash deploy.sh                # нет установки — мастер каскада; есть — обновление
 #   sudo bash deploy.sh --update       # обновление без вопросов
-#   sudo bash deploy.sh --reconfigure  # заново заполнить .env
-#   sudo bash deploy.sh --uninstall    # удалить контейнер бота (VPN не трогается)
-#
-# Без вопросов: NONINTERACTIVE=1 BOT_TOKEN=... ADMIN_IDS=... VPN_HOST=... bash deploy.sh
+#   sudo bash deploy.sh --reconfigure  # изменить токен, админов и другие настройки .env
+#   sudo bash deploy.sh --uninstall    # удалить контейнеры бота (VPN не трогается)
 set -euo pipefail
 
 INSTALL_DIR="${INSTALL_DIR:-/opt/amnezia-bot}"
@@ -37,17 +35,17 @@ die()   { printf '%s✘ %s%s\n' "$C_R" "$*" "$C_0" >&2; exit 1; }
 
 usage() {
   cat <<EOF
-Установка бота в ${INSTALL_DIR}.
+Контроллер каскада в ${INSTALL_DIR}.
 
-  bash deploy.sh                установить или обновить (при первой установке спросит данные)
-  bash deploy.sh --update       обновить код и пересобрать без вопросов
-  bash deploy.sh --reconfigure  заново заполнить .env (текущие значения — по умолчанию)
-  bash deploy.sh --uninstall    остановить и удалить контейнер бота (VPN-контейнеры не трогаются)
-  bash deploy.sh --stage-controller PACKAGE.acm  подготовить новый VPS в standby из пакета переноса
+  bash deploy.sh                нет установки — мастер каскада; есть — обновление
   bash deploy.sh --cascade      установить новый каскад Россия → Германия через SSH-мастер
+  bash deploy.sh --update       обновить код и перезапустить без вопросов
+  bash deploy.sh --reconfigure  изменить токен, админов и другие настройки .env
+  bash deploy.sh --stage-controller PACKAGE.acm  подготовить новый VPS в standby из пакета переноса
+  bash deploy.sh --uninstall    остановить и удалить контейнеры бота (VPN-контейнеры не трогаются)
   bash deploy.sh -h             эта справка
 
-Переменные: INSTALL_DIR, REPO_URL, BRANCH, NONINTERACTIVE=1 (+ BOT_TOKEN, ADMIN_IDS, VPN_HOST, ...).
+Переменные: INSTALL_DIR, REPO_URL, BRANCH, NONINTERACTIVE=1.
 EOF
 }
 
@@ -321,46 +319,6 @@ configure() {
   ok ".env записан (права 600)"
 }
 
-# ========================================================== порты ===
-check_ports() {
-  step "Порты"
-  command -v ss >/dev/null || { warn "ss не найден — проверка портов пропущена"; return; }
-  local busy p
-  for p in 80/tcp 443/tcp 443/udp "${VALUES[SUB_PORT]:-2096}/tcp"; do
-    local port="${p%/*}" proto="${p#*/}" flag="-lnt"
-    [[ "$proto" == udp ]] && flag="-lnu"
-    busy="$(ss "$flag"p "( sport = :$port )" 2>/dev/null | tail -n +2 | head -n1 || true)"
-    if [[ -n "$busy" ]]; then
-      local who; who="$(sed -n 's/.*users:((\"\([^\"]*\)\".*/\1/p' <<<"$busy")"
-      case "$p" in
-        80/tcp) warn "80/tcp занят (${who:-?}) — Let's Encrypt для Hysteria2/подписок не сможет выпустить сертификат." ;;
-        443/tcp) warn "443/tcp занят (${who:-?}) — для VLESS (Xray) придётся выбрать другой порт." ;;
-        443/udp) warn "443/udp занят (${who:-?}) — для Hysteria2 придётся выбрать другой порт." ;;
-        *) [[ "$who" == python* ]] && ok "$p — уже слушает бот" || warn "$p занят (${who:-?}) — сервер подписок не запустится, смените SUB_PORT." ;;
-      esac
-    else
-      ok "$p свободен"
-    fi
-  done
-}
-
-open_firewall() {
-  local port="${VALUES[SUB_PORT]:-2096}"
-  if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; then
-    if yes_no "Включён ufw. Открыть ${port}/tcp для подписок?" y; then
-      ufw allow "${port}/tcp" >/dev/null && ok "ufw: ${port}/tcp открыт"
-    fi
-  elif command -v firewall-cmd >/dev/null && firewall-cmd --state >/dev/null 2>&1; then
-    if yes_no "Включён firewalld. Открыть ${port}/tcp для подписок?" y; then
-      firewall-cmd -q --permanent --add-port="${port}/tcp" && firewall-cmd -q --reload \
-        && ok "firewalld: ${port}/tcp открыт"
-    fi
-  else
-    info "ufw/firewalld не включены. Не забудьте файрвол в панели хостинга."
-  fi
-  info "Порты VPN-протоколов бот предложит открыть сам после их установки (раздел «Протоколы»)."
-}
-
 # ========================================================= запуск ===
 start_bot() {
   step "Сборка и запуск"
@@ -381,18 +339,18 @@ start_bot() {
 }
 
 summary() {
-  local uname="${BOT_USERNAME:-}"
+  local uname="${BOT_USERNAME:-}" data
+  data="$(env_get "$INSTALL_DIR/.env" DATA_DIR | tr -d '"')"; data="${data:-$INSTALL_DIR/data}"
   [[ -z "$uname" ]] && uname="$(check_token "$(env_get "$INSTALL_DIR/.env" BOT_TOKEN)" || true)"
   step "Готово"
   [[ -n "$uname" ]] && info "Откройте бота: ${C_BOLD}https://t.me/${uname}${C_0} и отправьте /start"
-  info "Дальше: Админка → «Протоколы» → установить AmneziaWG / VLESS / Hysteria2."
   cat <<EOF
 
+   Состояние:   cd $INSTALL_DIR && docker compose ps
    Логи:        cd $INSTALL_DIR && docker compose logs -f
-   Перезапуск:  cd $INSTALL_DIR && docker compose restart
-   Обновление:  bash $INSTALL_DIR/deploy.sh --update
-   Настройки:   bash $INSTALL_DIR/deploy.sh --reconfigure
-   Данные:      $INSTALL_DIR/data (база, конфиги протоколов, резервные копии)
+   Обновление:  sudo bash $INSTALL_DIR/deploy.sh --update
+   Настройки:   sudo bash $INSTALL_DIR/deploy.sh --reconfigure
+   Данные:      $data
                 $INSTALL_DIR/.env (токен — никому не передавайте)
 EOF
 }
@@ -430,7 +388,7 @@ cascade_preflight() {
     || die "INSTALL_DIR должен быть абсолютным путём без symlink; допустимы латинские буквы, цифры, _, -, / и точка."
   [[ "$(realpath -m "$INSTALL_DIR/data")" == "$INSTALL_DIR/data" ]] \
     || die "Каталог data не должен быть symlink."
-  private_hint="${CASCADE_PRIVATE_ROOT:-/var/lib/amnezia-control/bootstrap}"
+  private_hint="${CASCADE_PRIVATE_ROOT:-/var/lib/amnezia-control/controller}"
   if [[ -f "$marker" && -f "$INSTALL_DIR/.env" && ! -L "$INSTALL_DIR/.env" ]]; then
     private_hint="$(env_get "$INSTALL_DIR/.env" CASCADE_PRIVATE_ROOT)"
   fi
@@ -467,8 +425,8 @@ with sqlite3.connect((p.parent/"bot.db").as_uri()+"?mode=ro",uri=True) as db:
       || die "Найдена существующая установка. --cascade не ставит поверх неё; для переезда используй migrate-import.sh."
     [[ ! -d "$INSTALL_DIR/data" || -z "$(ls -A "$INSTALL_DIR/data")" ]] \
       || die "Каталог data не пуст; нужна инвентаризация, данные не изменены."
-    [[ ! -e "${CASCADE_PRIVATE_ROOT:-/var/lib/amnezia-control/bootstrap}" \
-       && ! -L "${CASCADE_PRIVATE_ROOT:-/var/lib/amnezia-control/bootstrap}" ]] \
+    [[ ! -e "${CASCADE_PRIVATE_ROOT:-/var/lib/amnezia-control/controller}" \
+       && ! -L "${CASCADE_PRIVATE_ROOT:-/var/lib/amnezia-control/controller}" ]] \
       || die "Каталог служебных секретов уже существует и не принадлежит этому мастеру."
   fi
   if command -v docker >/dev/null 2>&1; then
@@ -489,31 +447,70 @@ with sqlite3.connect((p.parent/"bot.db").as_uri()+"?mode=ro",uri=True) as db:
   fi
 }
 
+# Earlier releases selected layered Compose files in .env. Rewrite such a file
+# once for the single docker-compose.yml, keeping the modes those files implied.
+normalize_env() {
+  local envf="$INSTALL_DIR/.env" files data tmp
+  [[ -f "$envf" ]] || return 0
+  files="$(env_get "$envf" COMPOSE_FILE | tr -d '"')"
+  data="$(env_get "$envf" MIGRATION_DATA_DIR | tr -d '"')"
+  if [[ -n "$files$data" ]]; then
+    step "Перевод .env на единый docker-compose.yml"
+    cp -p "$envf" "$envf.bak"
+    tmp="$(mktemp)"
+    grep -vE '^[[:space:]]*(COMPOSE_FILE|MIGRATION_DATA_DIR)=' "$envf" >"$tmp" || true
+    [[ -z "$data" ]] || printf 'DATA_DIR="%s"\n' "$data" >>"$tmp"
+    if [[ ":$files:" == *":docker-compose.egress.yml:"* && -z "$(env_get "$envf" BOT_EGRESS_MARK)" ]]; then
+      printf 'BOT_EGRESS_MARK="44050"\n' >>"$tmp"
+    fi
+    if [[ ":$files:" == *":docker-compose.transfer.yml:"* ]]; then
+      # The transfer overlay defaulted to standby when these were unset.
+      [[ -n "$(env_get "$envf" CONTROLLER_STANDBY)" ]] || printf 'CONTROLLER_STANDBY="1"\n' >>"$tmp"
+      [[ -n "$(env_get "$envf" SUB_LISTEN)" ]] || printf 'SUB_LISTEN="127.0.0.1"\n' >>"$tmp"
+    fi
+    install -m 600 "$tmp" "$envf"
+    rm -f "$tmp"
+    ok "Готово; прежний .env сохранён в .env.bak"
+  fi
+  [[ -n "$(env_get "$envf" SERVER_VAULT_HOST_DIR)" && -n "$(env_get "$envf" NODE_TLS_BUNDLE_DIR)" ]] \
+    || die "Это установка старого бота без каскада. Поставь каскад на новом VPS (deploy.sh --cascade) и перенеси данные через админку: «Резервные копии» → восстановление full-копии."
+}
+
 stage_controller() {
-  local package="$1" parent destination
+  local package="$1" state="${STATE_ROOT:-/var/lib/amnezia-control}" work destination private envf="$INSTALL_DIR/.env" tmp
+  private="$state/controller"
   [[ -f "$package" && ! -L "$package" ]] || die "Нет обычного файла пакета: $package"
   package="$(realpath "$package")"
-  parent="${MIGRATION_WORK_DIR:-/root/amnezia-controller-transfers}"
-  [[ "$parent" == /* && "$(realpath -m "$parent")" == "$parent" ]] || die "Укажите абсолютный MIGRATION_WORK_DIR без symlink"
-  install -d -m 700 "$parent"
-  destination="$parent/standby-$(date -u +%Y%m%dT%H%M%SZ)"
+  [[ ! -e "$private" && ! -L "$private" ]] || die "$private уже существует; поверх чужих секретов не устанавливаю."
+  [[ ! -d "$INSTALL_DIR/data" || -z "$(ls -A "$INSTALL_DIR/data")" ]] || die "$INSTALL_DIR/data не пуст; данные не изменены."
+  # The parent also holds the service account home; sshd must traverse it.
+  [[ -d "$state" ]] || install -d -m 755 "$state"
+  work="$state/transfer"
+  install -d -m 700 "$work"
+  destination="$work/standby-$(date -u +%Y%m%dT%H%M%SZ)"
   [[ ! -e "$destination" ]] || die "Каталог назначения уже существует"
   step "Проверка зашифрованного пакета и подготовка standby"
-  (cd "$INSTALL_DIR" && docker build -t amnezia-controller-bootstrap:local .)
+  (cd "$INSTALL_DIR" && docker build -t amnezia-control:local .)
   docker run --rm -it --mount "type=bind,src=$package,dst=/migration-package.acm,readonly" \
-    --mount "type=bind,src=$parent,dst=$parent" amnezia-controller-bootstrap:local \
+    --mount "type=bind,src=$work,dst=$work" amnezia-control:local \
     python -m app.migrate_controller prepare /migration-package.acm --destination "$destination"
-  [[ ! -e "$INSTALL_DIR/.env" ]] || die "Во время подготовки появился .env; существующую установку не перезаписываю"
-  install -m 600 "$destination/controller.env.standby" "$INSTALL_DIR/.env"
-  local compose=(docker compose --project-directory "$INSTALL_DIR" --env-file "$INSTALL_DIR/.env"
-    -f "$INSTALL_DIR/docker-compose.yml" -f "$INSTALL_DIR/docker-compose.management.yml"
-    -f "$INSTALL_DIR/docker-compose.node-control.yml" -f "$INSTALL_DIR/docker-compose.server-routes.yml"
-    -f "$INSTALL_DIR/docker-compose.transfer.yml")
-  "${compose[@]}" up -d --build bot worker node-controller
+  [[ ! -e "$envf" ]] || die "Во время подготовки появился .env; существующую установку не перезаписываю"
+  # Standard layout: data next to the code (it is what backups contain), secrets in /var/lib.
+  rmdir "$INSTALL_DIR/data" 2>/dev/null || true
+  mv "$destination/data" "$INSTALL_DIR/data"
+  mv "$destination/private" "$private"
+  tmp="$(mktemp)"
+  grep -vE '^(DATA_DIR|SERVER_VAULT_HOST_DIR|SERVER_VAULT_HOST_KEY_DIR|NODE_TLS_BUNDLE_DIR|NODE_TLS_PASSWORD_DIR)=' \
+    "$destination/controller.env.standby" >"$tmp" || true
+  printf '%s="%s"\n' SERVER_VAULT_HOST_DIR "$private/credentials" SERVER_VAULT_HOST_KEY_DIR "$private/key" \
+    NODE_TLS_BUNDLE_DIR "$private/tls" NODE_TLS_PASSWORD_DIR "$private/tls-password" >>"$tmp"
+  install -m 600 "$tmp" "$envf"
+  rm -f "$tmp" "$destination/controller.env.standby"
+  (cd "$INSTALL_DIR" && docker compose up -d --build bot worker node-controller)
   step "Standby запущен; Telegram polling выключен"
-  info "Данные и служебные секреты: $destination (каталоги разделены, права закрыты)."
+  info "Данные: $INSTALL_DIR/data; служебные секреты: $private."
   info "Для локальной подготовки выполни в каталоге $INSTALL_DIR:"
-  info "docker compose -f docker-compose.yml -f docker-compose.management.yml -f docker-compose.node-control.yml -f docker-compose.server-routes.yml -f docker-compose.transfer.yml exec worker python -m app.manage migration-wizard --address НОВЫЙ_РОССИЙСКИЙ_IP --password"
+  info "docker compose exec worker python -m app.manage migration-wizard --address НОВЫЙ_РОССИЙСКИЙ_IP --password"
   info "Мастер предложит проверку SSH-отпечатка и покажет прогресс. Для ключа вместо --password укажи --key-file /путь/в/контейнере."
   info "Старый VPS и DNS пока не меняй. После тестов нужен отдельный финальный снимок и переход."
 }
@@ -531,6 +528,10 @@ main() {
     *) usage; die "Неизвестный параметр: $1" ;;
   esac
   need_root "$@"
+  if [[ "$mode" == install ]]; then
+    # One entry point: a new host gets the cascade wizard, an installed one is updated.
+    if [[ -f "$INSTALL_DIR/.env" && ! -f "$INSTALL_DIR/data/cascade-bootstrap.json" ]]; then mode=update; else mode=cascade; fi
+  fi
   [[ "$mode" != cascade ]] || cascade_preflight
   if [[ "$mode" == stage ]]; then
     [[ -n "$package" && -f "$package" ]] || die "Укажи путь к зашифрованному пакету .acm"
@@ -540,7 +541,7 @@ main() {
     fi
   fi
 
-  printf '%s%sУстановка VPN-бота%s\n' "$C_BOLD" "$C_C" "$C_0"
+  printf '%s%sКонтроллер каскада amnezia-control%s\n' "$C_BOLD" "$C_C" "$C_0"
   [[ "$mode" == uninstall ]] && { uninstall; exit 0; }
 
   step "Система"
@@ -554,22 +555,13 @@ main() {
   [[ "$mode" != stage ]] || { stage_controller "$package"; return; }
 
   local envf="$INSTALL_DIR/.env"
+  [[ -f "$envf" ]] || die "Нет $envf — для новой установки запусти deploy.sh --cascade"
+  normalize_env
   if [[ "$mode" == update ]]; then
-    [[ -f "$envf" ]] || die "Нет $envf — запустите без --update для первичной настройки"
     NONINTERACTIVE=1
-  elif [[ "$mode" == reconfigure || ! -f "$envf" ]]; then
-    configure
-  elif yes_no "Найден .env. Оставить текущие настройки?" y; then
-    ok "Настройки не меняю"
   else
     configure
   fi
-  for v in "${ASK_VARS[@]}"; do
-    [[ -n "${VALUES[$v]+x}" ]] || VALUES[$v]="$(env_get "$envf" "$v")"
-  done
-
-  check_ports
-  [[ "$mode" == update ]] || open_firewall
   start_bot
   summary
 }

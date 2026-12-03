@@ -42,7 +42,7 @@ def prepared(tmp_path, monkeypatch):
         monkeypatch.setenv(key, value)
     environment = tmp_path / 'controller.env'
     environment.write_text(''.join(f'{key}={json.dumps(value)}\n' for key, value in runtime.items())
-                           + f'MIGRATION_DATA_DIR={json.dumps(str(database.parent))}\n'
+                           + f'DATA_DIR={json.dumps(str(database.parent))}\n'
                            + 'DB_PATH=/data/bot.db\nCOMPOSE_FILE="before"\n')
     environment.chmod(0o600)
     paths = AsyncMock(return_value={'address': '8.8.8.8', 'host_revision': 1, 'policy_digest': 'digest'})
@@ -99,7 +99,7 @@ def test_activation_requires_ready_phase_and_explicit_confirmation(prepared, pha
     ('BOT_TOKEN', '999999:other-token'), ('ADMIN_IDS', '2'),
     ('VPN_HOST', 'another.example.com'), ('SUB_HOST', 'another.example.com'),
     ('NODE_CONTROL_URL', 'https://other.example.com:18443'),
-    ('MIGRATION_DATA_DIR', '/other/data'), ('DB_PATH', '/other/bot.db'),
+    ('DATA_DIR', '/other/data'), ('MIGRATION_DATA_DIR', '/other/data'), ('DB_PATH', '/other/bot.db'),
 ])
 def test_activation_refuses_mismatched_environment(prepared, key, value):
     activation._write_environment(prepared.environment, {key: value})
@@ -195,8 +195,9 @@ def test_success_changes_persistent_environment_and_retry_does_not_repeat_networ
     assert not cascade.blocked()
     text = prepared.environment.read_text()
     assert 'CONTROLLER_STANDBY="0"' in text
-    assert 'docker-compose.egress.yml' in text
-    assert 'docker-compose.transfer.yml' not in text
+    assert 'BOT_EGRESS_MARK="44050"' in text and 'SUB_LISTEN="0.0.0.0"' in text
+    # Layered Compose selection from earlier releases is dropped on activation.
+    assert 'COMPOSE_FILE' not in text and 'MIGRATION_DATA_DIR' not in text
     prepared.paths.assert_awaited_once()
     prepared.policy.assert_awaited_once()
     prepared.dns.assert_called_once_with('8.8.8.8')
