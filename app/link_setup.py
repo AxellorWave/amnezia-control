@@ -6,7 +6,7 @@ import json
 import time
 import uuid
 
-from .inventory import _transaction
+from .inventory import _transaction, not_retired
 from .node_setup import remote_call, SetupError
 from .remote_node import VERSION, SERVICE_USER, LINK_SETUP_CAPABILITY, canonical
 from .server_inventory import configured_vault
@@ -37,9 +37,9 @@ def migrate(conn):
 
 
 def _desired(conn, node_id, parameters):
-    node = conn.execute("SELECT kind FROM nodes WHERE id=?", (node_id,)).fetchone()
+    node = conn.execute("SELECT kind FROM nodes WHERE id=? AND " + not_retired(conn, "id"), (node_id,)).fetchone()
     if not node or node[0] != "foreign":
-        raise ValueError("a foreign node is required")
+        raise ValueError("a current (not replaced) foreign node is required")
     hosts = {}
     for logical in ("local", node_id):
         host = HostTrust(conn).get(logical)

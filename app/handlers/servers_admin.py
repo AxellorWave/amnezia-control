@@ -16,6 +16,7 @@ from .. import detect
 from ..config import DB_PATH
 from ..jobs import JobStore
 from ..job_progress import watch
+from ..inventory import not_retired
 from ..server_inventory import approval_details, approve_inventory, configured_vault
 from ..ssh import SSHUnavailable
 from ..ui import btn, em, esc, kb, kv, show, fmt_bytes
@@ -65,9 +66,16 @@ async def _discard(state):
     await state.clear()
 
 
+def _current_foreign(store, node_id):
+    """A foreign node still in service; a replaced (retired) one reads as unknown."""
+    return store.conn.execute("SELECT 1 FROM nodes WHERE id=? AND kind='foreign' AND " + not_retired(store.conn, "id"),
+                              (node_id,)).fetchone() is not None
+
+
 def servers_view():
     def view(store):
-        nodes = store.conn.execute("SELECT id,name FROM nodes WHERE kind='foreign' ORDER BY created_at").fetchall()
+        nodes = store.conn.execute("SELECT id,name FROM nodes WHERE kind='foreign' AND "
+                                   + not_retired(store.conn, "id") + " ORDER BY created_at").fetchall()
         protocols = []
         for protocol, title in (("awg", "AmneziaWG"), ("xray", "VLESS"), ("hy2", "Hysteria 2")):
             state = detect.get(protocol)
@@ -100,7 +108,8 @@ def resources_view():
     def view(store):
         migrate(store.conn)
         text = f"<h2>{em('status')} Нагрузка серверов</h2>"
-        for node in store.conn.execute('SELECT id,name,kind FROM nodes ORDER BY kind DESC,name'):
+        for node in store.conn.execute('SELECT id,name,kind FROM nodes WHERE ' + not_retired(store.conn, 'id')
+                                       + ' ORDER BY kind DESC,name'):
             label = '🇷🇺 Россия' if node['kind'] == 'ingress' else '🇩🇪 ' + esc(node['name'])
             # The fixed controller identity is also used by legacy inventory.
             if node['id'] == 'local':
@@ -196,7 +205,7 @@ def node_view(node_id, *, revoke=False):
     if revoke:
         return technical_node_view(node_id, revoke=True)
     def view(store):
-        if not store.conn.execute("SELECT 1 FROM nodes WHERE id=? AND kind='foreign'", (node_id,)).fetchone():
+        if not _current_foreign(store, node_id):
             raise ValueError("unknown node")
         text = _connection_summary(store, node_id)
         pending = store.conn.execute("SELECT id FROM server_jobs WHERE node_id=? AND state IN ('queued','running','waiting') ORDER BY created_at LIMIT 1", (node_id,)).fetchone()
@@ -217,7 +226,7 @@ def node_view(node_id, *, revoke=False):
 def channels_view(node_id):
     def view(store):
         node_id_checked = str(uuid.UUID(node_id))
-        if not store.conn.execute("SELECT 1 FROM nodes WHERE id=? AND kind='foreign'", (node_id_checked,)).fetchone():
+        if not _current_foreign(store, node_id_checked):
             raise ValueError("unknown node")
         text = _connection_summary(store, node_id_checked)
         text += ("<p>Выбери канал связи России с Германией. Списки сервисов и постоянный EXIT сохраняются. "
@@ -257,7 +266,8 @@ async def cb_channel(cb):
 def _agent_target(store, node_id):
     migrate_agent(store.conn)
     node_id = str(uuid.UUID(node_id))
-    node = store.conn.execute("SELECT name FROM nodes WHERE id=? AND kind='foreign'", (node_id,)).fetchone()
+    node = store.conn.execute("SELECT name FROM nodes WHERE id=? AND kind='foreign' AND " + not_retired(store.conn, "id"),
+                              (node_id,)).fetchone()
     if not node:
         raise ValueError("unknown foreign node")
     authority = store.conn.execute("SELECT hostname FROM controller_identity WHERE singleton=1").fetchone()
@@ -504,7 +514,7 @@ def job_view(job_id):
                      "<p>Это отчёт инвентаризации. ПО не устанавливалось, сеть не менялась. "
                      "Firewall провайдера требует отдельной проверки.</p>")
         rows.append([btn("Обновить", f"srv:job:{job['id']}", icon="refresh")])
-        if store.conn.execute("SELECT 1 FROM nodes WHERE id=? AND kind='foreign'", (job["node_id"],)).fetchone():
+        if _current_foreign(store, job["node_id"]):
             rows.append([btn("Состояние сервера", f"srv:node:{job['node_id']}", icon="server")])
         rows.append([btn("Серверы", "srv", icon="back")])
         return text, kb(*rows)

@@ -143,6 +143,13 @@ def _migrate_initial(conn: sqlite3.Connection):
 def migrate(conn: sqlite3.Connection):
     with _transaction(conn):
         _migrate_initial(conn)
+        # A foreign node replaced by another one keeps its inventory, protected
+        # EXIT and history; readers skip it. Additive, so older code still runs.
+        conn.execute("""CREATE TABLE IF NOT EXISTS retired_nodes (
+            node_id TEXT PRIMARY KEY NOT NULL REFERENCES nodes(id),
+            reason TEXT NOT NULL CHECK(reason IN ('replaced', 'cancelled')),
+            replaced_by TEXT REFERENCES nodes(id), retired_at TEXT NOT NULL,
+            CHECK(node_id<>'local'))""")
         versions = {row[0] for row in conn.execute("SELECT version FROM inventory_migrations")}
         if 2 in versions:
             return
@@ -163,6 +170,15 @@ def migrate(conn: sqlite3.Connection):
             WHEN NEW.id<>OLD.id OR NEW.is_local<>OLD.is_local
             BEGIN SELECT RAISE(ABORT, 'node identity is immutable'); END""")
         conn.execute("INSERT INTO inventory_migrations VALUES (2, ?)", (_now(),))
+
+
+def not_retired(conn: sqlite3.Connection, column: str) -> str:
+    """SQL condition excluding nodes retired by a foreign node replacement."""
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='retired_nodes'").fetchone():
+        return "1"
+    if column not in ("id", "n.id", "node_id", "s.node_id", "nodes.id"):
+        raise ValueError("unsupported column")
+    return f"{column} NOT IN (SELECT node_id FROM retired_nodes)"
 
 
 class Inventory:

@@ -11,7 +11,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
-from .inventory import _transaction
+from .inventory import _transaction, not_retired
 from .vault import _private_directory, _read_private
 from .remote_node import write_private
 
@@ -110,7 +110,7 @@ def initialize_controller(conn, vault, hostname, bundle_dir, password_file):
 def issue_agent(conn, vault, node_id):
     node_id = str(uuid.UUID(node_id))
     migrate(conn)
-    if not conn.execute("SELECT 1 FROM nodes WHERE id=? AND kind='foreign'", (node_id,)).fetchone():
+    if not conn.execute("SELECT 1 FROM nodes WHERE id=? AND kind='foreign' AND " + not_retired(conn, "id"), (node_id,)).fetchone():
         raise ValueError("unknown foreign node")
     row = conn.execute("SELECT authority_ref FROM controller_identity WHERE singleton=1").fetchone()
     if not row:
