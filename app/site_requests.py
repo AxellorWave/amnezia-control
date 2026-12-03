@@ -2,6 +2,7 @@
 import asyncio
 import ipaddress
 import re
+import sqlite3
 import time
 from urllib.parse import urlsplit, urlunsplit
 import uuid
@@ -9,6 +10,13 @@ import uuid
 from .config import ADMIN_IDS
 
 STATUSES = {'new': 'Новая', 'in_progress': 'В работе', 'resolved': 'Решено', 'rejected': 'Отклонено'}
+
+
+def connect(path):
+    """Keep request transactions separate from legacy background accounting."""
+    conn = sqlite3.connect(path, timeout=2)
+    conn.row_factory = sqlite3.Row
+    return conn
 
 
 def migrate(conn):
@@ -169,12 +177,16 @@ async def deliver(conn, sender, *, now=None):
 
 
 async def notifications_loop(bot):
-    from .db import db
+    from .config import DB_PATH
     from .handlers.site_requests import send_event
-    while True:
-        try:
-            await deliver(db, lambda recipient, request, event: send_event(bot, recipient, request, event))
-        except Exception:
-            import logging
-            logging.getLogger(__name__).warning('Website request delivery postponed')
-        await asyncio.sleep(10)
+    conn = connect(DB_PATH)
+    try:
+        while True:
+            try:
+                await deliver(conn, lambda recipient, request, event: send_event(bot, recipient, request, event))
+            except Exception:
+                import logging
+                logging.getLogger(__name__).warning('Website request delivery postponed')
+            await asyncio.sleep(10)
+    finally:
+        conn.close()

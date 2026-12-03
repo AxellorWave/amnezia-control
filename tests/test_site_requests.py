@@ -36,6 +36,21 @@ def test_normalization_strips_login_query_secrets_without_fetching():
             requests.website(bad)
 
 
+def test_submission_preserves_legacy_connection_transaction(conn):
+    from app.db import db as legacy
+    assert handler.db is not legacy
+    conn.execute('BEGIN')
+    assert conn.in_transaction
+    separate = requests.connect(conn.execute('PRAGMA database_list').fetchone()[2])
+    try:
+        create(separate)
+        assert conn.in_transaction
+        assert separate.execute('SELECT count(*) FROM site_requests').fetchone()[0] == 1
+    finally:
+        separate.close()
+        conn.rollback()
+
+
 def test_submission_dedup_rate_limit_and_authorization(conn):
     submission = str(uuid.uuid4())
     identifier = requests.create(conn, 2, submission, 'example.com', now=1000)
