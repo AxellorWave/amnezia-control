@@ -42,6 +42,10 @@ NETWORKD_ROUTING = ("# managed amnezia-control routing\n[Network]\n"
 RESOURCE_CAPABILITY = "resources-v1"
 PURGE_CAPABILITY = "purge-v1"
 UNBIND_CAPABILITY = "foreign-unbind-v1"
+ALERT_CAPABILITY = "foreign-alerts-v1"
+ALERT_CONFIG = "/etc/amnezia-control/alerts.json"
+ALERT_SILENCE = 60      # seconds without any link probe before the foreign node alerts
+ALERT_STARTUP_GRACE = 120
 UNBIND_MARKER = "foreign-unbound.json"
 BOT_MARK = 44050
 USER_MARK = 44051
@@ -86,7 +90,7 @@ PURGE_NFT_TABLES = ("ac_user_routes", "ac_user_emergency")
 PURGE_RULES = ((1041, 44001, 44001), (1042, 44002, 44002), (1050, BOT_MARK, BOT_MARK), (1051, USER_MARK, BOT_MARK))
 PURGE_ROUTE_TABLES = (44001, 44002, BOT_MARK)
 PURGE_FILES = ("/usr/lib/amnezia-control/node.py", "/usr/lib/amnezia-control/link-health.py",
-               "/etc/amnezia-control/agent-key-password", "/var/lib/amnezia-control/agent")
+               "/etc/amnezia-control/agent-key-password", "/var/lib/amnezia-control/agent", ALERT_CONFIG)
 PURGE_EMPTY_DIRS = ("/usr/lib/amnezia-control", "/etc/amnezia-control")
 NETWORKD_DROPIN = "/etc/systemd/networkd.conf.d/70-amnezia-routing.conf"
 SERVICE_HOME = "/var/lib/amnezia-control/service"
@@ -314,13 +318,89 @@ def socks_open(port, command, *, target="127.0.0.1", target_port=VLESS_HEALTH_PO
         raise
 
 
+class LinkSilenceAlert:
+    """Decide when the foreign node itself tells administrators that no link works."""
+
+    def __init__(self, started, *, silence=ALERT_SILENCE, grace=ALERT_STARTUP_GRACE):
+        self.started, self.silence, self.grace = started, silence, grace
+        self.last_probe = None
+        self.alerted = False
+
+    def probe(self, now):
+        self.last_probe = now
+
+    def due(self, now):
+        """'down', 'up' or None for this moment."""
+        since = self.last_probe if self.last_probe is not None else self.started
+        quiet = now - since
+        if not self.alerted and now - self.started >= self.grace and quiet >= self.silence:
+            return "down"
+        if self.alerted and self.last_probe is not None and quiet < self.silence / 2:
+            return "up"
+        return None
+
+
+def alert_text(kind, name, quiet, now):
+    stamp = time.strftime("%d.%m %H:%M:%S UTC", time.gmtime(now))
+    if kind == "down":
+        return (f"⚠️ {name}: от российского сервера нет проверок ни по одному каналу уже {int(quiet)} с. "
+                "Либо оба канала до зарубежного сервера не работают, либо недоступен сам российский сервер. "
+                f"VPN к зарубежным сайтам сейчас не работает. Время: {stamp}. "
+                "Сообщение отправлено напрямую с зарубежного сервера.")
+    return f"✅ {name}: проверки от российского сервера снова приходят. Время: {stamp}."
+
+
+def send_alert(config, text, *, opener=None):
+    """True when at least one administrator received the message."""
+    import urllib.request
+    opener = opener or urllib.request.urlopen
+    delivered = False
+    for chat_id in config["chat_ids"]:
+        body = urllib.parse.urlencode({"chat_id": chat_id, "text": text}).encode()
+        request = urllib.request.Request("https://api.telegram.org/bot" + config["token"] + "/sendMessage", data=body)
+        try:
+            with opener(request, timeout=10) as response:
+                delivered = json.loads(response.read(65536)).get("ok") is True or delivered
+        except Exception:
+            pass  # Never log: the URL contains the token.
+    return delivered
+
+
+def alert_loop(state, lock, *, config_path=ALERT_CONFIG, clock=time.time, sleep=time.sleep, sender=send_alert, once=False):
+    while True:
+        try:
+            with open(config_path, encoding="utf-8") as file:
+                config = json.load(file)
+        except (OSError, ValueError):
+            config = None
+        now = clock()
+        with lock:
+            kind = state.due(now) if config else None
+            quiet = now - (state.last_probe if state.last_probe is not None else state.started)
+        if kind and sender(config, alert_text(kind, config.get("name", "Зарубежный сервер"), quiet, now)):
+            with lock:
+                state.alerted = kind == "down"
+        if once:
+            return kind
+        sleep(10)
+
+
 def vless_health_server(node_id):
     import http.server
     import threading
     node_id = str(uuid.UUID(node_id))
+    silence = LinkSilenceAlert(time.time())
+    lock = threading.Lock()
+
+    def seen():
+        with lock:
+            silence.probe(time.time())
+    threading.Thread(target=alert_loop, args=(silence, lock), daemon=True).start()
+
     class Health(http.server.BaseHTTPRequestHandler):
         timeout = 3
         def do_GET(self):
+            seen()
             body = canonical({"node_id": node_id, "source": self.client_address[0]})
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -336,6 +416,7 @@ def vless_health_server(node_id):
         while True:
             nonce, source = receiver.recvfrom(257)
             if len(nonce) == 16:
+                seen()
                 receiver.sendto(canonical({"node_id": node_id, "source": source[0], "nonce": nonce.hex()}), source)
 
 
@@ -520,7 +601,7 @@ class Node:
         # All remote/foreign nodes still require globally unique UUID identities.
         node_id = "local" if request["node_id"] == "local" else str(uuid.UUID(request["node_id"]))
         operation_id = str(uuid.UUID(request["operation_id"]))
-        if request["operation"] not in ("bootstrap", "configure_awg", "adopt_awg", "configure_agent", "configure_vless_link", "activate_vless_links", "probe_vless_link", "probe_awg_link", "configure_bot_egress", "apply_user_policy", "probe_bot_egress", "routing_status", "status", "network_status", "probe_link", "resources", "purge_preview", "purge", "release", "unbind_preview", "unbind_foreign"):
+        if request["operation"] not in ("bootstrap", "configure_awg", "adopt_awg", "configure_agent", "configure_vless_link", "activate_vless_links", "probe_vless_link", "probe_awg_link", "configure_bot_egress", "apply_user_policy", "probe_bot_egress", "routing_status", "status", "network_status", "probe_link", "resources", "purge_preview", "purge", "release", "unbind_preview", "unbind_foreign", "configure_alerts"):
             raise NodeError("unsupported_operation")
         if not isinstance(request["payload"], dict):
             raise NodeError("invalid_request")
@@ -565,7 +646,7 @@ class Node:
                     raise NodeError("invalid_request")
                 return {"version": VERSION, "node_id": node_id, "fence": owner[1],
                         "capabilities": [REPORT_SOURCE_CAPABILITY, LINK_SETUP_CAPABILITY, BOT_EGRESS_CAPABILITY, USER_POLICY_CAPABILITY, VLESS_LINK_CAPABILITY, RESOURCE_CAPABILITY, PURGE_CAPABILITY,
-                                         UNBIND_CAPABILITY]}
+                                         UNBIND_CAPABILITY, ALERT_CAPABILITY]}
             if request["operation"] == "release":
                 return self.release(db, node_id, request)
             if request["operation"] == "purge_preview":
@@ -635,6 +716,8 @@ class Node:
                 result = self.purge(node_id, request["payload"])
             elif operation == "unbind_foreign":
                 result = self.unbind_foreign(node_id, request["payload"])
+            elif operation == "configure_alerts":
+                result = self.configure_alerts(node_id, request["payload"])
             else:
                 if request["payload"]:
                     raise NodeError("invalid_request")
@@ -809,6 +892,34 @@ class Node:
         for key, value in {"node": node_id, "role": role, "transport": "vless", "config": checksum}.items():
             args += ["--label", "amnezia-control." + key + "=" + value]
         self.runner.run(args + [VLESS_IMAGE, "run", "-c", "/etc/sing-box/config.json"], timeout=120)
+
+    def configure_alerts(self, node_id, payload):
+        """Let the foreign link-health service message administrators by itself.
+
+        Send-only Bot API access: the service never polls. The message goes out
+        when no link probe from the controller host arrived for ALERT_SILENCE
+        seconds, i.e. both links are down or the controller host is down.
+        """
+        if node_id == "local" or set(payload) != {"token", "chat_ids", "name"}:
+            raise NodeError("invalid_alerts")
+        token, chat_ids, name = payload["token"], payload["chat_ids"], payload["name"]
+        if (not isinstance(token, str) or not re.fullmatch(r"[0-9]{5,15}:[A-Za-z0-9_-]{30,64}", token)
+                or not isinstance(chat_ids, list) or not 1 <= len(chat_ids) <= 20
+                or any(type(value) is not int or value == 0 for value in chat_ids)
+                or not isinstance(name, str) or not 0 < len(name) <= 64 or any(ord(c) < 32 for c in name)):
+            raise NodeError("invalid_alerts")
+        marker = self.path(STATE + "/vless-health.json")
+        if not marker.exists() or json.loads(marker.read_text()).get("node_id") != node_id:
+            raise NodeError("link_health_missing")
+        config = self.path(ALERT_CONFIG)
+        write_private(config, canonical({"token": token, "chat_ids": sorted(set(chat_ids)), "name": name}), 0o640)
+        try:
+            os.chown(config, 0, pwd.getpwnam(SERVICE_USER).pw_gid)  # readable by the health service only
+        except KeyError:
+            raise NodeError("service_account_missing") from None
+        self._vless_health_service(node_id)  # refresh the service code as well
+        self.runner.run(["systemctl", "restart", "amnezia-control-link-health.service"])
+        return {"node_id": node_id, "chat_ids": len(set(chat_ids)), "silence": ALERT_SILENCE}
 
     def _vless_health_service(self, node_id):
         marker = self.path(STATE + "/vless-health.json")

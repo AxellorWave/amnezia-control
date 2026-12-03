@@ -521,3 +521,24 @@ def test_purge_side_targets_explicit_old_node():
     assert result.returncode == 0, result.stderr
     assert log[:2] == ["manage purge-foreign OLD-ID --preview", "update foreign OLD-ID"]
     assert "manage purge-foreign OLD-ID --confirm 0123456789abcdef" in log
+
+
+@pytest.mark.parametrize("output,rc,expected", [
+    ("{}", 0, "Уведомления с зарубежного сервера настроены"),
+    ("Purge refused: node_update_required", 1, "--update-executor"),
+    ("Purge refused: no_managed_foreign_node", 1, ""),
+])
+def test_sync_foreign_alerts_messages(tmp_path, output, rc, expected):
+    (tmp_path / ".env").write_text("SERVER_VAULT_HOST_DIR=/x\n")
+    result = run(f'manage_cli() {{ echo "{output}"; return {rc}; }}; sync_foreign_alerts',
+                 {"INSTALL_DIR": str(tmp_path)})
+    assert result.returncode == 0
+    assert expected in result.stdout + result.stderr
+    if not expected:
+        assert "не настроены" not in result.stdout + result.stderr
+
+
+def test_sync_foreign_alerts_skips_plain_install(tmp_path):
+    (tmp_path / ".env").write_text("BOT_TOKEN=x\n")
+    result = run('manage_cli() { echo called; }; sync_foreign_alerts', {"INSTALL_DIR": str(tmp_path)})
+    assert result.returncode == 0 and "called" not in result.stdout

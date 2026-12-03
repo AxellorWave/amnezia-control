@@ -46,7 +46,7 @@ def foreign_node(conn, node_id=None):
     return rows[0][0]
 
 
-FENCED = ("purge", "unbind_foreign")
+FENCED = ("purge", "unbind_foreign", "configure_alerts")
 
 
 async def _call(store, vault, logical, operation, payload, *, rpc=remote_call, connector=connect,
@@ -130,3 +130,12 @@ def mark_removed(conn, logical, now):
             conn.execute("UPDATE gateway_links SET state='pending', checked_at=NULL" + scope, values)
         if _table(conn, "vless_gateways"):
             conn.execute("UPDATE vless_gateways SET state='rolled_back'" + scope, values)
+
+
+def configure_alerts(store, vault, logical, token, admin_ids, **kwargs):
+    """Give the foreign node send-only Bot API access for its own link alerts."""
+    from .remote_node import ALERT_CAPABILITY
+    row = store.conn.execute("SELECT name FROM nodes WHERE id=?", (logical,)).fetchone()
+    payload = {"token": token, "chat_ids": sorted(set(int(value) for value in admin_ids)),
+               "name": (row[0] if row and row[0] else "Зарубежный сервер")[:64]}
+    return _run(store, vault, logical, "configure_alerts", payload, capability=ALERT_CAPABILITY, **kwargs)
