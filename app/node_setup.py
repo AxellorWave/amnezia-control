@@ -160,7 +160,7 @@ SAFE_ERRORS = {"node_busy", "unsupported_platform", "platform_requirements", "ma
                "service_account_conflict", "sudoers_conflict", "stale_operation", "command_failed",
                "foreign_container_conflict", "existing_link_config_mismatch", "node_identity_mismatch",
                "compatible_link_not_found", "foreign_interface_conflict", "node_operation_failed",
-               "bootstrap_required", "invalid_purge", "purge_preview_changed"}
+               "bootstrap_required", "invalid_purge", "purge_preview_changed", "invalid_release"}
 
 
 async def _perform_setup(store, job, vault_factory, rpc=remote_call):

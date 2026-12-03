@@ -184,12 +184,13 @@ def test_configure_sequences_existing_job_apis_and_stays_blocked(console, monkey
     store, node, _ = console
     calls = []
     monkeypatch.setattr(wizard,'_ssh_stage',lambda store,stage,*args,**kwargs: calls.append(stage) or 'inventory-id')
-    monkeypatch.setattr(wizard,'_roles',lambda *args: calls.append('roles'))
+    monkeypatch.setattr(wizard,'_take_over',lambda *args: calls.append('take_over') or False)
+    monkeypatch.setattr(wizard,'_roles',lambda *args, **kwargs: calls.append('roles'))
     monkeypatch.setattr(wizard,'_local_host',lambda *args: calls.append('local_target'))
     monkeypatch.setattr(wizard,'_run_stage',lambda store,stage,*args,**kwargs: calls.append(stage) or stage)
     monkeypatch.setattr(cascade,'mark_ready',lambda conn,proof: calls.append(('ready',proof)))
     wizard.configure(store)
-    assert calls == ['inventory_foreign','roles','setup_foreign','local_target','setup_local','vless','policy','agent',('ready',{})]
+    assert calls == ['inventory_foreign','take_over','roles','setup_foreign','local_target','setup_local','vless','policy','agent',('ready',{})]
     assert cascade.blocked()
 
 
@@ -307,3 +308,44 @@ def test_edit_rechecks_target_revision_after_interactive_input(console, monkeypa
     with pytest.raises(wizard.WizardError,match='изменились во время ввода'):
         wizard._edit_ssh(store,'foreign')
     assert HostTrust(store.conn).get(node)['address'] == '1.0.0.1'
+
+
+
+def test_take_over_shows_previous_components_and_needs_consent(console, monkeypatch, capsys):
+    import app.node_release as release
+    store, node, _ = console
+    plan = {'items': [{'kind': 'container', 'name': 'ac-vless-a'}, {'kind': 'final', 'name': 'helper'},
+                      {'kind': 'image', 'name': 'sing-box'}],
+            'skipped': [{'kind': 'container', 'name': 'gosha-db-1'}], 'token': 't' * 16}
+    seen = []
+
+    def released(conn, node_id, credentials, confirm):
+        seen.append((node_id, credentials))
+        if not confirm(plan):
+            raise release.ReleaseDeclined()
+        return {'complete': True}
+    monkeypatch.setattr(release, 'release_previous', released)
+    cache = {node: {'password': 'p'}}
+    monkeypatch.setattr('builtins.input', lambda prompt: 'да')
+    assert wizard._take_over(store, node, cache) is True
+    out = capsys.readouterr().out
+    assert 'контейнер: ac-vless-a' in out and 'не наше, останется: gosha-db-1' in out
+    assert 'helper' not in out and 'sing-box' not in out
+    assert seen == [(node, {'password': 'p'})]
+    monkeypatch.setattr('builtins.input', lambda prompt: 'нет')
+    with pytest.raises(wizard.WizardError, match='отменена'):
+        wizard._take_over(store, node, cache)
+
+
+def test_take_over_skipped_for_own_links_and_container_check_relaxed(console, monkeypatch):
+    import app.node_release as release
+    store, node, _ = console
+    monkeypatch.setattr(release, 'release_previous', lambda *args: None)
+    assert wizard._take_over(store, node, {node: {}}) is False
+    identifier = report(store, node, containers=[{'names': 'ac-vless-a'}])
+    with pytest.raises(wizard.WizardError, match='управляемые каналы'):
+        wizard._roles(store, node, identifier)
+    answers = iter(['8.8.8.8', '8.8.4.4', '1.1.1.1', 'да'])
+    monkeypatch.setattr('builtins.input', lambda prompt: next(answers))
+    wizard._roles(store, node, identifier, taken_over=True)
+    assert store.conn.execute('SELECT count(*) FROM node_endpoints WHERE node_id=?', (node,)).fetchone()[0] == 3

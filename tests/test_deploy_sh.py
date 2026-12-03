@@ -171,6 +171,7 @@ full_removal() { echo full_removal; }
     ("installed", "6", "exec: bash /x/deploy.sh --migrate"),
     ("bootstrap", "1", "exec: bash /x/deploy.sh --cascade"),
     ("fresh", "1", "exec: bash /x/deploy.sh --cascade"),
+    ("fresh", "2", "перепривяжет сервер к себе"),
     ("fresh", "0", "menu: На этом сервере бота нет"),
 ])
 def test_menu_routes_choices(tmp_path, layout, answers, expected):
