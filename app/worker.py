@@ -96,6 +96,11 @@ def main():
                     follow_address(store.conn)
                 if store.clock() - rotation_checked > 3600:
                     rotation_checked = store.clock()
+                    try:
+                        from .service_groups import schedule_refresh
+                        schedule_refresh(store, store.clock())
+                    except Exception:
+                        logging.getLogger(__name__).warning("Daily service list refresh was not queued")
                     schedule_rotations(store, vault)
                     if os.getenv("SERVER_TLS_DIR") and os.getenv("SERVER_TLS_PASSWORD_FILE"):
                         renew_controller_if_needed(store.conn, vault, os.environ["SERVER_TLS_DIR"], os.environ["SERVER_TLS_PASSWORD_FILE"])
