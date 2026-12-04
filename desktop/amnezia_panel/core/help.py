@@ -64,7 +64,7 @@ TOPICS = {
 <tr><td>Россия</td><td>80/TCP</td><td>выпуск сертификатов Let's Encrypt (на время выпуска)</td></tr>
 <tr><td>Россия</td><td>443/TCP, 8443/TCP, 443/UDP, порт AWG</td><td>клиентские протоколы, выбираются при установке в админке</td></tr>
 <tr><td>Германия</td><td>22/TCP (или ваш)</td><td>SSH</td></tr>
-<tr><td>Германия</td><td>443/TCP на LINK-A и LINK-B</td><td>VLESS-каналы из России</td></tr>
+<tr><td>Германия</td><td>443/TCP на LINK-A и LINK-B (или на единственном LINK)</td><td>VLESS-каналы из России</td></tr>
 </table>
 <p>Локальные API (Xray, Hysteria, auth-хук) слушают только 127.0.0.1 — их открывать не нужно.</p>
 """),
