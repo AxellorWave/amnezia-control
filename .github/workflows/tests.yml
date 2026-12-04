@@ -49,7 +49,7 @@ jobs:
       - run: sudo modprobe tun
       - run: docker pull amneziavpn/amneziawg-go@sha256:e6ac67745f024e3e41a4897b8e72f090cd15c375e42c7e3e6f9c981e057edafd
       - run: docker pull ghcr.io/sagernet/sing-box@sha256:c1e01e2d32bfae60218f9678e7367ed7f54a43f581d2414d0c5a2e9eb51fa838
-      - run: python -m pytest -q tests/test_awg_network.py tests/test_egress_network.py tests/test_vless_network.py tests/test_vless_links.py
+      - run: python -m pytest -q tests/test_awg_network.py tests/test_egress_network.py tests/test_vless_network.py tests/test_dns_network.py tests/test_vless_links.py
         env:
           RUN_NETWORK_TESTS: '1'
 

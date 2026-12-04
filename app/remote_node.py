@@ -19,6 +19,7 @@ import signal
 import socket
 import sqlite3
 import subprocess
+import struct
 import sys
 import tempfile
 import threading
@@ -611,6 +612,22 @@ def _receive(sock, size):
     return data
 
 
+IP_PKTINFO = getattr(socket, "IP_PKTINFO", 8)
+
+
+def query_destination(ancillary):
+    """Destination address of a received datagram (struct in_pktinfo.ipi_addr)."""
+    for level, kind, data in ancillary:
+        if level == socket.IPPROTO_IP and kind == IP_PKTINFO and len(data) >= 12:
+            return data[8:12]
+    return None
+
+
+def pktinfo(address):
+    """in_pktinfo that sends from `address` (4 packed bytes) on any interface."""
+    return struct.pack("=i4s4s", 0, address, bytes(4))
+
+
 def dns_proxy(config_path=None):
     """UDP and TCP DNS forwarder on DNS_PROXY_PORT; reached only through the nft redirect."""
     import concurrent.futures
@@ -619,16 +636,19 @@ def dns_proxy(config_path=None):
     pool = concurrent.futures.ThreadPoolExecutor(64)
     server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    # A redirected query reaches us at 127.0.0.1 or the bridge address. The reply must
+    # leave from that same address, or conntrack cannot restore the resolver's.
+    server.setsockopt(socket.IPPROTO_IP, IP_PKTINFO, 1)
     server.bind(("0.0.0.0", DNS_PROXY_PORT))
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     listener.bind(("0.0.0.0", DNS_PROXY_PORT))
     listener.listen(128)
 
-    def answer_udp(query, client):
+    def answer_udp(query, client, local):
         reply = steering.resolve(query)
         if reply:
-            server.sendto(reply, client)
+            server.sendmsg([reply], [(socket.IPPROTO_IP, IP_PKTINFO, pktinfo(local))] if local else [], 0, client)
 
     def answer_tcp(connection):
         with connection:
@@ -657,9 +677,9 @@ def dns_proxy(config_path=None):
     threading.Thread(target=accept, daemon=True).start()
     threading.Thread(target=maintain, daemon=True).start()
     while True:
-        query, client = server.recvfrom(4096)
+        query, ancillary, _, client = server.recvmsg(4096, socket.CMSG_SPACE(12))
         steering.reload()
-        pool.submit(answer_udp, query, client)
+        pool.submit(answer_udp, query, client, query_destination(ancillary))
 
 
 def udp_exchange(port, password, expected, exit_address):
