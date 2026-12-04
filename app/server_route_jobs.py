@@ -1,12 +1,13 @@
 """Apply reviewed policy snapshots through the restricted ingress executor."""
 import asyncio
+import ipaddress
 import json
 import uuid
 
 from . import server_routes
 from .bot_egress import egress_handler
 from .node_setup import remote_call, SetupError
-from .remote_node import VERSION, SERVICE_USER, USER_POLICY_CAPABILITY
+from .remote_node import DNS_CAPABILITY, DNS_NAME, VERSION, SERVICE_USER, USER_POLICY_CAPABILITY
 from .server_inventory import configured_vault
 from .ssh import HostTrust, Target, connect, HostKeyChanged, SSHUnavailable
 from .vault import SecretUnavailable
@@ -94,6 +95,23 @@ def prepare_policy(store, identifier, confirmation, *, accept_wide=False):
     return identifier
 
 
+def dns_payload(services):
+    """Domains of the selected groups for DNS steering, with the bot's upstream resolvers."""
+    from . import routes
+    from .config import DNS1, DNS2
+    names = routes.collect([service for service in services if service in routes.SERVICES])["domains"]
+    domains = sorted({name.lower().strip(".") for name in names if DNS_NAME.fullmatch(name.lower().strip("."))})
+    upstream = []
+    for value in (DNS1, DNS2):
+        try:
+            address = ipaddress.IPv4Address(value.strip())
+        except ValueError:
+            continue
+        if address.is_global and str(address) not in upstream:
+            upstream.append(str(address))
+    return {"domains": routes.compact_domains(domains) if upstream else [], "upstream": upstream or ["1.1.1.1"]}
+
+
 async def _perform(store, job, vault_factory):
     identifier = json.loads(job["parameters"])["plan_ref"]
     version = store.conn.execute("SELECT * FROM server_route_versions WHERE id=?", (identifier,)).fetchone()
@@ -126,6 +144,12 @@ async def _perform(store, job, vault_factory):
         result = await remote_call(connection, dict(request, operation="apply_user_policy", fence=fence, payload=payload), tick=tick)
         if result.get("state") != "applied" or result.get("digest") != version["digest"]:
             raise SetupError("verification_failed")
+        if DNS_CAPABILITY in status.get("capabilities", []):
+            try:
+                await remote_call(connection, dict(request, operation="set_dns_domains",
+                                                   payload=dns_payload(json.loads(version["selection"])["services"])), tick=tick)
+            except (SetupError, ValueError, KeyError):
+                pass  # IP lists are applied; domains follow on the next change or daily refresh.
     with store._write():
         store._owned(job["id"], job["lease_token"], store.clock())
         selection = json.loads(version["selection"])
