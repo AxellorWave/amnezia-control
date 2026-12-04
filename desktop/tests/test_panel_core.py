@@ -289,3 +289,14 @@ def test_help_ports_follow_install_docs():
         assert port in ports_page, port
     assert "CDN" in help.TOPICS["dns"][1] and "AAAA" in help.TOPICS["dns"][1]
     assert "ssh-keygen -t ed25519" in help.TOPICS["ssh-key"][1]
+
+
+def test_icon_ships_with_the_package_and_the_exe():
+    import os
+    from amnezia_panel.ui import app
+    assert os.path.isfile(app.ICON)
+    ico = os.path.join(os.path.dirname(app.ICON), "icon.ico")
+    with open(ico, "rb") as handle:
+        assert handle.read(4) == b"\x00\x00\x01\x00"  # ICO header
+    spec = open(os.path.join(os.path.dirname(__file__), "..", "amnezia_panel.spec")).read()
+    assert "icon.ico" in spec and "icon.png" in spec
