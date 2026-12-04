@@ -44,6 +44,16 @@ PURGE_CAPABILITY = "purge-v1"
 UNBIND_CAPABILITY = "foreign-unbind-v1"
 ALERT_CAPABILITY = "foreign-alerts-v1"
 ADDRESS_MODE_CAPABILITY = "address-modes-v1"  # one link or a shared EXIT
+TUNING_CAPABILITY = "host-tuning-v1"
+TUNING_DROPIN = "/etc/sysctl.d/70-amnezia-tuning.conf"
+TUNING_HEADER = "# managed amnezia-control tuning\n"
+# BBR with fq pacing copes with loss on long cross-border paths; larger socket
+# buffers let one TCP or UDP (Hysteria) flow fill such a path. Values below the
+# host's current ones are never applied: tuning only raises limits.
+TUNING_SETTINGS = (("net.core.default_qdisc", "fq"), ("net.ipv4.tcp_congestion_control", "bbr"),
+                   ("net.core.rmem_max", "16777216"), ("net.core.wmem_max", "16777216"),
+                   ("net.ipv4.tcp_rmem", "4096 131072 16777216"), ("net.ipv4.tcp_wmem", "4096 65536 16777216"),
+                   ("net.ipv4.tcp_mtu_probing", "1"), ("net.ipv4.tcp_slow_start_after_idle", "0"))
 ALERT_CONFIG = "/etc/amnezia-control/alerts.json"
 ALERT_SILENCE = 300     # seconds without any link probe before the foreign node alerts
 ALERT_STARTUP_GRACE = 360
@@ -263,6 +273,24 @@ def resource_snapshot(proc=Path('/proc'), sysfs=Path('/sys'), root=Path('/')):
             'cpu_idle': cpu[3] + cpu[4], 'cores': os.cpu_count() or 1,
             'memory_total': memory['MemTotal'], 'memory_available': memory['MemAvailable'],
             'disk_total': disk.total, 'disk_available': disk.free, 'traffic': traffic}
+
+
+def tuning_value(key, wanted, current, available):
+    """The value to apply, or None when the kernel cannot take it."""
+    if current is None:
+        return None
+    if key == "net.ipv4.tcp_congestion_control":
+        return wanted if wanted in (available or "").split() else None
+    if key == "net.core.default_qdisc":
+        return wanted
+    if key == "net.ipv4.tcp_slow_start_after_idle":
+        return wanted
+    ours, theirs = [int(part) for part in wanted.split()], [int(part) for part in current.split()]
+    if len(ours) != len(theirs):
+        return None
+    if len(ours) == 3:  # min and default stay the host's; only the maximum grows
+        return " ".join(str(part) for part in (theirs[0], theirs[1], max(ours[2], theirs[2])))
+    return str(max(ours[0], theirs[0]))
 
 
 def vless_interface(role):
@@ -664,7 +692,7 @@ class Node:
         # All remote/foreign nodes still require globally unique UUID identities.
         node_id = "local" if request["node_id"] == "local" else str(uuid.UUID(request["node_id"]))
         operation_id = str(uuid.UUID(request["operation_id"]))
-        if request["operation"] not in ("bootstrap", "configure_awg", "adopt_awg", "configure_agent", "configure_vless_link", "activate_vless_links", "probe_vless_link", "probe_awg_link", "configure_bot_egress", "apply_user_policy", "probe_bot_egress", "routing_status", "status", "network_status", "probe_link", "resources", "purge_preview", "purge", "release", "unbind_preview", "unbind_foreign", "configure_alerts"):
+        if request["operation"] not in ("bootstrap", "configure_awg", "adopt_awg", "configure_agent", "configure_vless_link", "activate_vless_links", "probe_vless_link", "probe_awg_link", "configure_bot_egress", "apply_user_policy", "probe_bot_egress", "routing_status", "status", "network_status", "probe_link", "resources", "purge_preview", "purge", "release", "unbind_preview", "unbind_foreign", "configure_alerts", "tune_host"):
             raise NodeError("unsupported_operation")
         if not isinstance(request["payload"], dict):
             raise NodeError("invalid_request")
@@ -709,7 +737,7 @@ class Node:
                     raise NodeError("invalid_request")
                 return {"version": VERSION, "node_id": node_id, "fence": owner[1],
                         "capabilities": [REPORT_SOURCE_CAPABILITY, LINK_SETUP_CAPABILITY, BOT_EGRESS_CAPABILITY, USER_POLICY_CAPABILITY, VLESS_LINK_CAPABILITY, RESOURCE_CAPABILITY, PURGE_CAPABILITY,
-                                         UNBIND_CAPABILITY, ALERT_CAPABILITY, ADDRESS_MODE_CAPABILITY]}
+                                         UNBIND_CAPABILITY, ALERT_CAPABILITY, ADDRESS_MODE_CAPABILITY, TUNING_CAPABILITY]}
             if request["operation"] == "release":
                 return self.release(db, node_id, request)
             if request["operation"] == "purge_preview":
@@ -781,6 +809,8 @@ class Node:
                 result = self.unbind_foreign(node_id, request["payload"])
             elif operation == "configure_alerts":
                 result = self.configure_alerts(node_id, request["payload"])
+            elif operation == "tune_host":
+                result = self.tune_host(node_id, request["payload"])
             else:
                 if request["payload"]:
                     raise NodeError("invalid_request")
@@ -983,6 +1013,38 @@ class Node:
         self._vless_health_service(node_id)  # refresh the service code as well
         self.runner.run(["systemctl", "restart", "amnezia-control-link-health.service"])
         return {"node_id": node_id, "chat_ids": len(set(chat_ids)), "silence": ALERT_SILENCE}
+
+    def tune_host(self, node_id, payload):
+        """Raise TCP/UDP limits for the cross-border path; idempotent, never lowers a value."""
+        if payload:
+            raise NodeError("invalid_tuning")
+        target = self.path(TUNING_DROPIN)
+        if target.exists() and not target.read_text().startswith(TUNING_HEADER):
+            raise NodeError("foreign_sysctl_configuration")
+        self._quiet(["modprobe", "tcp_bbr"])  # the kernel may have it built in or lack kmod
+        applied, skipped = {}, []
+        for key, wanted in TUNING_SETTINGS:
+            current = self._sysctl(key)
+            value = tuning_value(key, wanted, current, self._sysctl("net.ipv4.tcp_available_congestion_control"))
+            if value is None:
+                skipped.append(key)
+                continue
+            if value != current and self.runner.run(["sysctl", "-q", "-w", key + "=" + value], optional=True) is None:
+                skipped.append(key)
+                continue
+            applied[key] = value
+        body = TUNING_HEADER + "".join(key + " = " + value + "\n" for key, value in applied.items())
+        if not target.exists() or target.read_text() != body:
+            target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+            write_private(target, body.encode(), 0o644)
+        return {"node_id": node_id, "applied": applied, "skipped": skipped,
+                "congestion": self._sysctl("net.ipv4.tcp_congestion_control")}
+
+    def _sysctl(self, key):
+        try:
+            return " ".join(self.path("/proc/sys/" + key.replace(".", "/")).read_text().split())
+        except OSError:
+            return None
 
     def _vless_health_service(self, node_id):
         marker = self.path(STATE + "/vless-health.json")
@@ -1977,6 +2039,9 @@ class Node:
         dropin = self._safe_path(NETWORKD_DROPIN)
         if dropin is not None and dropin.is_file():
             record("file", NETWORKD_DROPIN, dropin.read_text(errors="replace").startswith("# managed amnezia-control routing\n"))
+        tuning = self._safe_path(TUNING_DROPIN)
+        if tuning is not None and tuning.is_file():
+            record("file", TUNING_DROPIN, tuning.read_text(errors="replace").startswith(TUNING_HEADER))
         # 3. Containers and their pinned images (fixed names; never a pattern or prune).
         containers = [(name, ("role", role)) for name, role in PURGE_LINK_CONTAINERS]
         if local:
@@ -2082,7 +2147,7 @@ class Node:
             if self.runner.run(["docker", "image", "rm", name], optional=True, timeout=120) is None:
                 return "kept_in_use"
         elif kind == "file":
-            if name not in PURGE_FILES + (NETWORKD_DROPIN,):
+            if name not in PURGE_FILES + (NETWORKD_DROPIN, TUNING_DROPIN):
                 raise NodeError("invalid_purge_item")
             target = self.path(name)
             if target.is_dir():

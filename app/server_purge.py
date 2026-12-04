@@ -46,7 +46,7 @@ def foreign_node(conn, node_id=None):
     return rows[0][0]
 
 
-FENCED = ("purge", "unbind_foreign", "configure_alerts")
+FENCED = ("purge", "unbind_foreign", "configure_alerts", "tune_host")
 
 
 async def _call(store, vault, logical, operation, payload, *, rpc=remote_call, connector=connect,
@@ -139,3 +139,9 @@ def configure_alerts(store, vault, logical, token, admin_ids, **kwargs):
     payload = {"token": token, "chat_ids": sorted(set(int(value) for value in admin_ids)),
                "name": (row[0] if row and row[0] else "Зарубежный сервер")[:64]}
     return _run(store, vault, logical, "configure_alerts", payload, capability=ALERT_CAPABILITY, **kwargs)
+
+
+def tune_host(store, vault, logical, **kwargs):
+    """BBR, fq and larger socket buffers on a managed host; safe to repeat."""
+    from .remote_node import TUNING_CAPABILITY
+    return _run(store, vault, logical, "tune_host", {}, capability=TUNING_CAPABILITY, **kwargs)
