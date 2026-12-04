@@ -269,6 +269,14 @@ def channels_view(node_id):
         endpoints = dict(store.conn.execute("SELECT role,address FROM node_endpoints WHERE node_id=?", (node_id_checked,)).fetchall())
         rows = [[btn(f"Через {label} · {endpoints[role]}", f"srv:channel:{node_id_checked}:{suffix}")]
                 for role, label, suffix in (("link_a", "A", "a"), ("link_b", "B", "b")) if role in endpoints]
+        from ..control_cli import balance_enabled
+        balanced = balance_enabled()
+        text += ("<h3>Балансировка</h3><p>" + ("Включена: новые соединения распределяются между A и B, каждое "
+                 "целиком идёт по одному каналу. Упавший канал выходит из работы сам." if balanced else
+                 "Выключена: весь трафик идёт по активному каналу, второй в резерве.") +
+                 " EXIT один и тот же.</p>")
+        rows.append([btn("Выключить балансировку" if balanced else "Включить балансировку A + B",
+                         f"srv:bal:{node_id_checked}:{'off' if balanced else 'on'}")])
         text += udp_text
         rows += udp_rows
         rows.append([btn("Назад", f"srv:node:{node_id_checked}", icon="back")])
@@ -300,20 +308,27 @@ async def cb_channel(cb):
 
 
 @router.callback_query(F.data.startswith("srv:udp:"))
+@router.callback_query(F.data.startswith("srv:bal:"))
 @private_admin
 async def cb_udp(cb):
     try:
         values = cb.data.split(":")
         node_id = str(uuid.UUID(values[2]))
-        if len(values) != 4 or values[3] not in {value for value, _ in UDP_CHOICES}:
+        if values[1] == "bal":
+            if len(values) != 4 or values[3] not in ("on", "off"):
+                raise ValueError("invalid balance choice")
+            mode = "balance_" + values[3]
+        elif len(values) != 4 or values[3] not in {value for value, _ in UDP_CHOICES}:
             raise ValueError("invalid udp mode")
+        else:
+            mode = values[3]
         from ..udp_mode import enqueue_udp_mode
         job_id = await asyncio.to_thread(_store_action, lambda store: enqueue_udp_mode(
-            store, node_id, values[3], request_id=str(uuid.uuid4())))
+            store, node_id, mode, request_id=str(uuid.uuid4())))
         await show(cb, *(await asyncio.to_thread(job_view, job_id)))
         watch(cb.message, job_id, job_view)
     except (ValueError, KeyError, IndexError, SecretUnavailable):
-        return await cb.answer("Не удалось сменить режим UDP. Обнови состояние сервера.", show_alert=True)
+        return await cb.answer("Не удалось изменить настройку каналов. Обнови состояние сервера.", show_alert=True)
     await cb.answer()
 
 
@@ -446,6 +461,8 @@ def _job_title(job):
         return "Проверка связи с Германией"
     if job["step"] == "set_udp_mode":
         return "Путь UDP до Германии"
+    if job["step"] == "set_link_balance":
+        return "Балансировка каналов"
     return {"inventory": "Проверка сервера", "bootstrap": "Настройка сервера",
             "adopt": "Подключение сервера", "configure_links": "Настройка связи с Германией",
             "apply_routes": "Настройка зарубежного выхода"}.get(job["operation"], "Настройка")
@@ -456,6 +473,7 @@ def _step_title(step):
             "approve_setup": "Подтверди план настройки", "approve_links": "Подтверди настройку соединения",
             "approve_bot_egress": "Подтверди зарубежный выход", "check_connection": "Проверяем каналы и выходной адрес",
             "set_udp_mode": "Применяем режим UDP на этом сервере",
+            "set_link_balance": "Меняем маршрут и проверяем его",
             "check_selected_link": "Проверяем выбранный канал перед переключением",
             "inspect_vless_links": "Проверяем готовность серверов",
             "configure_vless_links": "Настраиваем защищённую связь с Германией",
