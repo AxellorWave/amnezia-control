@@ -42,12 +42,12 @@ def test_loop_sends_once_and_retries_failed_delivery(tmp_path):
         sent.append(text)
         return next(results)
     run = lambda now: alert_loop(state, lock, config_path=str(config), clock=lambda: now, sender=sender, once=True)
-    assert run(200) == "down" and not state.alerted     # Telegram unreachable: try again
-    assert run(210) == "down" and state.alerted
-    assert run(220) is None and len(sent) == 2
+    assert run(500) == "down" and not state.alerted     # Telegram unreachable: try again
+    assert run(510) == "down" and state.alerted
+    assert run(520) is None and len(sent) == 2
     assert "Германия" in sent[0] and "ни по одному каналу" in sent[0]
-    state.probe(300)
-    assert run(301) == "up" and not state.alerted
+    state.probe(600)
+    assert run(601) == "up" and not state.alerted
     assert "снова приходят" in sent[-1] and len(sent) == 3
 
 
