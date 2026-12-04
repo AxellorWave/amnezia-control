@@ -4,6 +4,7 @@ Errors are re-raised as SshError with a Russian message built here: paramiko's
 own exception text is never shown, so it cannot carry secrets into the UI or logs.
 """
 import codecs
+import io
 import os
 import socket
 import threading
@@ -73,17 +74,62 @@ def probe_host_key(host, port, timeout=CONNECT_TIMEOUT):
         transport.close()
 
 
+KEY_LIMIT = 1024 * 1024
+KEY_FORMAT_HINT = "Нужен закрытый ключ OpenSSH (например id_ed25519), а не .pub и не .ppk."
+
+
+def key_text(data):
+    """Private key text from file bytes saved by any Windows editor.
+
+    Notepad and PowerShell redirection add a BOM, write UTF-16 or CRLF line
+    ends; OpenSSH keys themselves are plain ASCII.
+    """
+    try:
+        if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+            text = data.decode("utf-16")
+        else:
+            text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise SshError("Файл ключа не текстовый. " + KEY_FORMAT_HINT) from None
+    text = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if text.startswith("PuTTY-User-Key-File"):
+        raise SshError("Это ключ PuTTY (.ppk). Сохрани его в формате OpenSSH: PuTTYgen → Conversions → "
+                       "Export OpenSSH key, или создай ключ командой ssh-keygen.")
+    if text.startswith(("ssh-", "ecdsa-", "sk-")):
+        raise SshError("Это открытый ключ (.pub). Укажи файл без .pub — закрытую часть ключа.")
+    if not text.startswith("-----BEGIN"):
+        raise SshError("В файле нет закрытого ключа. " + KEY_FORMAT_HINT)
+    return text + "\n"
+
+
 def load_private_key(path, passphrase=""):
     paramiko = _paramiko()
     if not path or not os.path.isfile(path):
         raise SshError("Файл ключа не найден.")
     try:
-        return paramiko.PKey.from_path(path, passphrase=passphrase.encode() if passphrase else None)
-    except paramiko.PasswordRequiredException:
-        raise SshError("Ключ защищён паролем (passphrase): введи его.") from None
-    except (paramiko.SSHException, ValueError, TypeError, OSError):
-        raise SshError("Не удалось прочитать ключ: неверный passphrase или формат. Нужен закрытый ключ "
-                       "OpenSSH (например id_ed25519), а не .pub и не .ppk.") from None
+        with open(path, "rb") as handle:
+            data = handle.read(KEY_LIMIT + 1)
+    except OSError:
+        raise SshError("Не удалось открыть файл ключа: проверь права доступа.") from None
+    if len(data) > KEY_LIMIT:
+        raise SshError("Файл слишком большой для ключа. " + KEY_FORMAT_HINT)
+    text = key_text(data)
+    secret = passphrase or None
+    missing = False
+    for kind in ("Ed25519Key", "ECDSAKey", "RSAKey"):
+        try:
+            return getattr(paramiko, kind).from_private_key(io.StringIO(text), password=secret)
+        except paramiko.PasswordRequiredException:
+            raise SshError("Ключ защищён паролем (passphrase): введи его.") from None
+        except ImportError:
+            missing = True  # a crypto module did not make it into the build
+        except (paramiko.SSHException, ValueError, TypeError, IndexError, AssertionError):
+            continue
+    if missing:
+        raise SshError("В программе не хватает модуля для этого типа ключа. Сообщи разработчику.")
+    if secret:
+        raise SshError("Не удалось прочитать ключ: неверный passphrase или неподдерживаемый тип ключа.")
+    raise SshError("Не удалось прочитать ключ: неподдерживаемый тип или повреждённый файл. " + KEY_FORMAT_HINT)
 
 
 @dataclass
