@@ -115,7 +115,15 @@ validate() {   # validate VAR value
 # ============================================================ .env ===
 env_get() {   # env_get FILE VAR
   [[ -f "$1" ]] || return 0
-  sed -n "s/^[[:space:]]*$2=//p" "$1" | tail -n1
+  local v
+  v="$(sed -n "s/^[[:space:]]*$2=//p" "$1" | tail -n1)"
+  # Controller migration writes KEY="value" (Compose accepts both forms): drop the quotes.
+  if [[ ${#v} -ge 2 && "${v:0:1}" == '"' && "${v: -1}" == '"' ]]; then
+    v="${v:1:${#v}-2}"; v="${v//\\\"/\"}"; v="${v//\\\\/\\}"
+  elif [[ ${#v} -ge 2 && "${v:0:1}" == "'" && "${v: -1}" == "'" ]]; then
+    v="${v:1:${#v}-2}"
+  fi
+  printf '%s' "$v"
 }
 
 # Записать .env на основе .env.example: комментарии сохраняются, значения подставляются,
@@ -146,6 +154,12 @@ write_env() {   # write_env EXAMPLE OUT
 # =========================================================== сеть ===
 public_ip() {
   local ip
+  # The default route's source first: web checks may leave through the foreign
+  # exit when the server policy sends their addresses there.
+  ip="$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -n1)"
+  if is_ip "$ip" && ! [[ "$ip" =~ ^(10\.|127\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.|169\.254\.) ]]; then
+    printf '%s' "$ip"; return
+  fi
   for u in https://api.ipify.org https://ifconfig.me https://icanhazip.com; do
     ip="$(curl -fsS -4 --max-time 6 "$u" 2>/dev/null | tr -d '[:space:]' || true)"
     is_ip "$ip" && { printf '%s' "$ip"; return; }
