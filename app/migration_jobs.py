@@ -118,10 +118,12 @@ async def setup_network(store, job, plan, vault):
                     request['fence'] = max(status['fence'], previous[0] if previous else 0) + 1
                     store.conn.execute("INSERT INTO node_fences VALUES ('local',?) ON CONFLICT(node_id) DO UPDATE SET value=excluded.value", (request['fence'],))
             return await remote_call(connection, dict(request, operation=operation, payload=payload), tick=tick)
-        for index, role in enumerate(('link_a', 'link_b')):
+        from .link_setup import desired_links
+        roles = desired_links(desired)
+        for index, role in enumerate(roles):
             progress[:] = ['migration_network', 20 + index * 15]
             await call('configure_vless_link', role_payload(desired, identity, role, local=True), mutation=True, key=role)
-        for role in ('link_a', 'link_b'):
+        for role in roles:
             for attempt in range(5):
                 proof = await call('probe_vless_link', {'role': role}, key=role)
                 if proof.get('healthy') is True:

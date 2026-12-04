@@ -13,6 +13,33 @@ from datetime import datetime, timezone
 
 LOCAL_NODE = "local"
 ROLES = ("exit", "link_a", "link_b")
+# Address modes of a foreign node, chosen once by the administrator:
+#   three: EXIT, LINK-A and LINK-B on three different IPv4 (reserve link, protected EXIT);
+#   two:   EXIT and LINK-A on two different IPv4 (one link, no reserve);
+#   one:   a single IPv4 is both EXIT and LINK-A (shared, no reserve).
+# Nodes without a stored mode were set up before modes existed and use three.
+ADDRESS_MODES = ("three", "two", "one")
+MODE_ROLES = {"three": ("exit", "link_a", "link_b"), "two": ("exit", "link_a"), "one": ("exit",)}
+
+
+def link_roles(mode: str) -> tuple:
+    """LINK roles that carry traffic in an address mode."""
+    if mode not in ADDRESS_MODES:
+        raise ValueError("unknown address mode")
+    return ("link_a", "link_b") if mode == "three" else ("link_a",)
+
+
+def mode_for(selected: dict) -> str:
+    """The address mode implied by role assignments; refuses address reuse."""
+    roles = set(selected)
+    values = list(selected.values())
+    if roles == {"exit", "link_a", "link_b"} and len(set(values)) == 3:
+        return "three"
+    if roles == {"exit", "link_a"} and len(set(values)) == 2:
+        return "two"
+    if roles == {"exit", "link_a"} and selected["exit"] == selected["link_a"]:
+        return "one"
+    raise ValueError("unsupported role assignment")
 
 
 def _now():
@@ -150,6 +177,7 @@ def migrate(conn: sqlite3.Connection):
             reason TEXT NOT NULL CHECK(reason IN ('replaced', 'cancelled')),
             replaced_by TEXT REFERENCES nodes(id), retired_at TEXT NOT NULL,
             CHECK(node_id<>'local'))""")
+        _migrate_address_modes(conn)
         versions = {row[0] for row in conn.execute("SELECT version FROM inventory_migrations")}
         if 2 in versions:
             return
@@ -170,6 +198,55 @@ def migrate(conn: sqlite3.Connection):
             WHEN NEW.id<>OLD.id OR NEW.is_local<>OLD.is_local
             BEGIN SELECT RAISE(ABORT, 'node identity is immutable'); END""")
         conn.execute("INSERT INTO inventory_migrations VALUES (2, ?)", (_now(),))
+
+
+def _migrate_address_modes(conn: sqlite3.Connection):
+    """Additive: a node without a row keeps the original three-address mode.
+
+    The mode is fixed before any endpoint is stored and never changes, so
+    existing nodes (which already have endpoints) can never gain a row.
+    """
+    conn.execute("""CREATE TABLE IF NOT EXISTS node_address_modes (
+        node_id TEXT PRIMARY KEY NOT NULL REFERENCES nodes(id),
+        mode TEXT NOT NULL CHECK(mode IN ('three', 'two', 'one')),
+        created_at TEXT NOT NULL)""")
+    for statement in (
+            """CREATE TRIGGER IF NOT EXISTS address_mode_first BEFORE INSERT ON node_address_modes
+                WHEN EXISTS (SELECT 1 FROM node_endpoints WHERE node_id=NEW.node_id)
+                    OR NOT EXISTS (SELECT 1 FROM nodes WHERE id=NEW.node_id AND kind='foreign')
+                BEGIN SELECT RAISE(ABORT, 'address mode is fixed'); END""",
+            """CREATE TRIGGER IF NOT EXISTS address_mode_immutable BEFORE UPDATE ON node_address_modes
+                BEGIN SELECT RAISE(ABORT, 'address mode is fixed'); END""",
+            """CREATE TRIGGER IF NOT EXISTS address_mode_delete BEFORE DELETE ON node_address_modes
+                BEGIN SELECT RAISE(ABORT, 'address mode is fixed'); END""",
+            """CREATE TRIGGER IF NOT EXISTS address_mode_roles BEFORE INSERT ON node_endpoints
+                WHEN (NEW.role='link_b' AND EXISTS (SELECT 1 FROM node_address_modes
+                        WHERE node_id=NEW.node_id AND mode IN ('two', 'one')))
+                    OR (NEW.role='link_a' AND EXISTS (SELECT 1 FROM node_address_modes
+                        WHERE node_id=NEW.node_id AND mode='one'))
+                BEGIN SELECT RAISE(ABORT, 'role is not used in this address mode'); END"""):
+        conn.execute(statement)
+
+
+def address_mode(conn: sqlite3.Connection, node_id: str) -> str:
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='node_address_modes'").fetchone():
+        return "three"
+    row = conn.execute("SELECT mode FROM node_address_modes WHERE node_id=?", (node_id,)).fetchone()
+    return row[0] if row else "three"
+
+
+def endpoint_rows(conn: sqlite3.Connection, node_id: str) -> dict:
+    """role -> {address, revision}; in the shared mode LINK-A is the EXIT row."""
+    rows = {row[0]: {"address": row[1], "revision": row[2]} for row in conn.execute(
+        "SELECT role,address,revision FROM node_endpoints WHERE node_id=?", (node_id,))}
+    if "exit" in rows and address_mode(conn, node_id) == "one":
+        rows["link_a"] = dict(rows["exit"])
+    return rows
+
+
+def node_roles(conn: sqlite3.Connection, node_id: str) -> dict:
+    """role -> address for every role the node uses, including a shared LINK-A."""
+    return {role: entry["address"] for role, entry in endpoint_rows(conn, node_id).items()}
 
 
 def not_retired(conn: sqlite3.Connection, column: str) -> str:
@@ -246,6 +323,17 @@ class Inventory:
                 (node_id, role, old["address"] if old else None, address,
                  revision + 1, timestamp, reason.strip()))
         return self.endpoint(node_id, role)
+
+    def assign_roles(self, node_id: str, selected: dict, *, reason: str) -> str:
+        """Store the address mode and initial roles of a new foreign node at once."""
+        mode = mode_for(selected)
+        with _transaction(self.conn):
+            if self.conn.execute("SELECT 1 FROM node_endpoints WHERE node_id=?", (node_id,)).fetchone():
+                raise ValueError("roles are already assigned")
+            self.conn.execute("INSERT INTO node_address_modes VALUES (?, ?, ?)", (node_id, mode, _now()))
+            for role in MODE_ROLES[mode]:
+                self.assign_endpoint(node_id, role, selected[role], reason=reason)
+        return mode
 
     def record_protocol(self, node_id: str, protocol: str, *, origin: str,
                         container: str, observed_version: str | None = None):

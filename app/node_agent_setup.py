@@ -5,7 +5,7 @@ import time
 import urllib.parse
 import uuid
 
-from .inventory import _transaction
+from .inventory import _transaction, address_mode
 from .node_pki import issue_agent
 from .node_reports import migrate as migrate_reports
 from .node_setup import remote_call, SetupError
@@ -111,7 +111,11 @@ async def _perform(store, job, vault_factory):
                 store.conn.execute("UPDATE node_fences SET value=? WHERE node_id=?", (value, job["node_id"]))
                 store.conn.execute("UPDATE server_jobs SET fence=? WHERE id=?", (value, job["id"]))
                 request["fence"] = value
-        await remote_call(connection, dict(request, operation="configure_agent", payload=dict(identity, url=plan["url"], protected_exit=protected_exit)), tick=tick)
+        payload = dict(identity, url=plan["url"], protected_exit=protected_exit)
+        mode = address_mode(store.conn, job["node_id"])
+        if mode != "three":
+            payload["address_mode"] = mode  # A shared EXIT is also the reporting source.
+        await remote_call(connection, dict(request, operation="configure_agent", payload=payload), tick=tick)
     deadline = asyncio.get_running_loop().time() + 45
     while True:
         store.checkpoint(job["id"], job["lease_token"], step="verify_node_agent", progress=90)

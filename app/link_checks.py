@@ -4,7 +4,7 @@ import json
 import uuid
 
 from .inventory import _transaction
-from .link_setup import _desired
+from .link_setup import _desired, desired_links
 from .node_setup import remote_call, SetupError
 from .remote_node import VERSION, SERVICE_USER, LINK_SETUP_CAPABILITY
 from .server_inventory import configured_vault, inventory_handler
@@ -61,7 +61,7 @@ async def _perform(store, job, vault_factory):
                 or LINK_SETUP_CAPABILITY not in status.get("capabilities", [])):
             raise SetupError("node_update_required")
         paths = {}
-        for role in ("link_a", "link_b"):
+        for role in desired_links(desired):
             result = await remote_call(connection, dict(request, operation="probe_link", payload={"role": role}), tick=tick)
             paths[role] = result.get("healthy") is True
         exit_state = "unknown"

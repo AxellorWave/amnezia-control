@@ -5,7 +5,7 @@ import json
 import uuid
 
 from .inventory import _transaction
-from .link_setup import _desired
+from .link_setup import _desired, desired_links
 from .node_setup import remote_call, SetupError
 from .remote_node import BOT_EGRESS_CAPABILITY, VERSION, SERVICE_USER, canonical
 from .server_inventory import configured_vault
@@ -26,13 +26,16 @@ def _snapshot(conn, node_id, active):
         vless = conn.execute("SELECT desired FROM vless_gateways WHERE node_id=? AND state='active'", (node_id,)).fetchone()
         if vless:
             gateway = vless
-    if not gateway or active not in ("link_a", "link_b"):
+    if not gateway:
         raise ValueError("configured service links are required")
     parameters = json.loads(gateway[0])["parameters"]
     desired = _desired(conn, node_id, parameters)
+    roles = desired_links(desired)
+    if active not in roles:
+        raise ValueError("this link is not used by the address mode")
     configured = conn.execute("SELECT role FROM gateway_links WHERE node_id=? AND state IN ('configured','transport_verified')", (node_id,)).fetchall()
-    if {row[0] for row in configured} != {"link_a", "link_b"}:
-        raise ValueError("both links must be configured")
+    if {row[0] for row in configured} != set(roles):
+        raise ValueError("every link must be configured")
     return dict(desired, active=active)
 
 
@@ -127,6 +130,8 @@ async def _perform(store, job, vault_factory):
     stage[:] = ["configure_bot_egress", 50]
     policy = {role: entry["address"] for role, entry in desired["endpoints"].items()}
     policy["active"] = desired["active"]
+    if "address_mode" in desired:
+        policy["address_mode"] = desired["address_mode"]
     for logical in targets:
         await call(logical, "configure_bot_egress", policy, mutation=True)
     stage[:] = ["verify_bot_egress", 80]
