@@ -43,6 +43,7 @@ RESOURCE_CAPABILITY = "resources-v1"
 PURGE_CAPABILITY = "purge-v1"
 UNBIND_CAPABILITY = "foreign-unbind-v1"
 ALERT_CAPABILITY = "foreign-alerts-v1"
+ADDRESS_MODE_CAPABILITY = "address-modes-v1"  # one link or a shared EXIT
 ALERT_CONFIG = "/etc/amnezia-control/alerts.json"
 ALERT_SILENCE = 60      # seconds without any link probe before the foreign node alerts
 ALERT_STARTUP_GRACE = 120
@@ -112,6 +113,60 @@ def derive_container_public_key(runner, container, private):
 
 
 LINK_ROLES = ("link_a", "link_b")
+# Address modes (see app/inventory.py). "three" is the original layout and is
+# never written explicitly, so its payloads and state files stay unchanged.
+ADDRESS_MODES = ("three", "two", "one")
+
+
+def mode_links(mode):
+    if mode not in ADDRESS_MODES:
+        raise NodeError("invalid_address_mode")
+    return LINK_ROLES if mode == "three" else ("link_a",)
+
+
+def mode_roles(mode):
+    return ("exit",) + mode_links(mode)
+
+
+def declared_mode(value, error):
+    """An explicit mode field: absent means three; "three" itself is never sent."""
+    if value is None:
+        return "three"
+    if value not in ("two", "one"):
+        raise NodeError(error)
+    return value
+
+
+def validate_endpoints(endpoints, mode, error):
+    """EXIT and LINK addresses for a declared mode.
+
+    three/two: every role has its own address. one: LINK-A is the EXIT
+    address. Any other reuse of an address is refused.
+    """
+    roles = mode_roles(mode)
+    if not isinstance(endpoints, dict) or set(endpoints) != set(roles):
+        raise NodeError(error)
+    for value in endpoints.values():
+        try:
+            ip = ipaddress.IPv4Address(value)
+        except (ValueError, TypeError):
+            raise NodeError(error) from None
+        if not ip.is_global or ip.is_multicast or str(ip) != value:
+            raise NodeError(error)
+    if mode == "one":
+        if endpoints["exit"] != endpoints["link_a"]:
+            raise NodeError(error)
+    elif len(set(endpoints.values())) != len(roles):
+        raise NodeError(error)
+    return {role: endpoints[role] for role in roles}
+
+
+def policy_mode(policy):
+    return declared_mode(policy.get("address_mode"), "invalid_egress_policy")
+
+
+def policy_endpoints(policy):
+    return {role: policy[role] for role in mode_roles(policy_mode(policy))}
 LINK_CHECK_INTERVAL = 10
 LINK_EVENT_KINDS = ("link_unavailable", "link_recovered", "link_switched", "link_switch_failed",
                     "all_links_unavailable", "link_path_recovered")
@@ -123,14 +178,16 @@ class LinkHealth:
 
     The active path switches after `failure_threshold` consecutive failures only
     when the reserve passed its recent checks; there is no automatic fail-back.
+    With a single link there is no reserve: failures are reported, never switched.
     """
 
-    def __init__(self, active, state=None):
+    def __init__(self, active, state=None, roles=LINK_ROLES):
         state = state or {}
+        self.roles = tuple(roles)
         self.active = active
-        self.failures = {role: int(state.get("failures", {}).get(role, 0)) for role in LINK_ROLES}
-        self.successes = {role: int(state.get("successes", {}).get(role, 0)) for role in LINK_ROLES}
-        self.down = {role: bool(state.get("down", {}).get(role, False)) for role in LINK_ROLES}
+        self.failures = {role: int(state.get("failures", {}).get(role, 0)) for role in self.roles}
+        self.successes = {role: int(state.get("successes", {}).get(role, 0)) for role in self.roles}
+        self.down = {role: bool(state.get("down", {}).get(role, False)) for role in self.roles}
         self.last_switch = state.get("last_switch")
         self.unavailable = bool(state.get("unavailable", False))
 
@@ -139,10 +196,10 @@ class LinkHealth:
                 "last_switch": self.last_switch, "unavailable": self.unavailable}
 
     def observe(self, results, now, *, failure_threshold=3, recovery_threshold=2, cooldown=60):
-        if self.active not in LINK_ROLES or set(results) != set(LINK_ROLES):
-            raise ValueError("both declared paths are required")
+        if self.active not in self.roles or set(results) != set(self.roles):
+            raise ValueError("every declared path is required")
         events = []
-        for role in LINK_ROLES:
+        for role in self.roles:
             if results[role] is True:
                 self.failures[role] = 0
                 self.successes[role] = min(recovery_threshold, self.successes[role] + 1)
@@ -155,17 +212,20 @@ class LinkHealth:
                 if not self.down[role] and self.failures[role] >= failure_threshold:
                     self.down[role] = True
                     events.append({"kind": "link_unavailable", "role": role})
-        reserve = next(role for role in LINK_ROLES if role != self.active)
+        reserve = next((role for role in self.roles if role != self.active), None)
         cooled = self.last_switch is None or now - self.last_switch >= cooldown
-        if (self.failures[self.active] >= failure_threshold and results[reserve] is True
+        if (reserve is not None and self.failures[self.active] >= failure_threshold and results[reserve] is True
                 and self.successes[reserve] >= recovery_threshold and cooled):
             previous = self.active
             self.active, self.last_switch = reserve, now
             events.append({"kind": "link_switched", "previous": previous, "active": reserve})
-        unavailable = all(self.down[role] for role in LINK_ROLES)
+        unavailable = all(self.down[role] for role in self.roles)
         if unavailable != self.unavailable:
             self.unavailable = unavailable
-            events.append({"kind": "all_links_unavailable" if unavailable else "link_path_recovered", "active": self.active})
+            event = {"kind": "all_links_unavailable" if unavailable else "link_path_recovered", "active": self.active}
+            if len(self.roles) == 1:
+                event["links"] = 1  # Lets the bot say "the only link" instead of "both".
+            events.append(event)
         return events
 
 
@@ -235,17 +295,18 @@ def validate_vless_payload(payload, local):
     fields = {"role", "endpoints", "port", "uuid", "server_name", "ca_certificate"}
     if not local:
         fields |= {"certificate", "key"}
+    if isinstance(payload, dict) and "address_mode" in payload:
+        fields |= {"address_mode"}
     if not isinstance(payload, dict) or set(payload) != fields:
         raise NodeError("invalid_vless_config")
     vless_interface(payload["role"])
-    if (type(payload["port"]) is not int or not 1 <= payload["port"] <= 65535
-            or not isinstance(payload["endpoints"], dict) or set(payload["endpoints"]) != {"exit", "link_a", "link_b"}):
+    mode = declared_mode(payload.get("address_mode"), "invalid_vless_config")
+    if payload["role"] not in mode_links(mode):
         raise NodeError("invalid_vless_config")
-    for address in payload["endpoints"].values():
-        ip = ipaddress.IPv4Address(address)
-        if not ip.is_global or ip.is_multicast or str(ip) != address:
-            raise NodeError("invalid_vless_endpoint")
-    if len(set(payload["endpoints"].values())) != 3 or str(uuid.UUID(payload["uuid"])) != payload["uuid"]:
+    if type(payload["port"]) is not int or not 1 <= payload["port"] <= 65535:
+        raise NodeError("invalid_vless_config")
+    validate_endpoints(payload["endpoints"], mode, "invalid_vless_endpoint")
+    if str(uuid.UUID(payload["uuid"])) != payload["uuid"]:
         raise NodeError("invalid_vless_config")
     if not re.fullmatch(r"node-[a-f0-9-]{36}\.amnezia\.internal", payload["server_name"]):
         raise NodeError("invalid_vless_config")
@@ -344,7 +405,7 @@ def alert_text(kind, name, quiet, now):
     stamp = time.strftime("%d.%m %H:%M:%S UTC", time.gmtime(now))
     if kind == "down":
         return (f"⚠️ {name}: от российского сервера нет проверок ни по одному каналу уже {int(quiet)} с. "
-                "Либо оба канала до зарубежного сервера не работают, либо недоступен сам российский сервер. "
+                "Либо каналы до зарубежного сервера не работают, либо недоступен сам российский сервер. "
                 f"VPN к зарубежным сайтам сейчас не работает. Время: {stamp}. "
                 "Сообщение отправлено напрямую с зарубежного сервера.")
     return f"✅ {name}: проверки от российского сервера снова приходят. Время: {stamp}."
@@ -646,7 +707,7 @@ class Node:
                     raise NodeError("invalid_request")
                 return {"version": VERSION, "node_id": node_id, "fence": owner[1],
                         "capabilities": [REPORT_SOURCE_CAPABILITY, LINK_SETUP_CAPABILITY, BOT_EGRESS_CAPABILITY, USER_POLICY_CAPABILITY, VLESS_LINK_CAPABILITY, RESOURCE_CAPABILITY, PURGE_CAPABILITY,
-                                         UNBIND_CAPABILITY, ALERT_CAPABILITY]}
+                                         UNBIND_CAPABILITY, ALERT_CAPABILITY, ADDRESS_MODE_CAPABILITY]}
             if request["operation"] == "release":
                 return self.release(db, node_id, request)
             if request["operation"] == "purge_preview":
@@ -654,9 +715,9 @@ class Node:
                     raise NodeError("invalid_request")
                 return self.purge_plan(node_id)
             if request["operation"] == "unbind_preview":
-                if set(request["payload"]) != {"endpoints"}:
+                if set(request["payload"]) - {"address_mode"} != {"endpoints"}:
                     raise NodeError("invalid_unbind")
-                return self.unbind_plan(node_id, request["payload"]["endpoints"])
+                return self.unbind_plan(node_id, request["payload"]["endpoints"], request["payload"].get("address_mode"))
             if request['operation'] == 'resources':
                 if request['payload']:
                     raise NodeError('invalid_request')
@@ -898,7 +959,7 @@ class Node:
 
         Send-only Bot API access: the service never polls. The message goes out
         when no link probe from the controller host arrived for ALERT_SILENCE
-        seconds, i.e. both links are down or the controller host is down.
+        seconds, i.e. every link is down or the controller host is down.
         """
         if node_id == "local" or set(payload) != {"token", "chat_ids", "name"}:
             raise NodeError("invalid_alerts")
@@ -972,6 +1033,7 @@ class Node:
             raise NodeError("independent_service_keys_required")
         if old:
             if (old["endpoints"]["exit"] != payload["endpoints"]["exit"]
+                    or old.get("address_mode", "three") != payload.get("address_mode", "three")
                     or old["uuid_hash"] != digest(payload["uuid"].encode())
                     or old["authority"] != digest(payload["ca_certificate"].encode())):
                 raise NodeError("protected_service_identity")
@@ -998,6 +1060,8 @@ class Node:
         metadata = {"node_id": node_id, "role": role, "endpoints": payload["endpoints"], "port": payload["port"],
                     "server_name": payload["server_name"], "digest": checksum,
                     "uuid_hash": digest(payload["uuid"].encode()), "authority": digest(files["ca.crt"])}
+        if "address_mode" in payload:
+            metadata["address_mode"] = payload["address_mode"]
         if container and old["digest"] == checksum and container.get("State", {}).get("Running"):
             write_private(metadata_path, canonical(metadata))
             return {"role": role, "transport": "vless", "state": "configured_unverified"}
@@ -1098,21 +1162,32 @@ class Node:
         if old_egress and json.loads(old_egress)["policy"]["exit"] != payload["expected_exit"]:
             raise NodeError("protected_exit_conflict")
         if payload["enabled"]:
-            entries = [json.loads(self.path(STATE + "/vless/" + role + ".json").read_text()) for role in ("link_a", "link_b")]
-            endpoints = entries[0]["endpoints"]
-            if entries[1]["endpoints"] != endpoints or endpoints["exit"] != payload["expected_exit"]:
+            first = json.loads(self.path(STATE + "/vless/link_a.json").read_text())
+            mode = declared_mode(first.get("address_mode"), "endpoint_identity_mismatch")
+            entries = [first] + [json.loads(self.path(STATE + "/vless/" + role + ".json").read_text())
+                                 for role in mode_links(mode)[1:]]
+            endpoints = validate_endpoints(first["endpoints"], mode, "endpoint_identity_mismatch")
+            if (any(entry["endpoints"] != endpoints or entry.get("address_mode", "three") != mode for entry in entries)
+                    or endpoints["exit"] != payload["expected_exit"]):
                 raise NodeError("endpoint_identity_mismatch")
+            if payload["active"] not in mode_links(mode):
+                raise NodeError("invalid_vless_activation")
             if not self.probe_vless_link(payload["active"])["healthy"]:
                 raise NodeError("vless_path_unavailable")
         else:
             if not old_egress:
                 raise NodeError("legacy_gateway_missing")
+            mode = policy_mode(json.loads(old_egress)["policy"])
+            if mode != "three":
+                raise NodeError("legacy_gateway_missing")  # AWG links always had three addresses.
             if not self.probe_awg_link("local", {"role": payload["active"]})["healthy"]:
                 raise NodeError("legacy_path_unavailable")
             endpoints = {key: json.loads(old_egress)["policy"][key] for key in ("exit", "link_a", "link_b")}
         try:
             write_private(path, canonical({"enabled": payload["enabled"]}))
             policy = dict(endpoints, active=payload["active"])
+            if mode != "three":
+                policy["address_mode"] = mode
             self.configure_bot_egress("local", policy)
             if self.path(STATE + "/user-policy.json").exists():
                 self.restore_user_policy()
@@ -1216,22 +1291,22 @@ class Node:
         return True
 
     def _egress_context(self, node_id, payload, *, validate_public=True):
-        if set(payload) != {"exit", "link_a", "link_b", "active"} or payload["active"] not in ("link_a", "link_b"):
+        if not isinstance(payload, dict):
             raise NodeError("invalid_egress_policy")
-        for role in ("exit", "link_a", "link_b"):
-            if not isinstance(payload[role], str):
-                raise NodeError("invalid_egress_policy")
-            address = ipaddress.IPv4Address(payload[role])
-            if not address.is_global or address.is_multicast:
-                raise NodeError("invalid_egress_policy")
-        if len({payload[role] for role in ("exit", "link_a", "link_b")}) != 3:
+        addresses = policy_mode(payload)
+        roles = mode_roles(addresses)
+        if (set(payload) != set(roles) | {"active"} | ({"address_mode"} if "address_mode" in payload else set())
+                or payload["active"] not in mode_links(addresses)):
             raise NodeError("invalid_egress_policy")
+        endpoints = validate_endpoints({role: payload[role] for role in roles}, addresses, "invalid_egress_policy")
         mode = "local" if node_id == "local" else "foreign"
+        if addresses != "three" and (mode != "local" or not self._vless_enabled()):
+            raise NodeError("single_link_requires_vless")  # AWG links always had three addresses.
         links = {}
-        for role in ("link_a", "link_b"):
+        for role in mode_links(addresses):
             if mode == "local" and self._vless_enabled():
                 metadata = json.loads(self.path(STATE + "/vless/" + role + ".json").read_text())
-                if metadata["endpoints"] != {key: payload[key] for key in ("exit", "link_a", "link_b")}:
+                if metadata["endpoints"] != endpoints or metadata.get("address_mode", "three") != addresses:
                     raise NodeError("endpoint_identity_mismatch")
                 links[role] = {"name": vless_interface(role), "local": str(ipaddress.IPv4Interface(vless_address(role)).ip)}
                 continue
@@ -1442,13 +1517,14 @@ class Node:
             os.close(fd)
 
     def probe_links(self):
-        """Both service links checked in parallel; None when monitoring does not apply."""
+        """Every service link checked in parallel; None when monitoring does not apply."""
         egress = self.path(STATE + "/bot-egress.json")
         if not egress.exists() or not self._vless_enabled():
             return None
+        roles = mode_links(policy_mode(json.loads(egress.read_text())["policy"]))
         import concurrent.futures
         with concurrent.futures.ThreadPoolExecutor(2) as pool:
-            checks = {role: pool.submit(self.probe_vless_link, role) for role in LINK_ROLES}
+            checks = {role: pool.submit(self.probe_vless_link, role) for role in roles}
             results = {}
             for role, check in checks.items():
                 try:
@@ -1472,7 +1548,7 @@ class Node:
         state_path = self.path(STATE + "/link-monitor.json")
         saved = json.loads(state_path.read_text()) if state_path.exists() else {}
         previous = configuration["policy"]["active"]
-        health = LinkHealth(previous, saved)
+        health = LinkHealth(previous, saved, mode_links(policy_mode(configuration["policy"])))
         events = health.observe(results, now)
         if health.active != previous:
             try:
@@ -1523,8 +1599,9 @@ class Node:
         if (configuration["node_id"] == "local") != (mode == "local"):
             raise NodeError("node_identity_mismatch")
         if activate and mode == "local":
+            links = mode_links(policy_mode(configuration["policy"]))
             for _ in range(30):
-                interfaces = ("ac-vless-a", "ac-vless-b") if self._vless_enabled() else ("ac-link-a", "ac-link-b")
+                interfaces = [(vless_interface(role) if self._vless_enabled() else "ac-link-" + role[-1]) for role in links]
                 if all(self.runner.run(["ip", "link", "show", "dev", name], optional=True) is not None for name in interfaces):
                     break
                 time.sleep(1)
@@ -1596,9 +1673,8 @@ class Node:
  chain postguard { type filter hook postrouting priority 0; policy accept; jump guard; }
  chain forward { type filter hook forward priority -10; policy accept; jump guard; }
  chain postrouting { type nat hook postrouting priority 90; policy accept;
-  meta mark 44051 oifname "ac-link-a" snat ip to ''' + links["link_a"]["local"] + '''
-  meta mark 44051 oifname "ac-link-b" snat ip to ''' + links["link_b"]["local"] + '''
- }
+''' + "".join('  meta mark 44051 oifname "ac-link-' + role[-1] + '" snat ip to ' + links[role]["local"] + "\n"
+                for role in LINK_ROLES if role in links) + ''' }
 }
 '''
 
@@ -1706,8 +1782,12 @@ class Node:
 
     def configure_agent(self, node_id, payload):
         fields = {"url", "private_key", "certificate", "ca_certificate", "key_password", "protected_exit"}
+        if isinstance(payload, dict) and "address_mode" in payload:
+            fields |= {"address_mode"}
         if set(payload) != fields or not all(isinstance(v, str) and 0 < len(v) < 32768 for v in payload.values()):
             raise NodeError("invalid_agent_config")
+        # With one shared address the EXIT is also the only link: reports leave from it.
+        shared = declared_mode(payload.get("address_mode"), "invalid_agent_config") == "one"
         try:
             exit_address = ipaddress.IPv4Address(payload["protected_exit"])
             if not exit_address.is_global or exit_address.is_multicast:
@@ -1749,8 +1829,9 @@ class Node:
         os.chown(directory, account.pw_uid, account.pw_gid, follow_symlinks=False)
         files = {"agent.key": payload["private_key"], "agent.crt": payload["certificate"],
                  "ca.crt": payload["ca_certificate"],
-                 "config.json": json.dumps({"node_id": node_id, "url": payload["url"], "version": VERSION,
-                                            "protected_exit": payload["protected_exit"]})}
+                 "config.json": json.dumps(dict({"node_id": node_id, "url": payload["url"], "version": VERSION,
+                                                 "protected_exit": payload["protected_exit"]},
+                                                **({"shared_exit": True} if shared else {})))}
         for name, value in files.items():
             write_private(directory / name, value.encode())
             os.chown(directory / name, account.pw_uid, account.pw_gid, follow_symlinks=False)
@@ -2093,37 +2174,30 @@ class Node:
     # moves the protected bot egress binding to the new endpoints. VPN
     # protocol containers, routing rules, guards and user policy stay.
     @staticmethod
-    def _unbind_endpoints(endpoints):
-        if not isinstance(endpoints, dict) or set(endpoints) != {"exit", "link_a", "link_b"}:
-            raise NodeError("invalid_unbind")
-        try:
-            values = {role: ipaddress.IPv4Address(endpoints[role]) for role in ("exit", "link_a", "link_b")}
-        except (ValueError, TypeError):
-            raise NodeError("invalid_unbind") from None
-        if (any(not value.is_global or value.is_multicast for value in values.values())
-                or len(set(values.values())) != 3 or any(str(values[role]) != endpoints[role] for role in values)):
-            raise NodeError("invalid_unbind")
-        return {role: str(value) for role, value in values.items()}
+    def _unbind_endpoints(endpoints, address_mode=None):
+        mode = declared_mode(address_mode, "invalid_unbind")
+        return validate_endpoints(endpoints, mode, "invalid_unbind"), mode
 
-    def unbind_plan(self, node_id, endpoints):
+    def unbind_plan(self, node_id, endpoints, address_mode=None):
         if node_id != "local":
             raise NodeError("invalid_unbind")
-        endpoints = self._unbind_endpoints(endpoints)
+        endpoints, mode = self._unbind_endpoints(endpoints, address_mode)
         items, skipped = [], []
         stale_vless = False
         for name, role in PURGE_LINK_CONTAINERS:
             if name.startswith("ac-vless-"):
                 metadata = self.path(STATE + "/vless/" + role + ".json")
-                bound = json.loads(metadata.read_text()).get("endpoints") if metadata.is_file() else None
+                entry = json.loads(metadata.read_text()) if metadata.is_file() else {}
+                bound = (entry.get("endpoints"), entry.get("address_mode", "three")) if entry else None
                 files = [STATE + "/vless/" + role + ".json", STATE + "/vless/" + role]
             else:
                 config = self.path(STATE + "/links/" + name + ".conf")
                 bound = None
-                if config.is_file() and any(line.startswith("Endpoint = " + endpoints[role] + ":")
-                                            for line in config.read_text().splitlines()):
-                    bound = endpoints
+                if (role in endpoints and mode == "three" and config.is_file()
+                        and any(line.startswith("Endpoint = " + endpoints[role] + ":") for line in config.read_text().splitlines())):
+                    bound = (endpoints, mode)
                 files = [STATE + "/links/" + name + ".conf"]
-            if bound == endpoints:
+            if bound == (endpoints, mode) and role in mode_links(mode):
                 continue  # Already bound to the replacement node.
             owned = self._purge_container_owned("local", name, ("role", role))
             if owned is not None:
@@ -2141,18 +2215,25 @@ class Node:
             configuration = json.loads(egress.read_text())
             if configuration.get("node_id") != "local":
                 raise NodeError("node_identity_mismatch")
-            previous = {role: configuration["policy"][role] for role in ("exit", "link_a", "link_b")}
-            if previous != endpoints:
+            previous = policy_endpoints(configuration["policy"])
+            if previous != endpoints or policy_mode(configuration["policy"]) != mode:
                 items.append({"kind": "egress_binding", "name": previous["exit"] + " -> " + endpoints["exit"]})
-        token = digest(canonical({"node_id": node_id, "operation": "unbind", "endpoints": endpoints,
-                                  "previous": previous, "items": items}))[:16]
-        return {"version": VERSION, "node_id": node_id, "endpoints": endpoints, "previous": previous,
-                "items": items, "skipped": skipped, "token": token}
+        token = {"node_id": node_id, "operation": "unbind", "endpoints": endpoints, "previous": previous, "items": items}
+        if mode != "three":
+            token["address_mode"] = mode
+        token = digest(canonical(token))[:16]
+        result = {"version": VERSION, "node_id": node_id, "endpoints": endpoints, "previous": previous,
+                  "items": items, "skipped": skipped, "token": token}
+        if mode != "three":
+            result["address_mode"] = mode
+        return result
 
     def unbind_foreign(self, node_id, payload):
-        if set(payload) != {"token", "endpoints"} or not isinstance(payload["token"], str):
+        if (not isinstance(payload, dict) or set(payload) - {"address_mode"} != {"token", "endpoints"}
+                or not isinstance(payload["token"], str)):
             raise NodeError("invalid_unbind")
-        plan = self.unbind_plan(node_id, payload["endpoints"])
+        plan = self.unbind_plan(node_id, payload["endpoints"], payload.get("address_mode"))
+        mode = plan.get("address_mode", "three")
         if plan["token"] != payload["token"]:
             raise NodeError("unbind_preview_changed")
         if plan["skipped"]:
@@ -2193,8 +2274,12 @@ class Node:
                 # the bot's marked traffic is dropped until the new links run.
                 path = self.path(STATE + "/bot-egress.json")
                 active = json.loads(path.read_text())["policy"].get("active", "link_a")
-                write_private(path, canonical({"version": 1, "node_id": "local",
-                                               "policy": dict(plan["endpoints"], active=active)}))
+                if active not in mode_links(mode):
+                    active = "link_a"  # The replacement node has no LINK-B.
+                policy = dict(plan["endpoints"], active=active)
+                if mode != "three":
+                    policy["address_mode"] = mode
+                write_private(path, canonical({"version": 1, "node_id": "local", "policy": policy}))
                 results.append(dict(binding[0], result="rebound"))
         return {"version": VERSION, "node_id": node_id, "token": plan["token"], "results": results, "complete": complete}
 
@@ -2282,6 +2367,8 @@ def agent_report(directory=Path("/var/lib/amnezia-control/agent"), *, password_f
     else:
         sources = sorted({str(ipaddress.IPv4Address(value)) for value in addresses
                           if str(ipaddress.IPv4Address(value)) != protected_exit})
+        if not sources and config.get("shared_exit") is True and protected_exit in addresses:
+            sources = [protected_exit]
         if not sources:
             raise NodeError("no_reporting_link_address")
         preferred_path = directory / "source-address"
