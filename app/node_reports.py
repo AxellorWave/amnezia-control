@@ -236,7 +236,9 @@ async def deliver_notifications(conn, bot, admin_ids, *, send=None):
               "all_links_unavailable": "Каналы до зарубежного сервера недоступны",
               "link_path_recovered": "Связь с зарубежным сервером восстановлена",
               "udp_fallback": "UDP переведён внутрь VLESS",
-              "udp_restored": "UDP снова идёт через Hysteria2"}
+              "udp_restored": "UDP снова идёт через Hysteria2",
+              "link_cert_renewed": "Сертификат каналов до зарубежного сервера продлён",
+              "link_ca_expiring": "Служебный CA каналов скоро истечёт"}
     events = conn.execute("SELECT * FROM node_report_events WHERE delivered=0 ORDER BY created_at LIMIT 50").fetchall()
     for event in events:
         for admin_id in admin_ids:
@@ -252,6 +254,12 @@ async def deliver_notifications(conn, bot, admin_ids, *, send=None):
                 data = json.loads(details)
                 details = (link_event_text(event['kind'], data) + " Замечено: "
                            + time.strftime("%d.%m %H:%M:%S UTC", time.gmtime(event['created_at'])) + ".")
+            elif event['kind'] in ('link_cert_renewed', 'link_ca_expiring'):
+                until = time.strftime("%d.%m.%Y", time.gmtime(json.loads(details)['expires_at']))
+                details = (f"Новый сертификат действует до {until}; каналы перезапускались на несколько секунд."
+                           if event['kind'] == 'link_cert_renewed' else
+                           f"CA каналов действует до {until}; после этого сертификат продлить нельзя. "
+                           "Перед сроком замени зарубежный сервер через deploy.sh: каналы получат новый CA.")
             elif event['kind'] == 'controller_address_changed':
                 data = json.loads(details)
                 details = (f"{data['old']} → {data['new']}. Управление переключено само. "
