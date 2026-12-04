@@ -105,6 +105,7 @@ def main():
     update.add_argument('--approve-plan', action='store_true')
     alerts = commands.add_parser('foreign-alerts', help='let the foreign node message administrators when both links are down')
     alerts.add_argument('node_id', nargs='?', default=None)
+    commands.add_parser('host-tuning', help='turn on BBR and larger socket buffers on this host and the foreign node')
     for name, text in (("purge-foreign", "remove everything installed on the foreign node, after a preview"),
                        ("purge-local", "remove the host-level parts installed on this controller host, after a preview")):
         purge = commands.add_parser(name, help=text)
@@ -212,6 +213,16 @@ def main():
                 from .server_purge import configure_alerts, foreign_node
                 result = configure_alerts(store, configured_vault(), foreign_node(store.conn, args.node_id), BOT_TOKEN, ADMIN_IDS)
                 print(json.dumps(result, ensure_ascii=False))
+            elif args.command == 'host-tuning':
+                from .server_purge import PurgeError, foreign_node, tune_host
+                vault, results = configured_vault(), {}
+                for side in ("local", "foreign"):
+                    try:
+                        logical = "local" if side == "local" else foreign_node(store.conn)
+                        results[side] = tune_host(store, vault, logical)
+                    except Exception as error:  # One side failing must not hide the other.
+                        results[side] = {"error": str(error) if isinstance(error, PurgeError) else type(error).__name__}
+                print(json.dumps(results, ensure_ascii=False))
             elif args.command in ("purge-foreign", "purge-local"):
                 from .server_purge import foreign_node, preview, purge
                 logical = "local" if args.command == "purge-local" else foreign_node(store.conn, args.node_id)

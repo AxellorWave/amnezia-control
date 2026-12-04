@@ -302,3 +302,50 @@ def test_local_bootstrap_restarts_existing_watchdog_on_new_code(node):
     executor.execute(request_two)
     assert ['systemctl', 'restart', 'amnezia-control-routing-watchdog.service'] in runner.calls
     assert digest(executor.source) in unit.read_text()
+
+
+def _proc(executor, values):
+    for key, value in values.items():
+        target = executor.prefix / ("proc/sys/" + key.replace(".", "/"))
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(value + "\n")
+
+
+def test_host_tuning_raises_limits_and_never_lowers_them(node):
+    from app.remote_node import TUNING_CAPABILITY, TUNING_DROPIN, TUNING_HEADER
+    executor, runner = node
+    _proc(executor, {"net.core.default_qdisc": "fq_codel", "net.ipv4.tcp_congestion_control": "cubic",
+                     "net.ipv4.tcp_available_congestion_control": "reno cubic bbr",
+                     "net.core.rmem_max": "33554432", "net.core.wmem_max": "212992",
+                     "net.ipv4.tcp_rmem": "4096\t131072\t6291456", "net.ipv4.tcp_wmem": "4096 16384 4194304",
+                     "net.ipv4.tcp_mtu_probing": "0", "net.ipv4.tcp_slow_start_after_idle": "1"})
+    node_id, _ = bootstrap(executor)
+    assert TUNING_CAPABILITY in executor.execute(request(node_id, "status", {}, fence=2))["capabilities"]
+    runner.calls.clear()
+    result = executor.execute(request(node_id, "tune_host", {}, fence=3))
+    assert result["applied"] == {"net.core.default_qdisc": "fq", "net.ipv4.tcp_congestion_control": "bbr",
+                                 "net.core.rmem_max": "33554432", "net.core.wmem_max": "16777216",
+                                 "net.ipv4.tcp_rmem": "4096 131072 16777216", "net.ipv4.tcp_wmem": "4096 16384 16777216",
+                                 "net.ipv4.tcp_mtu_probing": "1", "net.ipv4.tcp_slow_start_after_idle": "0"}
+    assert result["skipped"] == []
+    assert ["sysctl", "-q", "-w", "net.ipv4.tcp_congestion_control=bbr"] in runner.calls
+    assert not any(call[-1].startswith("net.core.rmem_max") for call in runner.calls)  # already higher
+    text = executor.path(TUNING_DROPIN).read_text()
+    assert text.startswith(TUNING_HEADER) and "net.core.rmem_max = 33554432\n" in text
+    with pytest.raises(NodeError, match="invalid_tuning"):
+        executor.tune_host(node_id, {"extra": 1})
+
+
+def test_host_tuning_skips_missing_bbr_and_keeps_foreign_sysctl_file(node):
+    from app.remote_node import TUNING_DROPIN
+    executor, runner = node
+    _proc(executor, {"net.ipv4.tcp_congestion_control": "cubic",
+                     "net.ipv4.tcp_available_congestion_control": "reno cubic"})
+    result = executor.tune_host("local", {})
+    assert "net.ipv4.tcp_congestion_control" in result["skipped"]
+    assert "net.core.rmem_max" in result["skipped"]  # absent from this kernel's /proc
+    assert "tcp_congestion_control" not in executor.path(TUNING_DROPIN).read_text()
+    executor.path(TUNING_DROPIN).write_text("net.core.rmem_max = 1\n")
+    with pytest.raises(NodeError, match="foreign_sysctl_configuration"):
+        executor.tune_host("local", {})
+    assert executor.path(TUNING_DROPIN).read_text() == "net.core.rmem_max = 1\n"

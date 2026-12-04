@@ -352,6 +352,7 @@ start_bot() {
   printf '%s--- последние строки лога ---%s\n' "$C_C" "$C_0"
   docker logs --tail 20 "$BOT_CONTAINER" 2>&1 || true
   sync_foreign_alerts
+  sync_host_tuning
 }
 
 # Зарубежный сервер сам пишет админам, если оба канала легли (только отправка, без polling).
@@ -366,6 +367,30 @@ sync_foreign_alerts() {
   elif [[ "$out" != *no_managed_foreign_node* ]]; then
     warn "Уведомления с зарубежного сервера не настроены: $(printf '%s' "$out" | tail -1)"
   fi
+  return 0
+}
+
+# BBR, fq и большие буферы сокетов на обоих серверах: быстрее TCP через границу.
+sync_host_tuning() {
+  [[ -n "$(env_get "$INSTALL_DIR/.env" SERVER_VAULT_HOST_DIR)" ]] || return 0
+  local out side state name
+  out="$(manage_cli host-tuning 2>&1)" || { warn "Настройка сети не выполнена: $(printf '%s' "$out" | tail -1)"; return 0; }
+  for side in local foreign; do
+    state="$(printf '%s\n' "$out" | python3 -c 'import json,sys
+side = sys.argv[1]
+for line in reversed(sys.stdin.read().splitlines()):
+    try: data = json.loads(line)[side]
+    except (ValueError, KeyError, TypeError): continue
+    print(data.get("congestion") or "error:" + str(data.get("error"))); break' "$side" 2>/dev/null || true)"
+    [[ "$side" == local ]] && name="этом сервере" || name="зарубежном сервере"
+    case "$state" in
+      bbr) ok "Сеть на $name настроена (BBR)" ;;
+      error:no_managed_foreign_node|"") ;;
+      error:node_update_required) info "Чтобы настроить сеть на $name, обнови исполнитель: sudo bash $INSTALL_DIR/deploy.sh --update-executor" ;;
+      error:*) warn "Сеть на $name не настроена: ${state#error:}" ;;
+      *) info "Сеть на $name настроена, но ядро без BBR (сейчас $state)" ;;
+    esac
+  done
   return 0
 }
 
@@ -638,6 +663,7 @@ run_cli activate --environment /bootstrap-install/.env --confirmed
 "${compose[@]}" up -d --no-build bot worker node-controller
 ok "Бот включён. Отправь /start и открой админку."
 sync_foreign_alerts
+sync_host_tuning
 info "Код: $INSTALL_DIR; данные: $INSTALL_DIR/data; служебные секреты: $private_root."
 trap - EXIT
 }
@@ -1111,6 +1137,7 @@ replace_foreign() {
     return 1
   fi
   sync_foreign_alerts
+  sync_host_tuning
   old="$(replace_cli --status 2>/dev/null | json_field old_node || true)"
   [[ -n "$old" && "$old" != None ]] || return 0
   if yes_no "Удалить компоненты проекта со старого зарубежного сервера? Другие проекты там не трогаются" n; then
@@ -1250,6 +1277,7 @@ main() {
       step "Обновление исполнителя на этом сервере"
       update_executor local
       if yes_no "Обновить исполнитель и на зарубежном сервере?" n; then update_executor foreign; sync_foreign_alerts; fi
+      sync_host_tuning
       return ;;
     "") ;;
     *) usage; die "Неизвестный параметр: $1" ;;
