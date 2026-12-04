@@ -198,7 +198,9 @@ def link_event_text(kind, details):
     if kind == "link_switch_failed":
         return f"Переключиться не удалось, остаётся {active}. Проверь каналы в админке."
     if kind == "all_links_unavailable":
-        return ("Оба канала до зарубежного сервера не работают. Зарубежные сайты заблокированы, "
+        links = ("Единственный канал до зарубежного сервера не работает" if details.get("links") == 1
+                 else "Оба канала до зарубежного сервера не работают")
+        return (links + ". Зарубежные сайты заблокированы, "
                 "российские открываются напрямую. Проверь зарубежный сервер у хостера.")
     return f"Связь с зарубежным сервером восстановлена, активен {active}."
 
@@ -226,7 +228,7 @@ async def deliver_notifications(conn, bot, admin_ids, *, send=None):
               "link_recovered": "Канал до зарубежного сервера восстановился",
               "link_switched": "Трафик переключён на резервный канал",
               "link_switch_failed": "Не удалось переключиться на резервный канал",
-              "all_links_unavailable": "Оба канала до зарубежного сервера недоступны",
+              "all_links_unavailable": "Каналы до зарубежного сервера недоступны",
               "link_path_recovered": "Связь с зарубежным сервером восстановлена"}
     events = conn.execute("SELECT * FROM node_report_events WHERE delivered=0 ORDER BY created_at LIMIT 50").fetchall()
     for event in events:

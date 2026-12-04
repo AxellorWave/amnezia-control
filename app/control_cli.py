@@ -52,9 +52,13 @@ def status(now=None):
             from .inventory import not_retired
             for node_id, name in conn.execute("SELECT id,name FROM nodes WHERE kind='foreign' AND "
                                               + not_retired(conn, "id") + " ORDER BY name"):
-                endpoints = dict(conn.execute("SELECT role,address FROM node_endpoints WHERE node_id=?", (node_id,)).fetchall())
+                from .inventory import address_mode, node_roles
+                endpoints = node_roles(conn, node_id)
                 parts = [f"{roles[r]} {endpoints[r]}" for r in roles if r in endpoints]
-                lines.append(f"Зарубежный сервер «{name}»: " + (", ".join(parts) if parts else "адреса не назначены"))
+                mode = {"two": " (два адреса, без резервного канала)",
+                        "one": " (один адрес: EXIT и LINK-A совпадают, без резервного канала)"}.get(
+                    address_mode(conn, node_id), "") if parts else ""
+                lines.append(f"Зарубежный сервер «{name}»: " + (", ".join(parts) + mode if parts else "адреса не назначены"))
                 if _table(conn, "node_reports"):
                     seen = conn.execute("SELECT seen_at FROM node_reports WHERE node_id=?", (node_id,)).fetchone()
                     if seen:
