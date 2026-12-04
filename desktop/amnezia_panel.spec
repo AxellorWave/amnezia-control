@@ -2,7 +2,7 @@
 #   pyinstaller --noconfirm --clean desktop/amnezia_panel.spec
 import os
 
-from PyInstaller.utils.hooks import copy_metadata
+from PyInstaller.utils.hooks import collect_submodules, copy_metadata
 
 HERE = os.path.dirname(os.path.abspath(SPEC))  # noqa: F821 (defined by PyInstaller)
 
@@ -10,7 +10,9 @@ analysis = Analysis(  # noqa: F821
     [os.path.join(HERE, "run_panel.py")],
     pathex=[HERE],
     datas=copy_metadata("keyring"),
-    hiddenimports=["keyring.backends.Windows", "win32ctypes.core"],
+    # paramiko imports its key crypto lazily: Ed25519 needs PyNaCl, OpenSSH key files bcrypt.
+    hiddenimports=["keyring.backends.Windows", "win32ctypes.core", "_cffi_backend", "bcrypt",
+                   *collect_submodules("nacl"), *collect_submodules("paramiko")],
     excludes=["tkinter", "PySide6.QtWebEngineCore", "PySide6.QtWebEngineWidgets", "PySide6.Qt3DCore",
               "PySide6.QtMultimedia", "PySide6.QtQuick", "PySide6.QtQml", "PySide6.QtPdf"],
     noarchive=False,
