@@ -64,7 +64,8 @@ def main():
         from .config import HY2_AUTH_PORT
         from .hy2_auth import start as start_hy2_auth
         start_hy2_auth(path, HY2_AUTH_PORT, stop)
-    handlers = {"inventory": inventory_dispatch(), "bootstrap": setup_handler(), "adopt": target_dispatch(setup_handler()),
+    from .udp_mode import inventory_dispatch as udp_dispatch
+    handlers = {"inventory": udp_dispatch(inventory_dispatch()), "bootstrap": setup_handler(), "adopt": target_dispatch(setup_handler()),
                 "configure_links": target_dispatch(links_dispatch()), "apply_routes": routes_dispatch()}
     try:
         rotation_checked = address_checked = 0

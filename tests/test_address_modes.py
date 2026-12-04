@@ -490,12 +490,12 @@ def test_server_screens_hide_reserve_and_switching_without_link_b(screens):
         text, markup = servers.node_view(node)
         plain = rich_to_plain(text)
         if mode == "three":
-            assert "Резервный канал" in plain and "Выбрать канал A / B" in buttons(markup)
+            assert "Резервный канал" in plain and "Каналы A / B и UDP" in buttons(markup)
         else:
             assert "Резервный канал" not in plain and "Резервного канала нет" in plain
-            assert "Выбрать канал" not in buttons(markup)
+            assert "Каналы A / B" not in buttons(markup) and "Путь UDP" in buttons(markup)
             text, markup = servers.channels_view(node)
-            assert "выбирать и переключать нечего" in rich_to_plain(text) and "Через" not in buttons(markup)
+            assert "выбирать канал нечего" in rich_to_plain(text) and "Через" not in buttons(markup)
         text, _ = servers.technical_node_view(node)
         plain = rich_to_plain(text)
         assert ("LINK-B" in plain) == (mode == "three")

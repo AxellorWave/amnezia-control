@@ -49,6 +49,34 @@ def link_monitor(path=None):
     return {key: saved.get(key) for key in keys}
 
 
+UDP_MONITOR_FILE = "/egress/udp-monitor.json"
+UDP_MODE_NAMES = {"auto": "авто", "vless": "всегда внутри VLESS", "hysteria2": "всегда Hysteria2"}
+UDP_PATH_NAMES = {"hysteria2": "Hysteria2", "vless": "внутри VLESS"}
+
+
+def udp_monitor(path=None):
+    """Mode and current UDP path of each service link, or None before the first check."""
+    path = path or os.getenv("UDP_MONITOR_FILE", UDP_MONITOR_FILE)
+    try:
+        with open(path, encoding="utf-8") as handle:
+            saved = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(saved, dict) or not isinstance(saved.get("paths"), dict):
+        return None
+    return {"mode": saved.get("mode"), "checked_at": saved.get("checked_at"),
+            "paths": {role: (entry or {}).get("selected") for role, entry in saved["paths"].items()
+                      if role in ("link_a", "link_b")}}
+
+
+def udp_line(state):
+    if not state or not state["paths"]:
+        return None
+    paths = ", ".join(f"{FOREIGN_ROLES[role]} — {UDP_PATH_NAMES.get(selected, 'не выбран')}"
+                      for role, selected in sorted(state["paths"].items()))
+    return f"  UDP ({UDP_MODE_NAMES.get(state['mode'], 'авто')}): {paths}"
+
+
 def facts(now=None):
     """Controller state as a dict; no secrets. The text status is rendered from it.
 
@@ -108,6 +136,9 @@ def status(now=None):
             lines.append(f"  последний отчёт агента: {_ago(node['report_age'])}{mark}")
         elif node["reported"] is False:
             lines.append("  агент ещё не присылал отчётов")
+        line = udp_line(udp_monitor())
+        if line:
+            lines.append(line)
     return lines
 
 
@@ -215,6 +246,7 @@ def main(argv=None):
     if args.command == "status" and args.json:
         state = facts()
         state["link_monitor"] = link_monitor()
+        state["udp_monitor"] = udp_monitor()
         print(json.dumps(state, ensure_ascii=False))
     elif args.command == "status":
         print("\n".join(status()))

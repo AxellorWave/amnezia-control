@@ -117,3 +117,58 @@ def test_pinned_engine_accepts_generated_client_and_server_configuration(tmp_pat
         checked = subprocess.run(['docker', 'run', '--rm', '-v', str(tmp_path)+':/etc/sing-box:ro', VLESS_IMAGE,
                                   'check', '-c', '/etc/sing-box/config.json'], capture_output=True, text=True, timeout=60)
         assert checked.returncode == 0, 'pinned engine rejected generated configuration'
+
+
+def test_udp_goes_through_selector_and_tcp_stays_on_vless():
+    from app.remote_node import hy2_probe_port, udp_control_port
+    desired, identity = material()
+    payload = role_payload(desired, identity, 'link_b', local=True)
+    config = vless_config(payload, local=True)
+    outbounds = {item['tag']: item for item in config['outbounds']}
+    hy2 = outbounds['hy2-out']
+    assert hy2['type'] == 'hysteria2' and hy2['server'] == desired['endpoints']['link_b']['address']
+    assert hy2['routing_mark'] == VLESS_MARK and hy2['tls']['insecure'] is False
+    assert hy2['obfs'] == {'type': 'salamander', 'password': payload['uuid']}
+    assert outbounds['udp-path']['outbounds'] == ['hy2-out', 'service-out']
+    rules = {(tuple(rule['inbound']), tuple(rule['network'])): rule['outbound'] for rule in config['route']['rules'] if 'inbound' in rule}
+    assert rules[(('service-tun',), ('tcp',))] == 'service-out'
+    assert rules[(('service-tun',), ('udp',))] == 'udp-path'
+    assert rules[(('service-probe',), ('tcp', 'udp'))] == 'service-out'  # link health stays on VLESS
+    assert rules[(('hy2-probe',), ('udp',))] == 'hy2-out'
+    assert config['experimental']['clash_api']['external_controller'] == '127.0.0.1:' + str(udp_control_port('link_b'))
+    assert {item.get('listen_port') for item in config['inbounds']} >= {hy2_probe_port('link_b')}
+    server_payload = role_payload(desired, identity, 'link_b', local=False)
+    server = vless_config(server_payload, local=False)
+    inbound = server['inbounds'][1]
+    assert inbound['type'] == 'hysteria2' and inbound['listen'] == desired['endpoints']['link_b']['address']
+    assert inbound['listen_port'] == server_payload['port'] and inbound['tls']['key_path'] == '/etc/sing-box/server.key'
+    assert server['route']['rules'][0]['inbound'] == ['service-in', 'service-hy2']
+    assert [item['type'] for item in vless_config(server_payload, local=False, hy2=False)['inbounds']] == ['vless']
+
+
+def test_foreign_udp_listener_keeps_udp_inside_vless(tmp_path, monkeypatch):
+    desired, identity = material()
+    class Runner:
+        container = None
+        def run(self, args, **kwargs):
+            if args[:3] == ['docker', 'inspect', '--type']:
+                return None
+            if args[:3] == ['ip', '-j', 'address']:
+                return json.dumps([{'addr_info': [{'family': 'inet', 'local': value['address']}
+                                                  for value in desired['endpoints'].values()]}])
+            if args[:2] == ['ss', '-H'] and args[2] == '-lnu':
+                return 'UNCONN 0 0 0.0.0.0:443 0.0.0.0:*'
+            if args[0] == 'ss':
+                return ''
+            if args[:3] == ['docker', 'run', '-d']:
+                raise NodeError('stop_here')  # configuration is written before the container starts
+            return 'ok'
+    executor = Node(prefix=tmp_path, runner=Runner())
+    executor.state.mkdir(parents=True)
+    monkeypatch.setattr(executor, '_vless_health_service', lambda node_id: None)
+    monkeypatch.setattr('app.remote_node.ssl.SSLContext.load_cert_chain', lambda *args: None)
+    payload = role_payload(desired, identity, 'link_a', local=False)
+    with pytest.raises(NodeError, match='stop_here'):
+        executor.configure_vless_link(desired['node_id'], payload)
+    written = json.loads((executor.state / 'vless/link_a/config.json').read_text())
+    assert [item['type'] for item in written['inbounds']] == ['vless']

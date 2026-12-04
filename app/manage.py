@@ -4,6 +4,7 @@ import getpass
 import json
 import os
 import tempfile
+import time
 import uuid
 from pathlib import Path
 
@@ -60,6 +61,9 @@ def main():
     transport.add_argument("action", choices=("prepare", "activate", "rollback"))
     transport.add_argument("--active", choices=("link_a", "link_b"), default="link_a")
     transport.add_argument("--port", type=int, default=443)
+    refresh = commands.add_parser("service-links-refresh",
+                                  help="rewrite both ends of the service links with the current code (adds Hysteria2 UDP); waits for the job")
+    refresh.add_argument("node_id", nargs="?", default=None)
     commands.add_parser('migration-network', help='prepare only this standby host and guarded VLESS routes')
     commands.add_parser('migration-protocols', help='restore standby protocols after guarded network preparation')
     wizard = commands.add_parser('migration-wizard', help='guide local standby setup and report durable progress')
@@ -156,6 +160,26 @@ def main():
             elif args.command == "service-links":
                 print(enqueue_vless(store, configured_vault(), args.node_id, action=args.action,
                                     active=args.active, port=args.port, request_id=str(uuid.uuid4())))
+            elif args.command == "service-links-refresh":
+                from .server_purge import foreign_node
+                from .vless_links import enqueue_vless
+                node_id = foreign_node(store.conn, args.node_id)
+                gateway = store.conn.execute("SELECT desired FROM vless_gateways WHERE node_id=?", (node_id,)).fetchone()
+                if not gateway:
+                    raise ValueError("service links are not configured")
+                desired = json.loads(gateway[0])
+                port = desired["parameters"]["link_a"]["port"]  # keep the port the links already use
+                job_id = enqueue_vless(store, configured_vault(), node_id, action="prepare", port=port,
+                                       request_id=str(uuid.uuid4()))
+                deadline = time.monotonic() + 600
+                while True:
+                    job = store.get(job_id)
+                    if job["state"] in ("succeeded", "failed", "cancelled") or time.monotonic() > deadline:
+                        break
+                    time.sleep(2)
+                print(json.dumps({"job_id": job_id, "state": job["state"], "error_code": job["error_code"]}))
+                if job["state"] != "succeeded":
+                    parser.exit(2, "Service links were not refreshed.\n")
             elif args.command in ('migration-network', 'migration-protocols'):
                 from .migration_jobs import enqueue_target
                 print(enqueue_target(store, args.command.removeprefix('migration-'), request_id=str(uuid.uuid4())))
