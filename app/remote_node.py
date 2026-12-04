@@ -21,6 +21,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 import ssl
@@ -39,6 +40,13 @@ VLESS_PORT = 443
 VLESS_HEALTH_PORT = 19090
 HY2_CAPABILITY = "hy2-udp-v1"
 BALANCE_CAPABILITY = "link-balance-v1"  # connections spread over every healthy link
+DNS_CAPABILITY = "dns-domains-v1"  # domains of the selected groups go abroad by their DNS answers
+DNS_PROXY_PORT = 10953
+DNS_MARK = 44062      # the proxy's own upstream queries; never redirected back to it
+DNS_HEALTH_NAME = "health.amnezia.internal"
+DNS_AWG_BRIDGE = "amn0"  # bridge of the AmneziaWG container; its clients' DNS arrives here
+DNS_UNIT = "amnezia-control-dns"
+DNS_UNIT_MARKER = "# managed amnezia-control dns\n"
 UDP_MODES = ("auto", "vless", "hysteria2")  # auto: Hysteria2 while it passes checks, else UDP inside VLESS
 UDP_OUTBOUNDS = {"hysteria2": "hy2-out", "vless": "service-out"}
 NETWORKD_ROUTING = ("# managed amnezia-control routing\n[Network]\n"
@@ -83,6 +91,7 @@ PURGE_UNITS = (  # Stop order: the watchdog first so nothing re-applies routing.
     ("amnezia-control-egress-routes", "# managed amnezia-control egress\n"),
     ("amnezia-control-egress-guard", "# managed amnezia-control egress\n"),
     ("amnezia-control-link-health", "# managed amnezia-control link health\n"),
+    ("amnezia-control-dns", "# managed amnezia-control dns\n"),
     ("amnezia-control-agent", "# managed amnezia-control node agent\n"))
 PURGE_LINK_CONTAINERS = (("ac-vless-a", "link_a"), ("ac-vless-b", "link_b"), ("ac-link-a", "link_a"), ("ac-link-b", "link_b"))
 # Controller-only VPN containers started by the bot (fixed names plus label/image).
@@ -101,7 +110,7 @@ PURGE_JUMPS = (  # (table, chain, rule, owning chain or None for uniquely commen
     ("filter", "FORWARD", ["-j", "AC_USER_FWD"], "AC_USER_FWD"),
     ("mangle", "PREROUTING", ["-j", "AC_DE_TAG"], "AC_DE_TAG"),
     ("nat", "POSTROUTING", ["-j", "AC_DE_NAT"], "AC_DE_NAT"))
-PURGE_NFT_TABLES = ("ac_user_routes", "ac_user_emergency")
+PURGE_NFT_TABLES = ("ac_user_routes", "ac_user_emergency", "ac_user_dns")
 PURGE_RULES = ((1041, 44001, 44001), (1042, 44002, 44002), (1050, BOT_MARK, BOT_MARK), (1051, USER_MARK, BOT_MARK))
 PURGE_ROUTE_TABLES = (44001, 44002, BOT_MARK)
 PURGE_FILES = ("/usr/lib/amnezia-control/node.py", "/usr/lib/amnezia-control/link-health.py",
@@ -427,6 +436,230 @@ def vless_config(payload, *, local, hy2=True):
     if experimental:
         config["experimental"] = experimental
     return config
+
+
+DNS_NAME = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])")
+
+
+def validate_dns_domains(values):
+    """Lowercase names with at least two labels (never a whole TLD); at most 20 000."""
+    if not isinstance(values, list) or len(values) > 20000:
+        raise NodeError("invalid_dns_domains")
+    result = set()
+    for value in values:
+        if not isinstance(value, str) or len(value) > 253 or not DNS_NAME.fullmatch(value):
+            raise NodeError("invalid_dns_domains")
+        result.add(value)
+    return sorted(result)
+
+
+def dns_question(packet):
+    """Lowercase name of the first question, or None for anything unexpected."""
+    if len(packet) < 17 or int.from_bytes(packet[4:6], "big") < 1:
+        return None
+    labels, offset = [], 12
+    while offset < len(packet):
+        size = packet[offset]
+        if size == 0:
+            return ".".join(labels).lower() if labels else ""
+        if size & 0xC0 or offset + 1 + size > len(packet):
+            return None
+        labels.append(packet[offset + 1:offset + 1 + size].decode("ascii", "replace"))
+        offset += 1 + size
+    return None
+
+
+def _skip_name(packet, offset):
+    while True:
+        size = packet[offset]
+        if size == 0:
+            return offset + 1
+        if size & 0xC0 == 0xC0:
+            return offset + 2
+        offset += 1 + size
+
+
+def dns_addresses(packet):
+    """[(IPv4, ttl)] of the A records in the answer section; [] if malformed."""
+    try:
+        questions, answers = int.from_bytes(packet[4:6], "big"), int.from_bytes(packet[6:8], "big")
+        offset = 12
+        for _ in range(questions):
+            offset = _skip_name(packet, offset) + 4
+        result = []
+        for _ in range(answers):
+            offset = _skip_name(packet, offset)
+            kind, klass = int.from_bytes(packet[offset:offset + 2], "big"), int.from_bytes(packet[offset + 2:offset + 4], "big")
+            ttl, size = int.from_bytes(packet[offset + 4:offset + 8], "big"), int.from_bytes(packet[offset + 8:offset + 10], "big")
+            offset += 10
+            if offset + size > len(packet):
+                return []
+            if kind == 1 and klass == 1 and size == 4:
+                result.append((socket.inet_ntoa(packet[offset:offset + 4]), ttl))
+            offset += size
+        return result
+    except IndexError:
+        return []
+
+
+def dns_matches(name, domains):
+    labels = (name or "").split(".")
+    return any(".".join(labels[index:]) in domains for index in range(len(labels) - 1))
+
+
+def dns_health_reply(query):
+    """Answer for the local health name: same id and question, no records."""
+    return query[:2] + b"\x81\x80" + query[4:6] + b"\x00\x00\x00\x00\x00\x00" + query[12:]
+
+
+def dns_proxy_healthy(timeout=0.5):
+    ident = os.urandom(2)
+    query = ident + b"\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" + b"".join(
+        bytes([len(label)]) + label.encode() for label in DNS_HEALTH_NAME.split(".")) + b"\x00\x00\x01\x00\x01"
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.settimeout(timeout)
+            probe.sendto(query, ("127.0.0.1", DNS_PROXY_PORT))
+            answer, _ = probe.recvfrom(512)
+        return answer[:2] == ident and answer[2] & 0x80 == 0x80
+    except OSError:
+        return False
+
+
+class DnsSteering:
+    """Adds the addresses of matching DNS answers to the foreign set before the client sees them."""
+    MIN_TIMEOUT, MAX_TIMEOUT = 3600, 86400
+
+    def __init__(self, config_path, runner=None):
+        self.config_path, self.runner = Path(config_path), runner or Runner()
+        self.domains, self.upstream, self.loaded = frozenset(), [], None
+        self.added = {}  # ip -> (expires monotonic, timeout)
+        self.lock = threading.Lock()
+
+    def reload(self):
+        try:
+            stamp = self.config_path.stat().st_mtime_ns
+            if stamp != self.loaded:
+                config = json.loads(self.config_path.read_text())
+                self.domains, self.upstream, self.loaded = frozenset(config["domains"]), list(config["upstream"]), stamp
+        except (OSError, ValueError, KeyError):
+            pass
+
+    def steer(self, name, answer):
+        if not dns_matches(name, self.domains):
+            return
+        now, elements = time.monotonic(), []
+        with self.lock:
+            for address, ttl in dns_addresses(answer):
+                timeout = min(self.MAX_TIMEOUT, max(self.MIN_TIMEOUT, ttl * 2))
+                expires = self.added.get(address, (0, 0))[0]
+                if expires - now > timeout / 2:
+                    continue  # recently added; the set keeps it
+                self.added[address] = (now + timeout, timeout)
+                elements.append(address + " timeout " + str(timeout) + "s")
+        self._add(elements)
+
+    def refresh(self):
+        """Re-add live entries: a policy change recreates the set empty."""
+        now = time.monotonic()
+        with self.lock:
+            for address in [key for key, value in self.added.items() if value[0] <= now]:
+                del self.added[address]
+            elements = [address + " timeout " + str(max(60, int(expires - now))) + "s"
+                        for address, (expires, _) in self.added.items()]
+        for start in range(0, len(elements), 500):
+            self._add(elements[start:start + 500])
+
+    def _add(self, elements):
+        if elements:
+            script = "add element inet ac_user_routes foreign_dns4 { " + ", ".join(elements) + " }\n"
+            self.runner.run(["nft", "-f", "-"], data=script.encode(), optional=True, timeout=5)
+
+    def resolve(self, query, *, tcp=False):
+        """Upstream answer for one query (raw DNS message, no TCP length prefix), or None."""
+        if dns_question(query) == DNS_HEALTH_NAME:
+            return dns_health_reply(query)
+        for server in self.upstream:
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM if tcp else socket.SOCK_DGRAM) as upstream:
+                    upstream.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, DNS_MARK)
+                    upstream.settimeout(2)
+                    upstream.connect((server, 53))
+                    if tcp:
+                        upstream.sendall(len(query).to_bytes(2, "big") + query)
+                        size = int.from_bytes(_receive(upstream, 2), "big")
+                        answer = _receive(upstream, size)
+                    else:
+                        upstream.send(query)
+                        answer = upstream.recv(65535)
+                if answer[:2] != query[:2]:
+                    continue
+                self.steer(dns_question(query), answer)
+                return answer
+            except OSError:
+                continue
+        return None
+
+
+def _receive(sock, size):
+    data = b""
+    while len(data) < size:
+        chunk = sock.recv(size - len(data))
+        if not chunk:
+            raise OSError("closed")
+        data += chunk
+    return data
+
+
+def dns_proxy(config_path=None):
+    """UDP and TCP DNS forwarder on DNS_PROXY_PORT; reached only through the nft redirect."""
+    import concurrent.futures
+    steering = DnsSteering(config_path or STATE + "/dns-domains.json")
+    steering.reload()
+    pool = concurrent.futures.ThreadPoolExecutor(64)
+    server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server.bind(("0.0.0.0", DNS_PROXY_PORT))
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("0.0.0.0", DNS_PROXY_PORT))
+    listener.listen(128)
+
+    def answer_udp(query, client):
+        reply = steering.resolve(query)
+        if reply:
+            server.sendto(reply, client)
+
+    def answer_tcp(connection):
+        with connection:
+            connection.settimeout(10)
+            try:
+                while True:
+                    query = _receive(connection, int.from_bytes(_receive(connection, 2), "big"))
+                    reply = steering.resolve(query, tcp=True)
+                    if not reply:
+                        return
+                    connection.sendall(len(reply).to_bytes(2, "big") + reply)
+            except OSError:
+                return
+
+    def accept():
+        while True:
+            connection, _ = listener.accept()
+            pool.submit(answer_tcp, connection)
+
+    def maintain():
+        while True:
+            time.sleep(60)
+            steering.reload()
+            steering.refresh()
+
+    threading.Thread(target=accept, daemon=True).start()
+    threading.Thread(target=maintain, daemon=True).start()
+    while True:
+        query, client = server.recvfrom(4096)
+        steering.reload()
+        pool.submit(answer_udp, query, client)
 
 
 def udp_exchange(port, password, expected, exit_address):
@@ -760,7 +993,7 @@ class Node:
         # All remote/foreign nodes still require globally unique UUID identities.
         node_id = "local" if request["node_id"] == "local" else str(uuid.UUID(request["node_id"]))
         operation_id = str(uuid.UUID(request["operation_id"]))
-        if request["operation"] not in ("bootstrap", "configure_awg", "adopt_awg", "configure_agent", "configure_vless_link", "activate_vless_links", "probe_vless_link", "probe_awg_link", "configure_bot_egress", "apply_user_policy", "probe_bot_egress", "routing_status", "status", "network_status", "probe_link", "resources", "purge_preview", "purge", "release", "unbind_preview", "unbind_foreign", "configure_alerts", "tune_host", "set_udp_mode", "set_link_balance"):
+        if request["operation"] not in ("bootstrap", "configure_awg", "adopt_awg", "configure_agent", "configure_vless_link", "activate_vless_links", "probe_vless_link", "probe_awg_link", "configure_bot_egress", "apply_user_policy", "probe_bot_egress", "routing_status", "status", "network_status", "probe_link", "resources", "purge_preview", "purge", "release", "unbind_preview", "unbind_foreign", "configure_alerts", "tune_host", "set_udp_mode", "set_link_balance", "set_dns_domains"):
             raise NodeError("unsupported_operation")
         if not isinstance(request["payload"], dict):
             raise NodeError("invalid_request")
@@ -805,7 +1038,7 @@ class Node:
                     raise NodeError("invalid_request")
                 return {"version": VERSION, "node_id": node_id, "fence": owner[1],
                         "capabilities": [REPORT_SOURCE_CAPABILITY, LINK_SETUP_CAPABILITY, BOT_EGRESS_CAPABILITY, USER_POLICY_CAPABILITY, VLESS_LINK_CAPABILITY, RESOURCE_CAPABILITY, PURGE_CAPABILITY,
-                                         UNBIND_CAPABILITY, ALERT_CAPABILITY, ADDRESS_MODE_CAPABILITY, TUNING_CAPABILITY, HY2_CAPABILITY, BALANCE_CAPABILITY]}
+                                         UNBIND_CAPABILITY, ALERT_CAPABILITY, ADDRESS_MODE_CAPABILITY, TUNING_CAPABILITY, HY2_CAPABILITY, BALANCE_CAPABILITY, DNS_CAPABILITY]}
             if request["operation"] == "release":
                 return self.release(db, node_id, request)
             if request["operation"] == "purge_preview":
@@ -845,6 +1078,8 @@ class Node:
                 return self.probe_vless_link(request["payload"]["role"])
             if request["operation"] == "probe_bot_egress":
                 return self.probe_bot_egress(node_id, request["payload"])
+            if request["operation"] == "set_dns_domains":
+                return self.set_dns_domains(node_id, request["payload"])
             if request["operation"] == "set_link_balance":
                 return self.set_link_balance(node_id, request["payload"])
             if request["operation"] == "set_udp_mode":
@@ -1818,6 +2053,10 @@ class Node:
                     self.monitor_udp(time.time() if now is None else now, udp)
                 except Exception:
                     pass
+            try:
+                self.reconcile_dns()
+            except Exception:
+                pass  # DNS steering never blocks routing repair.
             if self.routing_intact():
                 return 'healthy'
             self.restore_egress('local', activate=True)
@@ -1827,6 +2066,85 @@ class Node:
         finally:
             self.runner.lock_fd = None
             os.close(fd)
+
+    def set_dns_domains(self, node_id, payload):
+        """Domains whose DNS answers send their addresses abroad; an empty list turns it off."""
+        if node_id != "local" or set(payload) != {"domains", "upstream"}:
+            raise NodeError("invalid_dns_domains")
+        domains, upstream = validate_dns_domains(payload["domains"]), payload["upstream"]
+        if (not isinstance(upstream, list) or not 1 <= len(upstream) <= 2
+                or not all(isinstance(value, str) for value in upstream)):
+            raise NodeError("invalid_dns_domains")
+        try:
+            upstream = [str(ipaddress.IPv4Address(value)) for value in upstream]
+        except ValueError:
+            raise NodeError("invalid_dns_domains") from None
+        if not all(ipaddress.IPv4Address(value).is_global for value in upstream):
+            raise NodeError("invalid_dns_domains")
+        unit = self.path("/etc/systemd/system/" + DNS_UNIT + ".service")
+        if unit.exists() and not unit.read_text().startswith(DNS_UNIT_MARKER):
+            raise NodeError("foreign_dns_service")
+        write_private(self.path(STATE + "/dns-domains.json"), canonical({"domains": domains, "upstream": upstream}))
+        if not domains:
+            self._dns_redirect(False)
+            if unit.exists():
+                self.runner.run(["systemctl", "disable", "--now", DNS_UNIT + ".service"], optional=True)
+            return {"domains": 0, "active": False}
+        body = (DNS_UNIT_MARKER + "[Unit]\nDescription=DNS answers of selected domains go abroad\n"
+                "After=network-online.target\nWants=network-online.target\n"
+                "[Service]\nType=simple\nUser=root\nExecStart=/usr/bin/python3 " + HELPER + " --dns-proxy\n"
+                "Restart=always\nRestartSec=2\nNoNewPrivileges=yes\nProtectHome=yes\nPrivateTmp=yes\n"
+                "[Install]\nWantedBy=multi-user.target\n")
+        if not unit.exists() or unit.read_text() != body:
+            write_private(unit, body.encode(), 0o644)
+            self.runner.run(["systemctl", "daemon-reload"])
+        self.runner.run(["systemctl", "enable", DNS_UNIT + ".service"])
+        self.runner.run(["systemctl", "restart", DNS_UNIT + ".service"])  # reads the new list
+        for _ in range(20):
+            if dns_proxy_healthy():
+                self._dns_redirect(True)
+                return {"domains": len(domains), "active": True}
+            time.sleep(0.25)
+        self._dns_redirect(False)  # Fail open: client DNS keeps working, IP lists still apply.
+        return {"domains": len(domains), "active": False}
+
+    def _dns_redirect(self, enabled):
+        """Send client DNS through the proxy (AWG bridge and host-network protocols)."""
+        exists = self._nft_owned("ac_user_dns")
+        if not enabled:
+            if exists:
+                self.runner.run(["nft", "delete", "table", "inet", "ac_user_dns"])
+            return
+        if exists:
+            return
+        port = str(DNS_PROXY_PORT)
+        script = '''table inet ac_user_dns {
+ comment "amnezia-control-user-policy"
+ chain prerouting { type nat hook prerouting priority -110; policy accept;
+  meta nfproto ipv4 iifname "''' + DNS_AWG_BRIDGE + '''" meta l4proto { udp, tcp } th dport 53 redirect to :''' + port + '''
+ }
+ chain output { type nat hook output priority -110; policy accept;
+  meta mark ''' + str(DNS_MARK) + ''' return
+  ip daddr 127.0.0.0/8 return
+  meta nfproto ipv4 meta l4proto { udp, tcp } th dport 53 redirect to :''' + port + '''
+ }
+ chain input { type filter hook input priority -10; policy accept;
+  meta l4proto { udp, tcp } th dport ''' + port + ''' ct status dnat accept
+  iifname != "lo" meta l4proto { udp, tcp } th dport ''' + port + ''' drop
+ }
+}
+'''
+        self.runner.run(["nft", "-c", "-f", "-"], data=script.encode())
+        self.runner.run(["nft", "-f", "-"], data=script.encode())
+
+    def reconcile_dns(self):
+        """Keep the redirect only while the proxy answers; never leave clients without DNS."""
+        path = self.path(STATE + "/dns-domains.json")
+        try:
+            wanted = path.exists() and bool(json.loads(path.read_text()).get("domains"))
+        except ValueError:
+            wanted = False
+        self._dns_redirect(wanted and dns_proxy_healthy())
 
     def _balance_enabled(self):
         path = self.path(STATE + "/link-balance.json")
@@ -2018,6 +2336,7 @@ class Node:
  set foreign4 { type ipv4_addr; flags interval; auto-merge; ''' + foreign + ''' }
  set direct4 { type ipv4_addr; flags interval; auto-merge; ''' + direct + ''' }
  set local4 { type ipv4_addr; elements = { ''' + local + ''' }; }
+ set foreign_dns4 { type ipv4_addr; flags timeout; }
  chain classify {
   ct direction reply return
   ip daddr @local4 return
@@ -2025,6 +2344,7 @@ class Node:
   ip daddr @direct4 ct mark set 0 meta mark set 0 return
   ct mark 44051 meta mark set 44051 return
   ip daddr @foreign4 ct mark set 44051 meta mark set 44051
+  ip daddr @foreign_dns4 ct mark set 44051 meta mark set 44051
  }
  chain prerouting { type filter hook prerouting priority -150; policy accept; jump classify; }
  chain outmark { type route hook output priority -150; policy accept; jump classify; }
@@ -2036,6 +2356,7 @@ class Node:
   ip daddr @direct4 return
   meta mark { 44050, 44051 } oifname != { "ac-link-a", "ac-link-b", "ac-vless-a", "ac-vless-b" } drop
   ip daddr @foreign4 oifname != { "ac-link-a", "ac-link-b", "ac-vless-a", "ac-vless-b" } drop
+  ip daddr @foreign_dns4 oifname != { "ac-link-a", "ac-link-b", "ac-vless-a", "ac-vless-b" } drop
  }
  # OUTPUT route hooks can retain the original output device in hook state.
  # POSTROUTING observes the final route for native proxy sockets as well.
@@ -2832,6 +3153,10 @@ if __name__ == "__main__":
             time.sleep(5)
     elif sys.argv[1:] == ["--agent"]:
         agent_loop()
+    elif sys.argv[1:] == ["--dns-proxy"]:
+        if os.geteuid() != 0:
+            raise SystemExit("root required")
+        dns_proxy()
     elif len(sys.argv) == 3 and sys.argv[1] == "--vless-health":
         vless_health_server(sys.argv[2])
     elif len(sys.argv) == 3 and sys.argv[1] in ("--egress-guard", "--egress-routes") and sys.argv[2] in ("local", "foreign"):
