@@ -258,3 +258,70 @@ def test_udp_texts_and_status_line(tmp_path):
     line = control_cli.udp_line(control_cli.udp_monitor(str(path)))
     assert line == "  UDP (авто): LINK-A — Hysteria2, LINK-B — внутри VLESS"
     assert control_cli.udp_monitor(str(tmp_path / "missing.json")) is None
+
+
+LINKS = {"link_a": {"name": "ac-vless-a", "local": "10.253.240.1"}, "link_b": {"name": "ac-vless-b", "local": "10.253.240.5"}}
+
+
+class RouteRunner:
+    def __init__(self):
+        self.calls, self.routes = [], []
+
+    def run(self, argv, **kwargs):
+        self.calls.append(argv)
+        if argv[:3] == ["ip", "-j", "rule"]:
+            return json.dumps([{"priority": 1050, "table": "44050", "fwmark": "0xac12"}])
+        if argv[:4] == ["ip", "-j", "route", "show"]:
+            return json.dumps(self.routes + [{"type": "unreachable", "dst": "default", "metric": 32760}])
+        return "ok"
+
+
+@pytest.fixture
+def balanced(node, monkeypatch):
+    node, state, applied = node
+    runner = RouteRunner()
+    node.runner = runner
+    monkeypatch.setattr(node, "_egress_context", lambda node_id, payload, **kwargs: ("local", LINKS, "eth0"))
+    del node.routing_intact  # the real check
+    return node, state, runner
+
+
+def test_balance_spreads_over_healthy_links_and_drops_a_down_one(balanced):
+    node, state, runner = balanced
+    policy = {"active": "link_a"}
+    assert node._usable_links(policy, LINKS) == ["link_a"]  # off by default
+    write_private(state / "link-balance.json", canonical({"enabled": True}))
+    assert node._usable_links(policy, LINKS) == ["link_a", "link_b"]
+    runner.routes = [{"dst": "default", "metric": 10, "dev": "ac-vless-a"}]
+    assert node.routing_intact() is False  # a single path while balancing needs repair
+    runner.routes = [{"dst": "default", "metric": 10, "nexthops": [{"dev": "ac-vless-a"}, {"dev": "ac-vless-b"}]}]
+    assert node.routing_intact() is True
+    write_private(state / "link-monitor.json", canonical({"down": {"link_a": False, "link_b": True}}))
+    assert node._usable_links(policy, LINKS) == ["link_a"]
+    assert node.routing_intact() is False  # the down link leaves the route on the next pass
+    assert node._usable_links(policy, {"link_a": LINKS["link_a"]}) == ["link_a"]
+
+
+def test_balanced_route_is_one_multipath_entry(balanced, monkeypatch):
+    node, state, runner = balanced
+    write_private(state / "link-balance.json", canonical({"enabled": True}))
+    monkeypatch.setattr(node, "_egress_baseline", lambda mode: None)
+    node._apply_egress("local", {"active": "link_b", "exit": "203.0.113.1"}, activate=True)
+    assert ["sysctl", "-w", "net.ipv4.fib_multipath_hash_policy=1"] in runner.calls
+    assert ["ip", "route", "replace", "default", "metric", "10", "table", "44050",
+            "nexthop", "dev", "ac-vless-a", "weight", "1", "nexthop", "dev", "ac-vless-b", "weight", "1"] in runner.calls
+
+
+def test_balance_switch_is_validated_and_rolled_back(balanced, monkeypatch):
+    node, state, runner = balanced
+    for payload in ({}, {"enabled": "yes"}, {"enabled": True, "extra": 1}):
+        with pytest.raises(NodeError, match="invalid_link_balance"):
+            node.set_link_balance("local", payload)
+    restored = []
+    monkeypatch.setattr(node, "restore_egress", lambda mode, activate: restored.append(node._balance_enabled()))
+    monkeypatch.setattr(node, "routing_intact", lambda: False)
+    with pytest.raises(NodeError, match="routing_repair_incomplete"):
+        node.set_link_balance("local", {"enabled": True})
+    assert restored == [True, False] and not (state / "link-balance.json").exists()
+    monkeypatch.setattr(node, "routing_intact", lambda: True)
+    assert node.set_link_balance("local", {"enabled": True}) == {"enabled": True, "paths": ["link_a", "link_b"]}

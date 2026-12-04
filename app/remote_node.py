@@ -38,6 +38,7 @@ VLESS_MARK = 44061
 VLESS_PORT = 443
 VLESS_HEALTH_PORT = 19090
 HY2_CAPABILITY = "hy2-udp-v1"
+BALANCE_CAPABILITY = "link-balance-v1"  # connections spread over every healthy link
 UDP_MODES = ("auto", "vless", "hysteria2")  # auto: Hysteria2 while it passes checks, else UDP inside VLESS
 UDP_OUTBOUNDS = {"hysteria2": "hy2-out", "vless": "service-out"}
 NETWORKD_ROUTING = ("# managed amnezia-control routing\n[Network]\n"
@@ -759,7 +760,7 @@ class Node:
         # All remote/foreign nodes still require globally unique UUID identities.
         node_id = "local" if request["node_id"] == "local" else str(uuid.UUID(request["node_id"]))
         operation_id = str(uuid.UUID(request["operation_id"]))
-        if request["operation"] not in ("bootstrap", "configure_awg", "adopt_awg", "configure_agent", "configure_vless_link", "activate_vless_links", "probe_vless_link", "probe_awg_link", "configure_bot_egress", "apply_user_policy", "probe_bot_egress", "routing_status", "status", "network_status", "probe_link", "resources", "purge_preview", "purge", "release", "unbind_preview", "unbind_foreign", "configure_alerts", "tune_host", "set_udp_mode"):
+        if request["operation"] not in ("bootstrap", "configure_awg", "adopt_awg", "configure_agent", "configure_vless_link", "activate_vless_links", "probe_vless_link", "probe_awg_link", "configure_bot_egress", "apply_user_policy", "probe_bot_egress", "routing_status", "status", "network_status", "probe_link", "resources", "purge_preview", "purge", "release", "unbind_preview", "unbind_foreign", "configure_alerts", "tune_host", "set_udp_mode", "set_link_balance"):
             raise NodeError("unsupported_operation")
         if not isinstance(request["payload"], dict):
             raise NodeError("invalid_request")
@@ -804,7 +805,7 @@ class Node:
                     raise NodeError("invalid_request")
                 return {"version": VERSION, "node_id": node_id, "fence": owner[1],
                         "capabilities": [REPORT_SOURCE_CAPABILITY, LINK_SETUP_CAPABILITY, BOT_EGRESS_CAPABILITY, USER_POLICY_CAPABILITY, VLESS_LINK_CAPABILITY, RESOURCE_CAPABILITY, PURGE_CAPABILITY,
-                                         UNBIND_CAPABILITY, ALERT_CAPABILITY, ADDRESS_MODE_CAPABILITY, TUNING_CAPABILITY, HY2_CAPABILITY]}
+                                         UNBIND_CAPABILITY, ALERT_CAPABILITY, ADDRESS_MODE_CAPABILITY, TUNING_CAPABILITY, HY2_CAPABILITY, BALANCE_CAPABILITY]}
             if request["operation"] == "release":
                 return self.release(db, node_id, request)
             if request["operation"] == "purge_preview":
@@ -844,6 +845,8 @@ class Node:
                 return self.probe_vless_link(request["payload"]["role"])
             if request["operation"] == "probe_bot_egress":
                 return self.probe_bot_egress(node_id, request["payload"])
+            if request["operation"] == "set_link_balance":
+                return self.set_link_balance(node_id, request["payload"])
             if request["operation"] == "set_udp_mode":
                 # A preference of the controller host, applied at once and by the watchdog.
                 return self.set_udp_mode(node_id, request["payload"])
@@ -1633,10 +1636,19 @@ class Node:
                 self.runner.run(["ip", "rule", "add", "priority", "1050", "fwmark", str(BOT_MARK), "lookup", str(BOT_MARK)])
             self.runner.run(["ip", "route", "replace", "unreachable", "default", "metric", "32760", "table", str(BOT_MARK)])
             if activate:
-                chosen = links[payload["active"]]
                 for link in links.values():
                     self.runner.run(["sysctl", "-w", "net.ipv4.conf." + link["name"] + ".rp_filter=2"])
-                self.runner.run(["ip", "route", "replace", "default", "dev", chosen["name"], "src", chosen["local"], "metric", "10", "table", str(BOT_MARK)])
+                paths = self._usable_links(payload, links)
+                if len(paths) == 1:
+                    chosen = links[paths[0]]
+                    self.runner.run(["ip", "route", "replace", "default", "dev", chosen["name"], "src", chosen["local"], "metric", "10", "table", str(BOT_MARK)])
+                else:
+                    # One flow keeps one link (hash of addresses and ports); EXIT is the same on all.
+                    self.runner.run(["sysctl", "-w", "net.ipv4.fib_multipath_hash_policy=1"])
+                    route = ["ip", "route", "replace", "default", "metric", "10", "table", str(BOT_MARK)]
+                    for role in paths:
+                        route += ["nexthop", "dev", links[role]["name"], "weight", "1"]
+                    self.runner.run(route)
             self.runner.run(["iptables", "-w", "5", "-D", "OUTPUT", "-m", "mark", "--mark", str(BOT_MARK), "-m", "comment", "--comment", "amnezia-control-egress-fallback", "-j", "DROP"], optional=True)
             write_private(self.path(STATE + "/bot-egress-ready.json"), canonical({"boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(), "mark": BOT_MARK, "guarded": True}))
         else:
@@ -1768,8 +1780,11 @@ class Node:
         _, links, _ = self._egress_context('local', configuration['policy'])
         raw_routes = self.runner.run(['ip', '-j', 'route', 'show', 'table', str(BOT_MARK)], optional=True)
         routes = json.loads(raw_routes or '[]')
-        expected = links[configuration['policy']['active']]
-        if not any(row.get('dst') == 'default' and row.get('dev') == expected['name'] and row.get('metric') == 10 for row in routes):
+        expected = {links[role]['name'] for role in self._usable_links(configuration['policy'], links)}
+        def devices(row):
+            return {hop.get('dev') for hop in row['nexthops']} if row.get('nexthops') else {row.get('dev')}
+        if not any(row.get('dst') == 'default' and row.get('metric') == 10 and row.get('type') != 'unreachable'
+                   and devices(row) == expected for row in routes):
             return False
         if not any(row.get('type') == 'unreachable' and row.get('dst') == 'default' for row in routes):
             return False
@@ -1812,6 +1827,52 @@ class Node:
         finally:
             self.runner.lock_fd = None
             os.close(fd)
+
+    def _balance_enabled(self):
+        path = self.path(STATE + "/link-balance.json")
+        try:
+            return path.exists() and json.loads(path.read_text()).get("enabled") is True
+        except ValueError:
+            return False
+
+    def _usable_links(self, policy, links):
+        """Links carrying traffic: every healthy one when balancing, else the active link.
+
+        Health comes from the link monitor; a link it marked down leaves the
+        route on its next pass, through the routing integrity check.
+        """
+        if not self._balance_enabled() or len(links) < 2:
+            return [policy["active"]]
+        try:
+            down = json.loads(self.path(STATE + "/link-monitor.json").read_text()).get("down", {})
+        except (OSError, ValueError):
+            down = {}
+        usable = [role for role in LINK_ROLES if role in links and not down.get(role)]
+        return usable if len(usable) > 1 else [policy["active"]]
+
+    def set_link_balance(self, node_id, payload):
+        if node_id != "local" or set(payload) != {"enabled"} or type(payload["enabled"]) is not bool:
+            raise NodeError("invalid_link_balance")
+        path = self.path(STATE + "/link-balance.json")
+        previous = path.read_bytes() if path.exists() else None
+        write_private(path, canonical({"enabled": payload["enabled"]}))
+        try:
+            self.restore_egress("local", activate=True)
+            if not self.routing_intact():
+                raise NodeError("routing_repair_incomplete")
+        except Exception:
+            if previous is None:
+                unlink_private(path)
+            else:
+                write_private(path, previous)
+            try:
+                self.restore_egress("local", activate=True)
+            except Exception:
+                pass  # The watchdog repairs the previous routing on its next pass.
+            raise
+        configuration = json.loads(self.path(STATE + "/bot-egress.json").read_text())
+        _, links, _ = self._egress_context("local", configuration["policy"])
+        return {"enabled": payload["enabled"], "paths": self._usable_links(configuration["policy"], links)}
 
     def probe_links(self):
         """Every service link checked in parallel; None when monitoring does not apply."""
