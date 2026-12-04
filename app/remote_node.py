@@ -45,8 +45,8 @@ UNBIND_CAPABILITY = "foreign-unbind-v1"
 ALERT_CAPABILITY = "foreign-alerts-v1"
 ADDRESS_MODE_CAPABILITY = "address-modes-v1"  # one link or a shared EXIT
 ALERT_CONFIG = "/etc/amnezia-control/alerts.json"
-ALERT_SILENCE = 60      # seconds without any link probe before the foreign node alerts
-ALERT_STARTUP_GRACE = 120
+ALERT_SILENCE = 300     # seconds without any link probe before the foreign node alerts
+ALERT_STARTUP_GRACE = 360
 UNBIND_MARKER = "foreign-unbound.json"
 BOT_MARK = 44050
 USER_MARK = 44051
@@ -167,7 +167,9 @@ def policy_mode(policy):
 
 def policy_endpoints(policy):
     return {role: policy[role] for role in mode_roles(policy_mode(policy))}
-LINK_CHECK_INTERVAL = 10
+LINK_CHECK_INTERVAL = 60  # seconds between rounds; a link is down after three failed rounds (~3 min)
+LINK_CHECK_ATTEMPTS = 3   # one round fails only when every attempt fails
+LINK_RETRY_PAUSE = 3
 LINK_EVENT_KINDS = ("link_unavailable", "link_recovered", "link_switched", "link_switch_failed",
                     "all_links_unavailable", "link_path_recovered")
 LINK_EVENTS_KEPT = 100
@@ -1523,12 +1525,23 @@ class Node:
             return None
         roles = mode_links(policy_mode(json.loads(egress.read_text())["policy"]))
         import concurrent.futures
+        def attempts(role):
+            # A single lost packet or slow answer must not count as a failed round.
+            for attempt in range(LINK_CHECK_ATTEMPTS):
+                if attempt:
+                    time.sleep(LINK_RETRY_PAUSE)
+                try:
+                    if self.probe_vless_link(role).get("healthy") is True:
+                        return True
+                except Exception:
+                    pass
+            return False
         with concurrent.futures.ThreadPoolExecutor(2) as pool:
-            checks = {role: pool.submit(self.probe_vless_link, role) for role in roles}
+            checks = {role: pool.submit(attempts, role) for role in roles}
             results = {}
             for role, check in checks.items():
                 try:
-                    results[role] = check.result(timeout=15).get("healthy") is True
+                    results[role] = check.result(timeout=LINK_CHECK_ATTEMPTS * 20) is True
                 except Exception:
                     results[role] = False
         return results

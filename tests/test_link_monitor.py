@@ -161,3 +161,32 @@ def test_delivery_names_links_and_observation_time(tmp_path):
     assert conn.execute("SELECT delivered FROM node_report_events").fetchone()[0] == 1
 
 
+
+
+def test_one_lost_attempt_does_not_fail_a_round(tmp_path, monkeypatch):
+    from app import remote_node
+    monkeypatch.setattr(remote_node, "LINK_RETRY_PAUSE", 0)
+    node = Node(prefix=tmp_path, source=b"x")
+    state = tmp_path / STATE.lstrip("/")
+    write_private(state / "vless-gateway.json", canonical({"enabled": True}))
+    policy = {"exit": "198.51.100.10", "link_a": "198.51.100.11", "link_b": "198.51.100.12", "active": "link_a"}
+    write_private(state / "bot-egress.json", canonical({"version": 1, "node_id": "local", "policy": policy}))
+    calls = {"link_a": 0, "link_b": 0}
+
+    def probe(role):
+        calls[role] += 1
+        if role == "link_b":
+            raise OSError("timeout")
+        return {"healthy": calls[role] >= 2}  # the first attempt is lost, the second answers
+    node.probe_vless_link = probe
+    assert node.probe_links() == {"link_a": True, "link_b": False}
+    assert calls == {"link_a": 2, "link_b": remote_node.LINK_CHECK_ATTEMPTS}
+
+
+def test_check_timing_tolerates_short_outages():
+    from app import remote_node
+    # A link is declared down only after about three minutes of failed rounds,
+    # and the foreign node waits longer than that before writing to Telegram.
+    assert remote_node.LINK_CHECK_INTERVAL == 60 and remote_node.LINK_CHECK_ATTEMPTS == 3
+    assert remote_node.ALERT_SILENCE > 3 * remote_node.LINK_CHECK_INTERVAL
+    assert remote_node.ALERT_STARTUP_GRACE > remote_node.ALERT_SILENCE

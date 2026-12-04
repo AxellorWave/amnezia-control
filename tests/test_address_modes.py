@@ -8,6 +8,7 @@ import pytest
 from test_cascade_bootstrap import fresh  # noqa: F401  (fixture used by console)
 from test_cascade_wizard import console, report  # noqa: F401
 from app import cascade_wizard as wizard
+from app import remote_node
 from app import node_reports
 from app.inventory import (Inventory, address_mode, endpoint_rows, link_roles, migrate, mode_for, node_roles)
 from app.remote_node import (STATE, VLESS_IMAGE, LinkHealth, Node, NodeError, canonical, validate_endpoints,
@@ -343,7 +344,8 @@ def test_single_link_health_never_switches_and_reports_all_links_unavailable():
 
 
 @pytest.mark.parametrize("declared,endpoints", [("two", TWO), ("one", ONE)])
-def test_monitor_with_one_link_never_attempts_failover(tmp_path, declared, endpoints):
+def test_monitor_with_one_link_never_attempts_failover(tmp_path, monkeypatch, declared, endpoints):
+    monkeypatch.setattr(remote_node, "LINK_RETRY_PAUSE", 0)
     node = Node(prefix=tmp_path, source=b"x")
     state = tmp_path / STATE.lstrip("/")
     write_private(state / "vless-gateway.json", canonical({"enabled": True}))
