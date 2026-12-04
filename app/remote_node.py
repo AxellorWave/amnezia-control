@@ -37,6 +37,9 @@ VLESS_IMAGE = "ghcr.io/sagernet/sing-box@sha256:c1e01e2d32bfae60218f9678e7367ed7
 VLESS_MARK = 44061
 VLESS_PORT = 443
 VLESS_HEALTH_PORT = 19090
+HY2_CAPABILITY = "hy2-udp-v1"
+UDP_MODES = ("auto", "vless", "hysteria2")  # auto: Hysteria2 while it passes checks, else UDP inside VLESS
+UDP_OUTBOUNDS = {"hysteria2": "hy2-out", "vless": "service-out"}
 NETWORKD_ROUTING = ("# managed amnezia-control routing\n[Network]\n"
                     "ManageForeignRoutingPolicyRules=no\nManageForeignRoutes=no\n")
 RESOURCE_CAPABILITY = "resources-v1"
@@ -181,7 +184,7 @@ LINK_CHECK_INTERVAL = 60  # seconds between rounds; a link is down after three f
 LINK_CHECK_ATTEMPTS = 3   # one round fails only when every attempt fails
 LINK_RETRY_PAUSE = 3
 LINK_EVENT_KINDS = ("link_unavailable", "link_recovered", "link_switched", "link_switch_failed",
-                    "all_links_unavailable", "link_path_recovered")
+                    "all_links_unavailable", "link_path_recovered", "udp_fallback", "udp_restored")
 LINK_EVENTS_KEPT = 100
 
 
@@ -309,6 +312,16 @@ def vless_socks_port(role):
     return 10901 if role == "link_a" else 10902
 
 
+def hy2_probe_port(role):
+    """Local SOCKS port whose UDP always goes over the link's Hysteria2 path."""
+    return vless_socks_port(role) + 10
+
+
+def udp_control_port(role):
+    """Loopback sing-box API that picks the UDP path without restarting the link."""
+    return vless_socks_port(role) + 20
+
+
 def tcp_listener_conflict(output, address):
     """ss -H -lnt includes a wildcard peer even for address-bound listeners."""
     for line in output.splitlines():
@@ -325,6 +338,8 @@ def validate_vless_payload(payload, local):
     fields = {"role", "endpoints", "port", "uuid", "server_name", "ca_certificate"}
     if not local:
         fields |= {"certificate", "key"}
+        if isinstance(payload, dict) and "hy2_certificate" in payload:
+            fields |= {"hy2_certificate", "hy2_key"}  # ECDSA: QUIC refuses the Ed25519 service key
     if isinstance(payload, dict) and "address_mode" in payload:
         fields |= {"address_mode"}
     if not isinstance(payload, dict) or set(payload) != fields:
@@ -340,39 +355,91 @@ def validate_vless_payload(payload, local):
         raise NodeError("invalid_vless_config")
     if not re.fullmatch(r"node-[a-f0-9-]{36}\.amnezia\.internal", payload["server_name"]):
         raise NodeError("invalid_vless_config")
-    for field in ("ca_certificate",) if local else ("ca_certificate", "certificate", "key"):
+    for field in ("ca_certificate",) if local else ("ca_certificate", "certificate", "key") + (("hy2_certificate", "hy2_key") if "hy2_certificate" in payload else ()):
         if not isinstance(payload[field], str) or not 100 <= len(payload[field]) <= 16384 or "\x00" in payload[field]:
             raise NodeError("invalid_vless_identity")
     return payload
 
 
-def vless_config(payload, *, local):
-    """Fixed structured service configuration; no caller-supplied proxy rules."""
+def vless_config(payload, *, local, hy2=True):
+    """Fixed structured service configuration; no caller-supplied proxy rules.
+
+    TCP always goes over VLESS/TLS. On the controller host UDP from the tunnel
+    goes through the `udp-path` selector: Hysteria2 (QUIC, no head-of-line
+    blocking behind TCP) or XUDP inside VLESS. The selector is switched at
+    runtime through the loopback API, so a switch never restarts the link.
+    The foreign side listens for Hysteria2 on the same address and port over
+    UDP, unless that UDP port is taken (`hy2=False`).
+    """
     validate_vless_payload(payload, local)
     role = payload["role"]
+    tls = {"enabled": True, "server_name": payload["server_name"], "insecure": False,
+           "certificate_path": "/etc/sing-box/ca.crt"}
+    obfs = {"type": "salamander", "password": payload["uuid"]}
+    experimental = None
     if local:
+        user = [{"username": "controller", "password": payload["uuid"]}]
         inbounds = [{"type": "tun", "tag": "service-tun", "interface_name": vless_interface(role),
                      "address": [vless_address(role)], "mtu": 1500, "auto_route": False,
                      "auto_redirect": False, "dns_mode": "disabled", "stack": "system"},
                     {"type": "socks", "tag": "service-probe", "listen": "127.0.0.1",
-                     "listen_port": vless_socks_port(role),
-                     "users": [{"username": "controller", "password": payload["uuid"]}]}]
-        outbound = {"type": "vless", "tag": "service-out", "server": payload["endpoints"][role],
-                    "server_port": payload["port"], "uuid": payload["uuid"], "packet_encoding": "xudp",
-                    "routing_mark": VLESS_MARK, "connect_timeout": "5s",
-                    "tls": {"enabled": True, "server_name": payload["server_name"],
-                            "insecure": False, "min_version": "1.3", "certificate_path": "/etc/sing-box/ca.crt"}}
+                     "listen_port": vless_socks_port(role), "users": user},
+                    {"type": "socks", "tag": "hy2-probe", "listen": "127.0.0.1",
+                     "listen_port": hy2_probe_port(role), "users": user}]
+        outbounds = [{"type": "vless", "tag": "service-out", "server": payload["endpoints"][role],
+                      "server_port": payload["port"], "uuid": payload["uuid"], "packet_encoding": "xudp",
+                      "routing_mark": VLESS_MARK, "connect_timeout": "5s",
+                      "tls": dict(tls, min_version="1.3")},
+                     {"type": "hysteria2", "tag": "hy2-out", "server": payload["endpoints"][role],
+                      "server_port": payload["port"], "password": payload["uuid"], "obfs": obfs,
+                      "routing_mark": VLESS_MARK, "connect_timeout": "5s",
+                      "tls": dict(tls, alpn=["h3"])},
+                     # Starts inside VLESS: Hysteria2 is used only after it passed checks.
+                     {"type": "selector", "tag": "udp-path", "outbounds": ["service-out", "hy2-out"],
+                      "default": "service-out", "interrupt_exist_connections": False}]
+        rules = [{"inbound": ["service-probe"], "ip_version": 4, "network": ["tcp", "udp"],
+                  "action": "route", "outbound": "service-out"},
+                 {"inbound": ["hy2-probe"], "ip_version": 4, "network": ["udp"],
+                  "action": "route", "outbound": "hy2-out"},
+                 {"inbound": ["service-tun"], "ip_version": 4, "network": ["tcp"],
+                  "action": "route", "outbound": "service-out"},
+                 {"inbound": ["service-tun"], "ip_version": 4, "network": ["udp"],
+                  "action": "route", "outbound": "udp-path"}]
+        experimental = {"clash_api": {"external_controller": "127.0.0.1:" + str(udp_control_port(role)),
+                                      "secret": payload["uuid"]}}
     else:
+        server = {"certificate_path": "/etc/sing-box/server.crt", "key_path": "/etc/sing-box/server.key"}
         inbounds = [{"type": "vless", "tag": "service-in", "listen": payload["endpoints"][role],
                      "listen_port": payload["port"], "users": [{"uuid": payload["uuid"]}],
-                     "tls": {"enabled": True, "min_version": "1.3",
-                             "certificate_path": "/etc/sing-box/server.crt", "key_path": "/etc/sing-box/server.key"}}]
-        outbound = {"type": "direct", "tag": "service-out", "inet4_bind_address": payload["endpoints"]["exit"],
-                    "connect_timeout": "5s"}
-    return {"log": {"level": "warn", "timestamp": True}, "inbounds": inbounds, "outbounds": [outbound],
-            "route": {"rules": [{"inbound": [item["tag"] for item in inbounds], "ip_version": 4,
-                                   "network": ["tcp", "udp"], "action": "route", "outbound": "service-out"},
-                                  {"action": "reject"}]}}
+                     "tls": dict(server, enabled=True, min_version="1.3")}]
+        if hy2 and "hy2_certificate" in payload:
+            inbounds.append({"type": "hysteria2", "tag": "service-hy2", "listen": payload["endpoints"][role],
+                             "listen_port": payload["port"], "users": [{"name": "controller", "password": payload["uuid"]}],
+                             "obfs": obfs, "tls": {"enabled": True, "alpn": ["h3"], "certificate_path": "/etc/sing-box/hy2.crt",
+                                                   "key_path": "/etc/sing-box/hy2.key"}})
+        outbounds = [{"type": "direct", "tag": "service-out", "inet4_bind_address": payload["endpoints"]["exit"],
+                      "connect_timeout": "5s"}]
+        rules = [{"inbound": [item["tag"] for item in inbounds], "ip_version": 4,
+                  "network": ["tcp", "udp"], "action": "route", "outbound": "service-out"}]
+    config = {"log": {"level": "warn", "timestamp": True}, "inbounds": inbounds, "outbounds": outbounds,
+              "route": {"rules": rules + [{"action": "reject"}]}}
+    if experimental:
+        config["experimental"] = experimental
+    return config
+
+
+def udp_exchange(port, password, expected, exit_address):
+    """One UDP round trip through a local SOCKS port to the foreign health receiver."""
+    control, bound = socks_open(port, 3, password=password)
+    with control, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as datagram:
+        datagram.settimeout(3)
+        nonce = os.urandom(16)
+        packet = b"\x00\x00\x00\x01" + socket.inet_aton("127.0.0.1") + VLESS_HEALTH_PORT.to_bytes(2, "big") + nonce
+        datagram.sendto(packet, bound)
+        result, _ = datagram.recvfrom(2048)
+        body = json.loads(result[10:])
+        return (body.get("node_id") == expected and body.get("source") == exit_address
+                and body.get("nonce") == nonce.hex())
 
 
 def socks_open(port, command, *, target="127.0.0.1", target_port=VLESS_HEALTH_PORT, password=None):
@@ -692,7 +759,7 @@ class Node:
         # All remote/foreign nodes still require globally unique UUID identities.
         node_id = "local" if request["node_id"] == "local" else str(uuid.UUID(request["node_id"]))
         operation_id = str(uuid.UUID(request["operation_id"]))
-        if request["operation"] not in ("bootstrap", "configure_awg", "adopt_awg", "configure_agent", "configure_vless_link", "activate_vless_links", "probe_vless_link", "probe_awg_link", "configure_bot_egress", "apply_user_policy", "probe_bot_egress", "routing_status", "status", "network_status", "probe_link", "resources", "purge_preview", "purge", "release", "unbind_preview", "unbind_foreign", "configure_alerts", "tune_host"):
+        if request["operation"] not in ("bootstrap", "configure_awg", "adopt_awg", "configure_agent", "configure_vless_link", "activate_vless_links", "probe_vless_link", "probe_awg_link", "configure_bot_egress", "apply_user_policy", "probe_bot_egress", "routing_status", "status", "network_status", "probe_link", "resources", "purge_preview", "purge", "release", "unbind_preview", "unbind_foreign", "configure_alerts", "tune_host", "set_udp_mode"):
             raise NodeError("unsupported_operation")
         if not isinstance(request["payload"], dict):
             raise NodeError("invalid_request")
@@ -737,7 +804,7 @@ class Node:
                     raise NodeError("invalid_request")
                 return {"version": VERSION, "node_id": node_id, "fence": owner[1],
                         "capabilities": [REPORT_SOURCE_CAPABILITY, LINK_SETUP_CAPABILITY, BOT_EGRESS_CAPABILITY, USER_POLICY_CAPABILITY, VLESS_LINK_CAPABILITY, RESOURCE_CAPABILITY, PURGE_CAPABILITY,
-                                         UNBIND_CAPABILITY, ALERT_CAPABILITY, ADDRESS_MODE_CAPABILITY, TUNING_CAPABILITY]}
+                                         UNBIND_CAPABILITY, ALERT_CAPABILITY, ADDRESS_MODE_CAPABILITY, TUNING_CAPABILITY, HY2_CAPABILITY]}
             if request["operation"] == "release":
                 return self.release(db, node_id, request)
             if request["operation"] == "purge_preview":
@@ -777,6 +844,9 @@ class Node:
                 return self.probe_vless_link(request["payload"]["role"])
             if request["operation"] == "probe_bot_egress":
                 return self.probe_bot_egress(node_id, request["payload"])
+            if request["operation"] == "set_udp_mode":
+                # A preference of the controller host, applied at once and by the watchdog.
+                return self.set_udp_mode(node_id, request["payload"])
             payload_hash = digest(canonical({"operation": request["operation"], "payload": request["payload"]}))
             previous = db.execute("SELECT hash, state, result FROM operations WHERE id=?", (operation_id,)).fetchone()
             if previous and previous[0] != payload_hash:
@@ -1109,21 +1179,31 @@ class Node:
             if not set(payload["endpoints"].values()) <= present:
                 raise NodeError("protected_exit_missing")
         if container is None:
-            port = vless_socks_port(role) if local else payload["port"]
-            occupied = self.runner.run(["ss", "-H", "-lnt", "sport", "=", str(port)])
-            if occupied.strip():
-                if local or tcp_listener_conflict(occupied, payload["endpoints"][role]):
-                    raise NodeError("vless_port_busy")
+            ports = (vless_socks_port(role), hy2_probe_port(role), udp_control_port(role)) if local else (payload["port"],)
+            for port in ports:
+                occupied = self.runner.run(["ss", "-H", "-lnt", "sport", "=", str(port)])
+                if occupied.strip():
+                    if local or tcp_listener_conflict(occupied, payload["endpoints"][role]):
+                        raise NodeError("vless_port_busy")
             if local and self.runner.run(["ip", "link", "show", "dev", name], optional=True) is not None:
                 raise NodeError("foreign_vless_interface")
-        config = vless_config(payload, local=local)
+        hy2 = True
+        if not local and not (container and old and old.get("hy2")):
+            # Hysteria2 shares the TCP port number over UDP. A UDP listener of
+            # another program keeps UDP inside VLESS instead of failing the link.
+            occupied = self.runner.run(["ss", "-H", "-lnu", "sport", "=", str(payload["port"])], optional=True) or ""
+            hy2 = not (occupied.strip() and tcp_listener_conflict(occupied, payload["endpoints"][role]))
+        config = vless_config(payload, local=local, hy2=hy2)
         files = {"config.json": canonical(config), "ca.crt": payload["ca_certificate"].encode()}
         if not local:
             files.update({"server.crt": payload["certificate"].encode(), "server.key": payload["key"].encode()})
+            if hy2 and "hy2_certificate" in payload:
+                files.update({"hy2.crt": payload["hy2_certificate"].encode(), "hy2.key": payload["hy2_key"].encode()})
         checksum = digest(canonical({key: digest(value) for key, value in files.items()}))
         metadata = {"node_id": node_id, "role": role, "endpoints": payload["endpoints"], "port": payload["port"],
                     "server_name": payload["server_name"], "digest": checksum,
-                    "uuid_hash": digest(payload["uuid"].encode()), "authority": digest(files["ca.crt"])}
+                    "uuid_hash": digest(payload["uuid"].encode()), "authority": digest(files["ca.crt"]),
+                    "hy2": hy2 and "hy2.crt" in files}
         if "address_mode" in payload:
             metadata["address_mode"] = payload["address_mode"]
         if container and old["digest"] == checksum and container.get("State", {}).get("Running"):
@@ -1140,6 +1220,8 @@ class Node:
             else:
                 context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
                 context.load_cert_chain(str(staged / "server.crt"), str(staged / "server.key"))
+                if "hy2.crt" in files:
+                    context.load_cert_chain(str(staged / "hy2.crt"), str(staged / "hy2.key"))
             self.runner.run(["docker", "run", "--rm", "-v", str(staged) + ":/etc/sing-box:ro", VLESS_IMAGE,
                              "check", "-c", "/etc/sing-box/config.json"], timeout=60)
         if not local:
@@ -1201,19 +1283,159 @@ class Node:
                 tcp = response.status == 200 and body.get("node_id") == expected and body.get("source") == metadata["endpoints"]["exit"]
             finally:
                 connection.close()
-            control, bound = socks_open(vless_socks_port(role), 3, password=password)
-            with control, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as datagram:
-                datagram.settimeout(3)
-                nonce = os.urandom(16)
-                packet = b"\x00\x00\x00\x01" + socket.inet_aton("127.0.0.1") + VLESS_HEALTH_PORT.to_bytes(2, "big") + nonce
-                datagram.sendto(packet, bound)
-                result, _ = datagram.recvfrom(2048)
-                body = json.loads(result[10:])
-                udp = (body.get("node_id") == expected and body.get("source") == metadata["endpoints"]["exit"]
-                       and body.get("nonce") == nonce.hex())
+            udp = udp_exchange(vless_socks_port(role), password, expected, metadata["endpoints"]["exit"])
         except (OSError, ValueError, http.client.HTTPException):
             pass
         return {"role": role, "transport": "vless", "healthy": tcp and udp, "tcp": tcp, "udp": udp}
+
+    def _udp_link(self, role):
+        """(metadata, config) of a running link that has the Hysteria2 UDP path, else None."""
+        metadata_path = self.path(STATE + "/vless/" + role + ".json")
+        config_path = self.path(STATE + "/vless/" + role + "/config.json")
+        if not metadata_path.exists() or not config_path.exists():
+            return None
+        config = json.loads(config_path.read_text())
+        if "udp-path" not in {item.get("tag") for item in config.get("outbounds", [])}:
+            return None  # Configured before Hysteria2; reconfiguring the link adds it.
+        container = self._owned_vless("local", role)
+        if not container or not container.get("State", {}).get("Running"):
+            return None
+        return json.loads(metadata_path.read_text()), config
+
+    def probe_hy2_link(self, role):
+        link = self._udp_link(role)
+        if link is None:
+            return None
+        metadata, config = link
+        try:
+            return udp_exchange(hy2_probe_port(role), config["inbounds"][1]["users"][0]["password"],
+                                metadata["server_name"][5:-len(".amnezia.internal")], metadata["endpoints"]["exit"])
+        except (OSError, ValueError):
+            return False
+
+    def probe_udp_paths(self):
+        """Hysteria2 path of each link checked like the link itself; None when not monitored."""
+        egress = self.path(STATE + "/bot-egress.json")
+        if not egress.exists() or not self._vless_enabled():
+            return None
+        roles = mode_links(policy_mode(json.loads(egress.read_text())["policy"]))
+        import concurrent.futures
+        def attempts(role):
+            for attempt in range(LINK_CHECK_ATTEMPTS):
+                if attempt:
+                    time.sleep(LINK_RETRY_PAUSE)
+                result = self.probe_hy2_link(role)
+                if result is None or result is True:
+                    return result
+            return False
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            checks = {role: pool.submit(attempts, role) for role in roles}
+            results = {}
+            for role, check in checks.items():
+                try:
+                    results[role] = check.result(timeout=LINK_CHECK_ATTEMPTS * 20)
+                except Exception:
+                    results[role] = False
+        return results
+
+    def udp_mode(self):
+        path = self.path(STATE + "/udp-mode.json")
+        try:
+            mode = json.loads(path.read_text()).get("mode") if path.exists() else "auto"
+        except ValueError:
+            mode = "auto"
+        return mode if mode in UDP_MODES else "auto"
+
+    def monitor_udp(self, now, results):
+        """Pick each link's UDP path from the mode and recent Hysteria2 checks; the lock is held.
+
+        In auto mode UDP moves to Hysteria2 after two good rounds and back inside
+        VLESS after three failed ones. The selection is (re)applied every round,
+        since a restarted link container starts on its default, VLESS.
+        """
+        if not results:
+            return []
+        mode = self.udp_mode()
+        path = self.path(STATE + "/udp-monitor.json")
+        try:
+            saved = json.loads(path.read_text()) if path.exists() else {}
+        except ValueError:
+            saved = {}
+        paths, events = {}, []
+        for role, healthy in results.items():
+            entry = dict(saved.get("paths", {}).get(role) or {})
+            failures, successes = int(entry.get("failures", 0)), int(entry.get("successes", 0))
+            down, seen = bool(entry.get("down", True)), bool(entry.get("seen", False))  # unproven until it passes
+            if healthy is None:
+                paths[role] = {"selected": None, "healthy": None}
+                continue
+            if healthy:
+                failures, successes = 0, min(2, successes + 1)
+                if down and successes >= 2:
+                    down = False
+                    if mode == "auto" and seen:  # the first success after setup is not a recovery
+                        events.append({"kind": "udp_restored", "role": role})
+                    seen = True
+            else:
+                failures, successes = min(3, failures + 1), 0
+                if not down and failures >= 3:
+                    down = True
+                    if mode == "auto":
+                        events.append({"kind": "udp_fallback", "role": role})
+            selected = mode if mode != "auto" else ("vless" if down else "hysteria2")
+            applied = self._select_udp(role, selected)
+            paths[role] = {"selected": selected if applied else None, "healthy": healthy,
+                           "failures": failures, "successes": successes, "down": down, "seen": seen}
+        write_private(path, canonical({"mode": mode, "paths": paths, "checked_at": now}))
+        if events:
+            configuration = json.loads(self.path(STATE + "/bot-egress.json").read_text())
+            self._record_link_events(events, now, configuration["policy"]["exit"])
+        return events
+
+    def _select_udp(self, role, selected):
+        link = self._udp_link(role)
+        if link is None:
+            return False
+        _, config = link
+        secret = config["experimental"]["clash_api"]["secret"]
+        headers = {"Authorization": "Bearer " + secret, "Content-Type": "application/json"}
+        target = UDP_OUTBOUNDS[selected]
+        connection = http.client.HTTPConnection("127.0.0.1", udp_control_port(role), timeout=3)
+        try:
+            connection.request("GET", "/proxies/udp-path", headers=headers)
+            response = connection.getresponse()
+            current = json.loads(response.read(65536)).get("now") if response.status == 200 else None
+            if current == target:
+                return True
+            connection.request("PUT", "/proxies/udp-path", body=json.dumps({"name": target}), headers=headers)
+            response = connection.getresponse()
+            response.read(65536)
+            return response.status == 204
+        except (OSError, ValueError, http.client.HTTPException):
+            return False
+        finally:
+            connection.close()
+
+    def set_udp_mode(self, node_id, payload):
+        if node_id != "local" or set(payload) != {"mode"} or payload["mode"] not in UDP_MODES:
+            raise NodeError("invalid_udp_mode")
+        mode = payload["mode"]
+        write_private(self.path(STATE + "/udp-mode.json"), canonical({"mode": mode}))
+        path = self.path(STATE + "/udp-monitor.json")
+        try:
+            saved = json.loads(path.read_text()) if path.exists() else {}
+        except ValueError:
+            saved = {}
+        paths = {}
+        for role in LINK_ROLES:
+            entry = dict(saved.get("paths", {}).get(role) or {})
+            if self._udp_link(role) is None:
+                continue
+            selected = mode if mode != "auto" else ("vless" if entry.get("down", True) else "hysteria2")
+            entry["selected"] = selected if self._select_udp(role, selected) else None
+            paths[role] = entry
+        write_private(path, canonical(dict(saved, mode=mode, paths=dict(saved.get("paths", {}), **paths))))
+        return {"mode": mode, "paths": {role: entry["selected"] for role, entry in paths.items()}}
 
     def activate_vless_links(self, node_id, payload):
         if (node_id != "local" or set(payload) != {"enabled", "active", "expected_exit"}
@@ -1558,6 +1780,12 @@ class Node:
     def reconcile_routing(self, *, check_links=False, now=None):
         # Probes take seconds; run them before taking the operation lock.
         results = self.probe_links() if check_links else None
+        udp = None
+        if check_links:
+            try:
+                udp = self.probe_udp_paths()
+            except Exception:
+                udp = None  # Never blocks link checks or routing repair.
         fd = os.open(self.state / 'operation.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         try:
             try:
@@ -1570,6 +1798,11 @@ class Node:
                     self.monitor_links(time.time() if now is None else now, results)
                 except Exception:
                     pass  # Monitoring never blocks routing repair.
+            if udp:
+                try:
+                    self.monitor_udp(time.time() if now is None else now, udp)
+                except Exception:
+                    pass
             if self.routing_intact():
                 return 'healthy'
             self.restore_egress('local', activate=True)

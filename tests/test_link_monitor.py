@@ -190,3 +190,71 @@ def test_check_timing_tolerates_short_outages():
     assert remote_node.LINK_CHECK_INTERVAL == 60 and remote_node.LINK_CHECK_ATTEMPTS == 3
     assert remote_node.ALERT_SILENCE > 3 * remote_node.LINK_CHECK_INTERVAL
     assert remote_node.ALERT_STARTUP_GRACE > remote_node.ALERT_SILENCE
+
+
+@pytest.fixture
+def udp_node(node, monkeypatch):
+    node, state, applied = node
+    selected = {}
+    monkeypatch.setattr(node, "_udp_link", lambda role: ({}, {}))
+    def select(role, value):
+        selected[role] = value
+        return True
+    monkeypatch.setattr(node, "_select_udp", select)
+    return node, state, selected
+
+
+def test_udp_falls_back_into_vless_after_three_failures_and_returns(udp_node):
+    node, state, selected = udp_node
+    good, bad = {"link_a": True, "link_b": True}, {"link_a": False, "link_b": True}
+    assert node.monitor_udp(0, good) == [] and selected == {"link_a": "vless", "link_b": "vless"}  # not proven yet
+    assert node.monitor_udp(30, good) == [] and selected == {"link_a": "hysteria2", "link_b": "hysteria2"}
+    assert node.monitor_udp(60, bad) == [] and node.monitor_udp(120, bad) == []
+    assert selected["link_a"] == "hysteria2"  # two lost rounds are not enough
+    assert node.monitor_udp(180, bad) == [{"kind": "udp_fallback", "role": "link_a"}]
+    assert selected == {"link_a": "vless", "link_b": "hysteria2"}
+    assert node.monitor_udp(240, good) == [] and selected["link_a"] == "vless"
+    assert node.monitor_udp(300, good) == [{"kind": "udp_restored", "role": "link_a"}]
+    assert selected["link_a"] == "hysteria2"
+    kinds = [entry["kind"] for entry in json.loads((state / "link-events.json").read_text())]
+    assert kinds == ["udp_fallback", "udp_restored"]
+    saved = json.loads((state / "udp-monitor.json").read_text())
+    assert saved["mode"] == "auto" and saved["paths"]["link_a"]["selected"] == "hysteria2"
+
+
+def test_manual_udp_mode_wins_and_is_silent(udp_node):
+    node, state, selected = udp_node
+    result = node.set_udp_mode("local", {"mode": "vless"})
+    assert result == {"mode": "vless", "paths": {"link_a": "vless", "link_b": "vless"}}
+    for now in (0, 60, 120, 180):
+        assert node.monitor_udp(now, {"link_a": False, "link_b": True}) == []
+    assert selected == {"link_a": "vless", "link_b": "vless"}
+    node.set_udp_mode("local", {"mode": "hysteria2"})
+    assert selected == {"link_a": "hysteria2", "link_b": "hysteria2"}
+    node.set_udp_mode("local", {"mode": "auto"})
+    # Checks went on in manual mode: only link_b's Hysteria2 has passed them.
+    assert selected == {"link_a": "vless", "link_b": "hysteria2"}
+    for payload in ({"mode": "fast"}, {"mode": "auto", "extra": 1}, {}):
+        with pytest.raises(NodeError, match="invalid_udp_mode"):
+            node.set_udp_mode("local", payload)
+    with pytest.raises(NodeError, match="invalid_udp_mode"):
+        node.set_udp_mode(str(uuid.uuid4()), {"mode": "auto"})
+
+
+def test_links_without_hysteria2_are_left_alone(node, monkeypatch):
+    node, state, applied = node
+    monkeypatch.setattr(node, "_select_udp", lambda role, value: pytest.fail("no selector to switch"))
+    assert node.monitor_udp(0, {"link_a": None, "link_b": None}) == []
+    assert json.loads((state / "udp-monitor.json").read_text())["paths"]["link_a"]["selected"] is None
+
+
+def test_udp_texts_and_status_line(tmp_path):
+    from app import control_cli
+    assert "внутри VLESS" in node_reports.link_event_text("udp_fallback", {"role": "link_a"})
+    assert "LINK-B" in node_reports.link_event_text("udp_restored", {"role": "link_b"})
+    path = tmp_path / "udp-monitor.json"
+    path.write_text(json.dumps({"mode": "auto", "checked_at": 1, "paths": {
+        "link_a": {"selected": "hysteria2"}, "link_b": {"selected": "vless"}}}))
+    line = control_cli.udp_line(control_cli.udp_monitor(str(path)))
+    assert line == "  UDP (авто): LINK-A — Hysteria2, LINK-B — внутри VLESS"
+    assert control_cli.udp_monitor(str(tmp_path / "missing.json")) is None

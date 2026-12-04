@@ -104,7 +104,8 @@ class SecretVault:
         elif purpose == "awg_links":
             fields = required = {"link_a_ru", "link_a_foreign", "link_b_ru", "link_b_foreign"}
         elif purpose == "vless_links":
-            fields = required = {"server_name", "ca_certificate", "certificate", "key", "ca_key", "link_a", "link_b"}
+            required = {"server_name", "ca_certificate", "certificate", "key", "ca_key", "link_a", "link_b"}
+            fields = required | {"hy2_certificate", "hy2_key"}  # added to links set up before Hysteria2
         if not isinstance(credentials, dict) or set(credentials) - fields or required - set(credentials):
             raise ValueError("unsupported credential fields")
         if not all(isinstance(value, str) for value in credentials.values()):

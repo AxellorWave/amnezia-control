@@ -224,13 +224,33 @@ def node_view(node_id, *, revoke=False):
             rows.append([btn("Продолжить", f"srv:job:{pending[0]}", icon="play")])
         else:
             rows.append([btn("Проверить связь", f"srv:check:{node_id}", style="primary", icon="refresh")])
-            if (len(link_roles(address_mode(store.conn, node_id))) > 1 and store.conn.execute(
-                    "SELECT 1 FROM bot_egress_plans WHERE node_id=? AND checked_at IS NOT NULL", (node_id,)).fetchone()):
-                rows.append([btn("Выбрать канал A / B", f"srv:channels:{node_id}", icon="edit")])
+            if store.conn.execute(
+                    "SELECT 1 FROM bot_egress_plans WHERE node_id=? AND checked_at IS NOT NULL", (node_id,)).fetchone():
+                label = "Каналы A / B и UDP" if len(link_roles(address_mode(store.conn, node_id))) > 1 else "Путь UDP"
+                rows.append([btn(label, f"srv:channels:{node_id}", icon="edit")])
         rows += [[btn("Технические подробности", f"srv:tech:{node_id}", icon="edit")],
                  [btn("Серверы", "srv", icon="back")]]
         return text, kb(*rows)
     return _store_action(view)
+
+
+UDP_CHOICES = (("auto", "Авто"), ("hysteria2", "Всегда Hysteria2"), ("vless", "Всегда внутри VLESS"))
+
+
+def _udp_section(node_id):
+    from ..control_cli import UDP_PATH_NAMES, udp_monitor
+    state = udp_monitor()
+    mode = (state or {}).get("mode") or "auto"
+    text = ("<h3>UDP (звонки, игры, QUIC)</h3><p>TCP всегда идёт через VLESS. UDP идёт через Hysteria2: "
+            "без задержек из-за потерь TCP. В режиме «Авто», если Hysteria2 три проверки подряд не отвечает "
+            "(например, провайдер режет UDP), UDP уходит внутрь VLESS и возвращается, когда Hysteria2 снова работает.</p>")
+    if state and state["paths"]:
+        text += kv([("Канал " + role.upper().replace("_", "-"), UDP_PATH_NAMES.get(selected, "нет Hysteria2: нажми «Настроить соединение»"))
+                    for role, selected in sorted(state["paths"].items())])
+    else:
+        text += "<p>Сведений о UDP ещё нет: обнови исполнитель и настрой соединение заново.</p>"
+    rows = [[btn(("• " if value == mode else "") + label, f"srv:udp:{node_id}:{value}")] for value, label in UDP_CHOICES]
+    return text, rows
 
 
 def channels_view(node_id):
@@ -239,15 +259,18 @@ def channels_view(node_id):
         if not _current_foreign(store, node_id_checked):
             raise ValueError("unknown node")
         text = _connection_summary(store, node_id_checked)
+        udp_text, udp_rows = _udp_section(node_id_checked)
         if len(link_roles(address_mode(store.conn, node_id_checked))) < 2:
-            text += "<p>Канал связи один: выбирать и переключать нечего.</p>"
-            return text, kb([btn("Назад", f"srv:node:{node_id_checked}", icon="back")])
+            text += "<p>Канал связи один: выбирать канал нечего.</p>" + udp_text
+            return text, kb(*udp_rows, [btn("Назад", f"srv:node:{node_id_checked}", icon="back")])
         text += ("<p>Выбери канал связи России с Германией. Списки сервисов и постоянный EXIT сохраняются. "
                  "После подтверждения проверим выбранный путь перед изменением маршрута. "
                  "При переключении текущие соединения могут прерваться.</p>")
         endpoints = dict(store.conn.execute("SELECT role,address FROM node_endpoints WHERE node_id=?", (node_id_checked,)).fetchall())
         rows = [[btn(f"Через {label} · {endpoints[role]}", f"srv:channel:{node_id_checked}:{suffix}")]
                 for role, label, suffix in (("link_a", "A", "a"), ("link_b", "B", "b")) if role in endpoints]
+        text += udp_text
+        rows += udp_rows
         rows.append([btn("Назад", f"srv:node:{node_id_checked}", icon="back")])
         return text, kb(*rows)
     return _store_action(view)
@@ -273,6 +296,24 @@ async def cb_channel(cb):
             watch(cb.message, job_id, job_view)
     except (ValueError, KeyError, IndexError, SecretUnavailable):
         return await cb.answer("Каналы ещё не готовы или параметры изменились. Обнови состояние сервера.", show_alert=True)
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("srv:udp:"))
+@private_admin
+async def cb_udp(cb):
+    try:
+        values = cb.data.split(":")
+        node_id = str(uuid.UUID(values[2]))
+        if len(values) != 4 or values[3] not in {value for value, _ in UDP_CHOICES}:
+            raise ValueError("invalid udp mode")
+        from ..udp_mode import enqueue_udp_mode
+        job_id = await asyncio.to_thread(_store_action, lambda store: enqueue_udp_mode(
+            store, node_id, values[3], request_id=str(uuid.uuid4())))
+        await show(cb, *(await asyncio.to_thread(job_view, job_id)))
+        watch(cb.message, job_id, job_view)
+    except (ValueError, KeyError, IndexError, SecretUnavailable):
+        return await cb.answer("Не удалось сменить режим UDP. Обнови состояние сервера.", show_alert=True)
     await cb.answer()
 
 
@@ -403,6 +444,8 @@ STATE_NAMES = {"queued": "в очереди", "running": "выполняется
 def _job_title(job):
     if job["step"] == "check_connection":
         return "Проверка связи с Германией"
+    if job["step"] == "set_udp_mode":
+        return "Путь UDP до Германии"
     return {"inventory": "Проверка сервера", "bootstrap": "Настройка сервера",
             "adopt": "Подключение сервера", "configure_links": "Настройка связи с Германией",
             "apply_routes": "Настройка зарубежного выхода"}.get(job["operation"], "Настройка")
@@ -412,6 +455,7 @@ def _step_title(step):
     return {"pending": "Ожидаем запуска", "verify_host_key": "Проверь отпечаток SSH-сервера",
             "approve_setup": "Подтверди план настройки", "approve_links": "Подтверди настройку соединения",
             "approve_bot_egress": "Подтверди зарубежный выход", "check_connection": "Проверяем каналы и выходной адрес",
+            "set_udp_mode": "Применяем режим UDP на этом сервере",
             "check_selected_link": "Проверяем выбранный канал перед переключением",
             "inspect_vless_links": "Проверяем готовность серверов",
             "configure_vless_links": "Настраиваем защищённую связь с Германией",

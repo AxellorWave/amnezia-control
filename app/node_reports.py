@@ -150,7 +150,7 @@ def create_app(conn):
 
 
 LINK_EVENTS = {"link_unavailable", "link_recovered", "link_switched", "link_switch_failed",
-               "all_links_unavailable", "link_path_recovered"}
+               "all_links_unavailable", "link_path_recovered", "udp_fallback", "udp_restored"}
 LINK_NAMES = {"link_a": "LINK-A", "link_b": "LINK-B"}
 
 
@@ -195,6 +195,11 @@ def link_event_text(kind, details):
     if kind == "link_switched":
         return (f"{previous} не отвечал, трафик переведён на {active}. EXIT не менялся: {exit_address}. "
                 "Обратно автоматически не переключаю.")
+    if kind == "udp_fallback":
+        return (f"Hysteria2 через {role} не отвечает три проверки подряд: UDP (звонки, игры, QUIC) "
+                "временно идёт внутри VLESS. Сайты работают как прежде.")
+    if kind == "udp_restored":
+        return f"Hysteria2 через {role} снова работает, UDP вернулся на него."
     if kind == "link_switch_failed":
         return f"Переключиться не удалось, остаётся {active}. Проверь каналы в админке."
     if kind == "all_links_unavailable":
@@ -229,7 +234,9 @@ async def deliver_notifications(conn, bot, admin_ids, *, send=None):
               "link_switched": "Трафик переключён на резервный канал",
               "link_switch_failed": "Не удалось переключиться на резервный канал",
               "all_links_unavailable": "Каналы до зарубежного сервера недоступны",
-              "link_path_recovered": "Связь с зарубежным сервером восстановлена"}
+              "link_path_recovered": "Связь с зарубежным сервером восстановлена",
+              "udp_fallback": "UDP переведён внутрь VLESS",
+              "udp_restored": "UDP снова идёт через Hysteria2"}
     events = conn.execute("SELECT * FROM node_report_events WHERE delivered=0 ORDER BY created_at LIMIT 50").fetchall()
     for event in events:
         for admin_id in admin_ids:

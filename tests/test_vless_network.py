@@ -72,10 +72,11 @@ with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as u:
             for role in ('link_a', 'link_b'):
                 directory = tmp_path / (side + role)
                 directory.mkdir(mode=0o700)
-                for filename, body in (('ca.crt', identity['ca_certificate']), ('server.crt', identity['certificate']), ('server.key', identity['key'])):
+                for filename, body in (('ca.crt', identity['ca_certificate']), ('server.crt', identity['certificate']), ('server.key', identity['key']),
+                                       ('hy2.crt', identity['hy2_certificate']), ('hy2.key', identity['hy2_key'])):
                     (directory / filename).write_text(body)
                     (directory / filename).chmod(0o600)
-                config = vless_config(role_payload(desired, identity, role, local=local), local=local)
+                config = vless_config(role_payload(desired, identity, role, local=local, hy2=True), local=local)
                 config['log']['level'] = 'debug'
                 (directory / 'config.json').write_bytes(canonical(config))
                 (directory / 'config.json').chmod(0o600)
@@ -104,6 +105,13 @@ with s,socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as u:
         for port, role in ((10901, 'link_a'), (10902, 'link_b')):
             values = [json.loads(value) for value in docker('exec', ru, 'python3', '-c', socks_probe, str(port), identity[role]).splitlines()]
             assert all(value['node_id'] == node_id and value['source'] == endpoints['exit'] for value in values)
+        # UDP of each link also passes over its Hysteria2 path, to the same EXIT.
+        udp_probe = """import sys
+sys.path.insert(0,'/tmp');from helper import udp_exchange
+print(udp_exchange(int(sys.argv[1]),sys.argv[2],sys.argv[3],sys.argv[4]))
+"""
+        for port, role in ((10911, 'link_a'), (10912, 'link_b')):
+            assert docker('exec', ru, 'python3', '-c', udp_probe, str(port), identity[role], node_id, endpoints['exit']) == 'True'
         # A trusted CA alone must not accept a mismatched server identity.
         bad = tmp_path / 'wrong-name'
         bad.mkdir(mode=0o700)

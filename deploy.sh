@@ -394,6 +394,27 @@ for line in reversed(sys.stdin.read().splitlines()):
   return 0
 }
 
+# Каналы, настроенные до Hysteria2: один раз переписать оба конца, чтобы UDP шёл через QUIC.
+sync_udp_links() {
+  local cfg=/var/lib/amnezia-control/node/vless/link_a/config.json out
+  [[ -f "$cfg" ]] || return 0
+  grep -q '"udp-path"' "$cfg" && return 0
+  info "Каналы до зарубежного сервера можно перевести на UDP через Hysteria2: звонки, игры и QUIC"
+  info "перестанут ждать потерянные TCP-пакеты. Нужен открытый UDP-порт каналов (обычно 443/UDP)"
+  info "на LINK-адресах зарубежного сервера; если UDP закрыт, бот сам оставит UDP внутри VLESS."
+  info "Оба конца каналов перезапустятся: текущие соединения прервутся на несколько секунд."
+  if ! yes_no "Перенастроить каналы сейчас?" n; then
+    info "Позже: sudo bash $INSTALL_DIR/deploy.sh --update-executor и ответ «да» на этот вопрос."
+    return 0
+  fi
+  if out="$(manage_cli service-links-refresh 2>&1)"; then
+    ok "Каналы перенастроены; путь UDP виден в «Состоянии» и в боте: Серверы → Германия → Каналы и UDP"
+  else
+    warn "Каналы не перенастроены: $(printf '%s' "$out" | tail -1). Прежняя связь сохранена."
+  fi
+  return 0
+}
+
 summary() {
   local uname="${BOT_USERNAME:-}" data
   data="$(env_get "$INSTALL_DIR/.env" DATA_DIR | tr -d '"')"; data="${data:-$INSTALL_DIR/data}"
@@ -1276,7 +1297,9 @@ main() {
       need_root "$@"; installed || die "Установка не найдена."
       step "Обновление исполнителя на этом сервере"
       update_executor local
-      if yes_no "Обновить исполнитель и на зарубежном сервере?" n; then update_executor foreign; sync_foreign_alerts; fi
+      if yes_no "Обновить исполнитель и на зарубежном сервере?" n; then
+        if update_executor foreign; then sync_foreign_alerts; sync_udp_links; else sync_foreign_alerts; fi
+      fi
       sync_host_tuning
       return ;;
     "") ;;
