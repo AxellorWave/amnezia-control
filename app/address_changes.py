@@ -8,7 +8,7 @@ import json
 import time
 import uuid
 
-from .inventory import Inventory
+from .inventory import Inventory, address_mode, endpoint_rows
 from .node_reports import migrate as migrate_reports
 
 
@@ -31,15 +31,15 @@ def _state(conn, prompt_id):
     report = conn.execute("SELECT addresses,condition FROM node_reports WHERE node_id=?", (prompt[1],)).fetchone()
     if not report or report[1] != prompt[3]:
         raise Stale("reported addresses changed")
-    endpoints = {row[0]: {"address": row[1], "revision": row[2]} for row in conn.execute(
-        "SELECT role,address,revision FROM node_endpoints WHERE node_id=?", (prompt[1],))}
+    endpoints = endpoint_rows(conn, prompt[1])
     reported = set(json.loads(report[0]))
     if prompt[2] not in reported or prompt[2] in {entry["address"] for entry in endpoints.values()}:
         raise Stale("address is no longer new")
     missing = [role for role in ("exit", "link_a", "link_b")
                if role in endpoints and endpoints[role]["address"] not in reported]
     return {"id": prompt[0], "node_id": prompt[1], "address": prompt[2], "condition": prompt[3],
-            "endpoints": endpoints, "reported": sorted(reported), "missing": missing}
+            "endpoints": endpoints, "reported": sorted(reported), "missing": missing,
+            "mode": address_mode(conn, prompt[1])}
 
 
 def _active(conn, node_id):
@@ -61,6 +61,12 @@ def prompt_view(conn, node_id, condition, text):
     text += "<p>Не обнаружены: " + ", ".join(
         f"{LABELS[role]} <code>{esc(endpoints.get(role, '?'))}</code>" for role in missing) + ".</p>"
     text += "<p>Новые адреса: " + ", ".join(f"<code>{esc(row[1])}</code>" for row in prompts) + ".</p>"
+    mode = address_mode(conn, node_id)
+    if mode == "one":
+        text += ("<p>У сервера один адрес: он и EXIT, и LINK-A. Сменить его из бота нельзя — "
+                 "для другого адреса замени зарубежный сервер через меню управления.</p>")
+    elif mode == "two":
+        text += "<p>У сервера два адреса: резервного канала нет, LINK-A — единственный канал связи.</p>"
     text += "<p>Выбери, какую роль занимает каждый новый адрес. Перед изменением будет показан план.</p>"
     rows = []
     for prompt_id, address in prompts:
@@ -83,6 +89,8 @@ def plan(store, prompt_id, role):
     blocked = None
     if role == "exit":
         blocked = "exit_protected"
+    elif state["mode"] == "one":
+        blocked = "shared_exit"  # LINK-A is the EXIT address; changing it would move EXIT.
     elif active_transport(store.conn, state["node_id"]) != "vless":
         blocked = "awg_transport"
     elif busy:

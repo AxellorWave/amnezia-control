@@ -9,9 +9,11 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from .inventory import _transaction
-from .link_setup import _desired
+from .inventory import address_mode, link_roles
+from .link_setup import _desired, desired_links
 from .node_pki import _certificate, _name, _pem
-from .remote_node import VLESS_PORT, VLESS_LINK_CAPABILITY, VERSION, SERVICE_USER, canonical, vless_address
+from .remote_node import (ADDRESS_MODE_CAPABILITY, VLESS_PORT, VLESS_LINK_CAPABILITY, VERSION, SERVICE_USER,
+                          canonical, vless_address)
 from .node_setup import remote_call, SetupError
 from .server_inventory import configured_vault
 from .ssh import HostTrust, Target, connect, HostKeyChanged, SSHUnavailable
@@ -52,15 +54,21 @@ def role_payload(desired, identity, role, *, local):
               'server_name': identity['server_name'], 'ca_certificate': identity['ca_certificate']}
     if not local:
         result.update(certificate=identity['certificate'], key=identity['key'])
+    if desired.get('address_mode', 'three') != 'three':
+        # Declared explicitly: the executor accepts one link or a shared EXIT only then.
+        result['address_mode'] = desired['address_mode']
     return result
 
 
 def enqueue_vless(store, vault, node_id, *, action, active='link_a', request_id, port=VLESS_PORT):
     migrate(store.conn)
     node_id, request_id = str(uuid.UUID(node_id)), str(uuid.UUID(request_id))
-    if action not in ('prepare', 'connect', 'activate', 'rollback') or active not in ('link_a', 'link_b') or type(port) is not int or not 1 <= port <= 65535:
+    roles = link_roles(address_mode(store.conn, node_id))
+    if action not in ('prepare', 'connect', 'activate', 'rollback') or active not in roles or type(port) is not int or not 1 <= port <= 65535:
         raise ValueError('invalid service migration')
-    parameters = {role: {'port': port} for role in ('link_a', 'link_b')}
+    if action == 'rollback' and roles != ('link_a', 'link_b'):
+        raise ValueError('legacy AWG links exist only with three addresses')
+    parameters = {role: {'port': port} for role in roles}
     desired = _desired(store.conn, node_id, parameters)
     identifier = str(uuid.uuid5(uuid.UUID(request_id), 'vless-' + action))
     with store._write():
@@ -115,6 +123,8 @@ async def perform(store, job, vault_factory):
             status = await remote_call(connection, request, tick=tick)
             if status.get('node_id') != logical or status.get('version') != VERSION or VLESS_LINK_CAPABILITY not in status.get('capabilities', []):
                 raise SetupError('node_update_required')
+            if 'address_mode' in desired and ADDRESS_MODE_CAPABILITY not in status.get('capabilities', []):
+                raise SetupError('node_update_required')  # An older executor would refuse one link.
             if operation == 'status':
                 return status
             if mutation:
@@ -129,12 +139,13 @@ async def perform(store, job, vault_factory):
     if plan['action'] in ('prepare', 'connect'):
         for logical in (job['node_id'], 'local'):
             await call(logical, 'status', {})
+        roles = desired_links(desired)
         for side, logical in enumerate((job['node_id'], 'local')):
-            for index, role in enumerate(('link_a', 'link_b')):
+            for index, role in enumerate(roles):
                 stage[:] = ['configure_vless_links', 20 + side * 25 + index * 10]
                 await call(logical, 'configure_vless_link', role_payload(desired, identity, role, local=logical == 'local'), mutation=True, key=role)
         stage[:] = ['verify_vless_links', 80]
-        for role in ('link_a', 'link_b'):
+        for role in roles:
             for attempt in range(5):
                 result = await call('local', 'probe_vless_link', {'role': role}, key=role)
                 if result.get('healthy') is True:
@@ -146,8 +157,11 @@ async def perform(store, job, vault_factory):
         with store._write():
             store._owned(job['id'], job['lease_token'], store.clock())
             store.conn.execute('UPDATE vless_gateways SET desired=? WHERE node_id=?', (json.dumps(desired, sort_keys=True), job['node_id']))
-            for role in ('link_a', 'link_b'):
-                store.conn.execute("INSERT OR IGNORE INTO gateway_links VALUES (?,?,?,?,'configured',NULL)",
+            for role in roles:
+                # A replaced (retired) node may still own the role row; the new node takes it over.
+                store.conn.execute("""INSERT INTO gateway_links VALUES (?,?,?,?,'configured',NULL)
+                    ON CONFLICT(role) DO UPDATE SET node_id=excluded.node_id,subnet=excluded.subnet,
+                    port=excluded.port,state='configured',checked_at=NULL WHERE gateway_links.node_id<>excluded.node_id""",
                                    (role, job['node_id'], str(ipaddress.IPv4Interface(vless_address(role)).network),
                                     desired['parameters'][role]['port']))
             store.conn.execute("UPDATE gateway_links SET state='transport_verified',checked_at=? WHERE node_id=?", (store.clock(), job['node_id']))
@@ -171,7 +185,7 @@ async def perform(store, job, vault_factory):
         enabled = plan['action'] in ('activate', 'connect')
         expected_exit = desired['endpoints']['exit']['address']
         paths = {}
-        for role in ('link_a', 'link_b'):
+        for role in desired_links(desired):
             probe = await call('local', 'probe_vless_link' if enabled else 'probe_awg_link', {'role': role}, key=role)
             paths[role] = probe.get('healthy') is True
         if not paths[plan['active']]:

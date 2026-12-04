@@ -94,8 +94,8 @@ def test_invalid_or_cancelled_role_selection_never_partially_assigns(console, mo
 
 @pytest.mark.parametrize('parameters,message', [
     ({'stamp':0},'свежая'),
-    ({'addresses':['8.8.8.8','8.8.4.4']},'три разных'),
-    ({'addresses':['8.8.8.8','8.8.4.4','10.0.0.1']},'три разных'),
+    ({'addresses':['10.0.0.1']},'публичный IPv4'),
+    ({'addresses':['8.8.8.8','8.8.4.4','10.0.0.1']},'публичный IPv4'),
     ({'privileged':False},'root'),
     ({'containers':[{'names':'ac-vless-a'}]},'перенос контроллера'),
 ])

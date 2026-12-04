@@ -6,7 +6,7 @@ import json
 import time
 import uuid
 
-from .inventory import _transaction, not_retired
+from .inventory import MODE_ROLES, _transaction, address_mode, endpoint_rows, link_roles, not_retired
 from .node_setup import remote_call, SetupError
 from .remote_node import VERSION, SERVICE_USER, LINK_SETUP_CAPABILITY, canonical
 from .server_inventory import configured_vault
@@ -47,11 +47,21 @@ def _desired(conn, node_id, parameters):
         if not host or not host["trusted_key"] or not service or service[0] != "ready":
             raise ValueError("both executors require verified service SSH access")
         hosts[logical] = host["revision"]
-    endpoints = {row[0]: {"address": row[1], "revision": row[2]} for row in conn.execute(
-        "SELECT role,address,revision FROM node_endpoints WHERE node_id=?", (node_id,))}
-    if set(endpoints) != {"exit", "link_a", "link_b"}:
-        raise ValueError("all three endpoint roles are required")
-    return {"node_id": node_id, "hosts": hosts, "endpoints": endpoints, "parameters": parameters}
+    mode = address_mode(conn, node_id)
+    endpoints = endpoint_rows(conn, node_id)
+    expected = set(MODE_ROLES[mode]) | set(link_roles(mode))
+    if set(endpoints) != expected:
+        raise ValueError("all endpoint roles of the address mode are required")
+    desired = {"node_id": node_id, "hosts": hosts, "endpoints": endpoints, "parameters": parameters}
+    if mode != "three":
+        # Absent for three addresses, so plans stored before modes existed still match.
+        desired["address_mode"] = mode
+    return desired
+
+
+def desired_links(desired):
+    """LINK roles of a stored plan, in order."""
+    return link_roles(desired.get("address_mode", "three"))
 
 
 def enqueue_links(store, vault, node_id, *, request_id, subnet_a="10.252.0.0/30", subnet_b="10.252.0.4/30", port_a=51821, port_b=51822):
@@ -65,6 +75,8 @@ def enqueue_links(store, vault, node_id, *, request_id, subnet_a="10.252.0.0/30"
     parameters = {"link_a": {"subnet": str(subnets[0]), "port": port_a, "mark": 44001},
                   "link_b": {"subnet": str(subnets[1]), "port": port_b, "mark": 44002}}
     desired = _desired(store.conn, node_id, parameters)
+    if "address_mode" in desired:
+        raise ValueError("legacy AWG links require three addresses; use VLESS links")
     plan_id = str(uuid.uuid5(uuid.UUID(request_id), "awg-links"))
     with store._write():
         gateway = store.conn.execute("SELECT * FROM gateway_state WHERE singleton=1").fetchone()

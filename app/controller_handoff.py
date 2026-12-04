@@ -228,10 +228,19 @@ def _target_matches(state, receipt):
         raise MigrationError('Финальный пакет предназначен другому подготовленному узлу')
 
 
+def _optional_rows(conn, table):
+    # Packages made before address modes existed have no such table: three addresses.
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+        return []
+    return _rows(conn, table)
+
+
 def _compatible(source, target, root):
     for table in CONFIGURATION:
         if _rows(source, table) != _rows(target, table):
             raise MigrationError('Служебные настройки или маршрутизация изменились. Подготовь новый черновик.')
+    if _optional_rows(source, 'node_address_modes') != _optional_rows(target, 'node_address_modes'):
+        raise MigrationError('Служебные настройки или маршрутизация изменились. Подготовь новый черновик.')
     for table, fields in (('vless_gateways', 'node_id,identity_ref,state'), ('gateway_state', 'node_id,identity_ref,parameters')):
         if source.execute(f'SELECT {fields} FROM {table}').fetchall() != target.execute(f'SELECT {fields} FROM {table}').fetchall():
             raise MigrationError('Идентичность межсерверной связи изменилась')
@@ -448,7 +457,8 @@ async def verify_paths(conn):
     credentials = configured_vault().get(row[0], node_id='local', purpose='ssh_service')
     desired = _desired_network(conn)
     async with connect(Target(host['address'], host['port'], SERVICE_USER), host['trusted_key'], credentials) as connection:
-        for operation, payload in [('probe_vless_link', {'role': role}) for role in ('link_a', 'link_b')] + [('probe_bot_egress', {})]:
+        from .link_setup import desired_links
+        for operation, payload in [('probe_vless_link', {'role': role}) for role in desired_links(desired)] + [('probe_bot_egress', {})]:
             result = await remote_call(connection, {'version': VERSION, 'node_id': 'local', 'operation_id': str(uuid.uuid4()),
                                                   'fence': 1, 'operation': operation, 'payload': payload})
             if (operation == 'probe_vless_link' and not result.get('healthy')) or (operation == 'probe_bot_egress' and result.get('address') != desired['endpoints']['exit']['address']):

@@ -165,10 +165,24 @@ def enqueue_stage(store, identifier, stage, producer, *, refresh=False):
 
 
 def endpoints(conn, node):
-    values = dict(conn.execute('SELECT role,address FROM node_endpoints WHERE node_id=?', (node,)).fetchall())
-    if set(values) != {'exit', 'link_a', 'link_b'} or len(set(values.values())) != 3:
-        raise ReplacementError('У нового сервера не назначены три роли адресов')
+    """role -> address of the new node; LINK-B is absent with one or two addresses."""
+    from .inventory import address_mode, mode_for, node_roles
+    values = node_roles(conn, node)
+    try:
+        if mode_for(values) != address_mode(conn, node):
+            raise ValueError()
+    except ValueError:
+        raise ReplacementError('У нового сервера не назначены роли адресов') from None
     return values
+
+
+def _unbind_payload(values, **fields):
+    from .inventory import mode_for
+    mode = mode_for(values)
+    payload = dict(fields, endpoints=values)
+    if mode != 'three':
+        payload['address_mode'] = mode
+    return payload
 
 
 def _local_call(store, vault, operation, payload, **kwargs):
@@ -194,7 +208,7 @@ def local_ready(store, vault, **kwargs):
 
 
 def unbind_preview(store, vault, values, **kwargs):
-    result = _local_call(store, vault, 'unbind_preview', {'endpoints': values}, **kwargs)
+    result = _local_call(store, vault, 'unbind_preview', _unbind_payload(values), **kwargs)
     if result.get('node_id') != 'local' or not re.fullmatch(r'[0-9a-f]{16}', str(result.get('token'))):
         raise ReplacementError('Российский сервер вернул неожиданный ответ')
     return result
@@ -205,7 +219,7 @@ def unbind(store, vault, identifier, token, values, **kwargs):
         raise ReplacementError('Неверный токен предпросмотра')
     # The intent is durable before the host changes: a re-run continues forward.
     _set(store, identifier, ('preparing', 'unbinding'), state='unbinding')
-    result = _local_call(store, vault, 'unbind_foreign', {'token': token, 'endpoints': values}, **kwargs)
+    result = _local_call(store, vault, 'unbind_foreign', _unbind_payload(values, token=token), **kwargs)
     if result.get('node_id') != 'local':
         raise ReplacementError('Российский сервер вернул неожиданный ответ')
     return result

@@ -16,7 +16,7 @@ from .. import detect
 from ..config import DB_PATH
 from ..jobs import JobStore
 from ..job_progress import watch
-from ..inventory import not_retired
+from ..inventory import address_mode, link_roles, node_roles, not_retired
 from ..server_inventory import approval_details, approve_inventory, configured_vault
 from ..ssh import SSHUnavailable
 from ..ui import btn, em, esc, kb, kv, show, fmt_bytes
@@ -157,9 +157,14 @@ def _checked_label(healthy, stamp):
     return f"{em('warn')} не удалось проверить"
 
 
+MODE_SUMMARY = {"two": "Режим: два адреса (EXIT и LINK-A). Резервного канала нет.",
+                "one": "Режим: один адрес — он и EXIT, и LINK-A. Резервного канала нет, EXIT совпадает с адресом связи."}
+
+
 def _connection_summary(store, node_id):
-    endpoints = dict(store.conn.execute("SELECT role,address FROM node_endpoints WHERE node_id=?", (node_id,)).fetchall())
-    paths = {"link_a": None, "link_b": None}
+    mode = address_mode(store.conn, node_id)
+    endpoints = node_roles(store.conn, node_id)
+    paths = {role: None for role in link_roles(mode)}
     stamp, exit_state, active = None, "unknown", "link_a"
     proof = store.conn.execute("SELECT desired,checked_at FROM bot_egress_plans WHERE node_id=? AND checked_at IS NOT NULL ORDER BY checked_at DESC LIMIT 1", (node_id,)).fetchone()
     if proof:
@@ -174,15 +179,19 @@ def _connection_summary(store, node_id):
         paths.update({row[0]: True if row[1] == "transport_verified" else None for row in links})
         if proof and proof[1] and (stamp is None or abs(proof[1] - stamp) < 90):
             exit_state = "verified"
-    reserve = "link_b" if active == "link_a" else "link_a"
+    reserve = next((role for role in link_roles(mode) if role != active), None)
     text = "<h3>🇩🇪 Германия · зарубежный выход</h3>"
     from ..vless_links import active_transport
     text += "<p>Связь с Германией: " + ("VLESS / TCP" if active_transport(store.conn, node_id) == "vless" else "AmneziaWG / UDP") + ".</p>"
-    text += kv([("Активный канал " + active.upper().replace("_", "-"),
-                 f"<code>{esc(endpoints.get(active, 'не назначен'))}</code><br/>" + _checked_label(paths.get(active), stamp)),
-                ("Резервный канал " + reserve.upper().replace("_", "-"),
-                 f"<code>{esc(endpoints.get(reserve, 'не назначен'))}</code><br/>" + _checked_label(paths.get(reserve), stamp)),
-                ("Постоянный выход", _checked_label(True if exit_state == "verified" else False if exit_state == "mismatch" else None, stamp))])
+    if mode in MODE_SUMMARY:
+        text += f"<p>{MODE_SUMMARY[mode]}</p>"
+    items = [((("Активный канал " if reserve else "Канал ") + active.upper().replace("_", "-")),
+              f"<code>{esc(endpoints.get(active, 'не назначен'))}</code><br/>" + _checked_label(paths.get(active), stamp))]
+    if reserve:
+        items.append(("Резервный канал " + reserve.upper().replace("_", "-"),
+                      f"<code>{esc(endpoints.get(reserve, 'не назначен'))}</code><br/>" + _checked_label(paths.get(reserve), stamp)))
+    items.append(("Постоянный выход", _checked_label(True if exit_state == "verified" else False if exit_state == "mismatch" else None, stamp)))
+    text += kv(items)
     if endpoints.get("exit"):
         text += f"<p>Выходной IP: <code>{esc(endpoints['exit'])}</code></p>"
     if stamp:
@@ -215,7 +224,8 @@ def node_view(node_id, *, revoke=False):
             rows.append([btn("Продолжить", f"srv:job:{pending[0]}", icon="play")])
         else:
             rows.append([btn("Проверить связь", f"srv:check:{node_id}", style="primary", icon="refresh")])
-            if store.conn.execute("SELECT 1 FROM bot_egress_plans WHERE node_id=? AND checked_at IS NOT NULL", (node_id,)).fetchone():
+            if (len(link_roles(address_mode(store.conn, node_id))) > 1 and store.conn.execute(
+                    "SELECT 1 FROM bot_egress_plans WHERE node_id=? AND checked_at IS NOT NULL", (node_id,)).fetchone()):
                 rows.append([btn("Выбрать канал A / B", f"srv:channels:{node_id}", icon="edit")])
         rows += [[btn("Технические подробности", f"srv:tech:{node_id}", icon="edit")],
                  [btn("Серверы", "srv", icon="back")]]
@@ -229,6 +239,9 @@ def channels_view(node_id):
         if not _current_foreign(store, node_id_checked):
             raise ValueError("unknown node")
         text = _connection_summary(store, node_id_checked)
+        if len(link_roles(address_mode(store.conn, node_id_checked))) < 2:
+            text += "<p>Канал связи один: выбирать и переключать нечего.</p>"
+            return text, kb([btn("Назад", f"srv:node:{node_id_checked}", icon="back")])
         text += ("<p>Выбери канал связи России с Германией. Списки сервисов и постоянный EXIT сохраняются. "
                  "После подтверждения проверим выбранный путь перед изменением маршрута. "
                  "При переключении текущие соединения могут прерваться.</p>")
@@ -288,10 +301,15 @@ def technical_node_view(node_id, *, revoke=False):
         name, url, ready, confirmation = _agent_target(store, node_id)
         text = f"<h3>{esc(name)}</h3><p>Исходящая служебная связь Германия → РФ.</p>"
         rows = []
-        endpoints = store.conn.execute("SELECT role,address,state FROM node_endpoints WHERE node_id=? ORDER BY role", (node_id,)).fetchall()
-        for endpoint in endpoints:
-            role = {"exit": "EXIT (защищён)", "link_a": "LINK-A", "link_b": "LINK-B"}[endpoint["role"]]
-            text += f"<p>{role}: <code>{esc(endpoint['address'])}</code>.</p>"
+        mode = address_mode(store.conn, node_id)
+        endpoints = node_roles(store.conn, node_id)
+        labels = {"exit": "EXIT (защищён)" if mode != "one" else "EXIT", "link_a": "LINK-A", "link_b": "LINK-B"}
+        for role in ("exit", "link_a", "link_b"):
+            if role in endpoints:
+                suffix = " (тот же адрес, что EXIT)" if mode == "one" and role == "link_a" else ""
+                text += f"<p>{labels[role]}: <code>{esc(endpoints[role])}</code>{suffix}.</p>"
+        if mode in MODE_SUMMARY:
+            text += f"<p>{MODE_SUMMARY[mode]}</p>"
         local_service = store.conn.execute("SELECT state FROM node_services WHERE node_id='local'").fetchone()
         if revoke:
             text += "<p>Отозвать все служебные TLS-сертификаты этого узла? Отчёты будут отклоняться до нового подключения агента.</p>"
@@ -393,7 +411,7 @@ def _job_title(job):
 def _step_title(step):
     return {"pending": "Ожидаем запуска", "verify_host_key": "Проверь отпечаток SSH-сервера",
             "approve_setup": "Подтверди план настройки", "approve_links": "Подтверди настройку соединения",
-            "approve_bot_egress": "Подтверди зарубежный выход", "check_connection": "Проверяем оба канала и выходной адрес",
+            "approve_bot_egress": "Подтверди зарубежный выход", "check_connection": "Проверяем каналы и выходной адрес",
             "check_selected_link": "Проверяем выбранный канал перед переключением",
             "inspect_vless_links": "Проверяем готовность серверов",
             "configure_vless_links": "Настраиваем защищённую связь с Германией",
@@ -623,9 +641,12 @@ def address_plan_view(prompt_id, role):
         label = changes.LABELS[role]
         text = f"<h2>{em('server')} Новый адрес Германии</h2>"
         items = []
-        for key in ("exit", "link_a", "link_b"):
+        shared = details["mode"] == "one"
+        for key in ("exit", "link_a", "link_b") if details["mode"] == "three" else ("exit", "link_a"):
             entry = details["endpoints"].get(key)
-            if key == role:
+            if shared and key == "link_a":
+                value = "тот же адрес, что EXIT"
+            elif key == role:
                 value = f"<code>{esc(details['old'])}</code> → <code>{esc(details['new'])}</code>"
             elif not entry:
                 value = "не назначен"
@@ -642,13 +663,21 @@ def address_plan_view(prompt_id, role):
                      "прервётся, внешний IP всех зарубежных назначений изменится.</p>"
                      "<p>Автоматическая замена EXIT запрещена. Из бота она сейчас недоступна: база и исполнители "
                      "узлов защищают EXIT от изменения. Нужна отдельная процедура переноса EXIT.</p>")
+            if shared:
+                text += ("<p>У сервера один адрес: он же LINK-A. Чтобы перейти на другой адрес, замени "
+                         "зарубежный сервер через меню управления.</p>")
         else:
             channel = role[-1].upper()
+            checked = ("Затем оба канала проверяются, и активным остаётся канал "
+                       f"{esc(changes.LABELS[details['active']])}." if details["mode"] == "three" else
+                       "Затем канал проверяется; резервного канала нет, поэтому до проверки зарубежные сайты недоступны.")
             text += (f"<p>{label} {esc(details['old'])} → {esc(details['new'])}: VLESS-канал {channel} будет "
-                     "пересоздан на новом адресе на обоих серверах. Затем оба канала проверяются, и активным "
-                     f"остаётся канал {esc(changes.LABELS[details['active']])}. EXIT не меняется. "
+                     f"пересоздан на новом адресе на обоих серверах. {checked} EXIT не меняется. "
                      "Соединения через этот канал могут кратковременно прерваться.</p>")
-            if details["blocked"] == "awg_transport":
+            if details["blocked"] == "shared_exit":
+                text += ("<p>У сервера один адрес: он и EXIT, и LINK-A. Сменить его из бота нельзя — "
+                         "замени зарубежный сервер через меню управления.</p>")
+            elif details["blocked"] == "awg_transport":
                 text += ("<p>Связь с Германией работает через AmneziaWG, ключи которого привязаны к прежним адресам. "
                          "Замена LINK из бота доступна только для VLESS-каналов.</p>")
             elif details["blocked"] == "busy":

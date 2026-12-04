@@ -151,11 +151,41 @@ def _take_over(store, node, cache):
     return bool(result)
 
 
+ROLE_LABELS = {'exit': 'EXIT', 'link_a': 'LINK-A', 'link_b': 'LINK-B'}
+MODE_TEXT = {
+    'three': ('Режим «три адреса» (рекомендуется): EXIT — постоянный выход к сайтам, LINK-A и LINK-B — '
+              'адреса связи с Россией. Если активный канал перестанет работать, трафик сам перейдёт на резервный. '
+              'EXIT резервом не становится и не меняется.'),
+    'two': ('Режим «два адреса»: EXIT — постоянный выход к сайтам, второй адрес — LINK-A, единственный канал связи '
+            'с Россией. Резервного канала нет: если LINK-A перестанет работать, зарубежные сайты и связь бота с '
+            'Telegram будут недоступны, пока канал не восстановится или LINK-A не будет заменён.'),
+    'one': ('Режим «один адрес»: один и тот же IPv4 будет и EXIT, и LINK-A. Резервного канала нет: если канал '
+            'перестанет работать, зарубежные сайты и связь бота с Telegram будут недоступны. EXIT не отделён от '
+            'входящих подключений из России: адрес выхода совпадает с адресом связи. Сменить адрес канала, '
+            'сохранив EXIT, в этом режиме нельзя.'),
+}
+
+
+def roles_text(values):
+    return ', '.join(f'{ROLE_LABELS[role]} {values[role]}' for role in ('exit', 'link_a', 'link_b') if role in values)
+
+
+def _choose(addresses, title, taken=()):
+    value = input(title + ': ').strip()
+    if value not in addresses or value in taken:
+        raise WizardError('Выбери разные адреса из обнаруженного списка')
+    return value
+
+
 def _roles(store, node, inventory_job, *, taken_over=False):
-    from .inventory import Inventory
-    roles = dict(store.conn.execute('SELECT role,address FROM node_endpoints WHERE node_id=?', (node,)))
+    from .inventory import Inventory, address_mode, mode_for, node_roles
+    roles = node_roles(store.conn, node)
     if roles:
-        if set(roles) != {'exit', 'link_a', 'link_b'} or len(set(roles.values())) != 3:
+        try:
+            valid = mode_for(roles) == address_mode(store.conn, node)
+        except ValueError:
+            valid = False
+        if not valid:
             raise WizardError('Сохранены неполные роли адресов; нужна отдельная проверка администратора')
         print('Сохранённые роли: ' + json.dumps(roles, ensure_ascii=False), flush=True)
         return
@@ -167,29 +197,42 @@ def _roles(store, node, inventory_job, *, taken_over=False):
     if not report.get('privileged'):
         raise WizardError('Нужны root или проверенные права sudo')
     addresses = sorted(set(str(ipaddress.IPv4Address(value)) for value in report.get('public_ipv4', [])))
-    if len(addresses) < 3 or any(not ipaddress.IPv4Address(value).is_global for value in addresses):
-        raise WizardError('Этот мастер требует три разных публичных IPv4 на зарубежном VPS. '
-                         'Адреса за NAT и тарифы с одним/двумя IP требуют отдельной настройки.')
+    if not addresses or any(not ipaddress.IPv4Address(value).is_global for value in addresses):
+        raise WizardError('На зарубежном VPS не найден публичный IPv4 на интерфейсах. '
+                         'Адреса за NAT требуют отдельной настройки.')
     names = {item.get('names') for item in report.get('containers', [])}
     if not taken_over and names & {'ac-vless-a', 'ac-vless-b'} and not store.conn.execute('SELECT 1 FROM vless_gateways WHERE node_id=?', (node,)).fetchone():
         raise WizardError('На зарубежном сервере уже есть управляемые каналы. Для сохранения их идентичности '
                          'используй перенос контроллера с зашифрованным пакетом, а не новую установку.')
     print('Обнаруженные публичные IPv4: ' + ', '.join(addresses), flush=True)
-    print('EXIT — постоянный выход к сайтам. LINK-A и LINK-B — адреса связи с Россией; EXIT резервом не становится.', flush=True)
+    mode = 'three' if len(addresses) >= 3 else 'two' if len(addresses) == 2 else 'one'
+    print(MODE_TEXT[mode], flush=True)
     selected = {}
-    for role, title in (('exit', 'Постоянный EXIT'), ('link_a', 'LINK-A'), ('link_b', 'LINK-B')):
-        value = input(title + ': ').strip()
-        if value not in addresses or value in selected.values():
-            raise WizardError('Выбери разные адреса из обнаруженного списка')
-        selected[role] = value
-    print('Роли: ' + json.dumps(selected, ensure_ascii=False), flush=True)
-    print('Проверь в панели хостера: каждый LINK можно заменить отдельно, сохраняя EXIT и данные VPS. '
-          'SSH и TCP 443 на LINK должны быть разрешены внешним firewall.', flush=True)
-    if not _yes('Назначить эти роли?'):
+    if mode == 'three':
+        if len(addresses) > 3:
+            print('Адресов больше трёх: лишние остаются на сервере и не используются.', flush=True)
+        for role, title in (('exit', 'Постоянный EXIT'), ('link_a', 'LINK-A'), ('link_b', 'LINK-B')):
+            selected[role] = _choose(addresses, title, selected.values())
+    elif mode == 'two':
+        selected['exit'] = _choose(addresses, 'Постоянный EXIT (второй адрес станет LINK-A)')
+        selected['link_a'] = next(value for value in addresses if value != selected['exit'])
+    else:
+        selected = {'exit': addresses[0], 'link_a': addresses[0]}
+    print('Роли: ' + roles_text(selected), flush=True)
+    if mode == 'three':
+        print('Проверь в панели хостера: каждый LINK можно заменить отдельно, сохраняя EXIT и данные VPS. '
+              'SSH и TCP 443 на LINK должны быть разрешены внешним firewall.', flush=True)
+    elif mode == 'two':
+        print('Проверь в панели хостера: LINK-A можно заменить отдельно, сохраняя EXIT и данные VPS. '
+              'SSH и TCP 443 на LINK-A должны быть разрешены внешним firewall.', flush=True)
+    else:
+        print('SSH и TCP 443 на этом адресе должны быть разрешены внешним firewall. '
+              'Когда появятся ещё адреса, режим меняется только заменой зарубежного сервера.', flush=True)
+    question = 'Использовать один адрес и для EXIT, и для LINK-A?' if mode == 'one' else 'Назначить эти роли?'
+    if not _yes(question):
         raise WizardError('Назначение ролей отменено')
     with store._write():
-        for role, address in selected.items():
-            Inventory(store.conn).assign_endpoint(node, role, address, reason='initial cascade setup')
+        Inventory(store.conn).assign_roles(node, selected, reason='initial cascade setup')
 
 
 def _local_host(store, foreign):
@@ -291,7 +334,7 @@ def configure(store, *, edit_foreign_ssh=False, edit_local_ssh=False):
         _ssh_stage(store, 'setup_foreign', 'Подготовка зарубежного сервера', node, cache=cache)
         _local_host(store, node)
         _ssh_stage(store, 'setup_local', 'Подготовка российского сервера', 'local', cache=cache)
-        _run_stage(store, 'vless', 'Настройка и проверка двух VLESS-каналов',
+        _run_stage(store, 'vless', 'Настройка и проверка VLESS-каналов',
                    lambda: enqueue_vless(store, configured_vault(), node, action='connect', request_id=str(uuid.uuid4())))
         def policy():
             current = store.conn.execute('SELECT current_version FROM server_route_settings WHERE singleton=1').fetchone()
@@ -361,8 +404,7 @@ def _rebind_local(store, row, node):
     vault = configured_vault()
     values = replacement.endpoints(store.conn, node)
     plan = replacement.unbind_preview(store, vault, values)
-    print('Перепривязка российского сервера к новому зарубежному серверу '
-          f"(EXIT {values['exit']}, LINK-A {values['link_a']}, LINK-B {values['link_b']}).", flush=True)
+    print('Перепривязка российского сервера к новому зарубежному серверу (' + roles_text(values) + ').', flush=True)
     print('Будет удалено и изменено только это:', flush=True)
     for item in plan['items']:
         print('   - %s: %s' % (UNBIND_KINDS.get(item['kind'], item['kind']), item['name']), flush=True)
@@ -443,7 +485,8 @@ def replace_foreign(store):
                 raise WizardError('node_update_required: сначала обнови исполнитель на этом сервере')
             print('Замена зарубежного сервера. Пока новый сервер проверяется и готовится, прежний продолжает '
                   'работать. Пользователи и их конфиги остаются: они подключаются к российскому серверу.', flush=True)
-            print('Новому VPS нужны три публичных IPv4 (EXIT, LINK-A, LINK-B) и вход root или sudo.', flush=True)
+            print('Новому VPS нужен вход root или sudo и публичный IPv4. Рекомендуются три адреса (EXIT, LINK-A, '
+                  'LINK-B) с резервным каналом; с одним или двумя адресами резерва нет.', flush=True)
             if not _yes('Начать замену?'):
                 raise WizardError('Замена не начата; ничего не изменено')
             row = replacement.start(store, old)
