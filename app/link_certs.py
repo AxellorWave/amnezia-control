@@ -46,7 +46,9 @@ def renewed_identity(identity, now):
     key = Ed25519PrivateKey.generate()
     certificate = _certificate(key, _name(identity["server_name"]), ca, ca_key, server=True,
                                names=[x509.DNSName(identity["server_name"])], days=days)
-    return dict(identity, certificate=certificate.public_bytes(serialization.Encoding.PEM).decode(), key=_pem(key))
+    fresh = dict(identity, certificate=certificate.public_bytes(serialization.Encoding.PEM).decode(), key=_pem(key))
+    from .vless_links import hy2_certificate
+    return hy2_certificate(fresh, days=days)  # the Hysteria2 (ECDSA) certificate is renewed with it
 
 
 def _ca_warning(conn, node_id, identity, now):
@@ -80,7 +82,8 @@ def schedule_link_renewal(store, vault):
         pending = store.conn.execute("SELECT previous_ref, job_id, updated_at FROM link_cert_renewals WHERE node_id=?",
                                      (node_id,)).fetchone()
         if not pending:
-            if _expiry(identity["certificate"]) - now > RENEW_BEFORE:
+            expires = min(_expiry(identity[field]) for field in ("certificate", "hy2_certificate") if identity.get(field))
+            if expires - now > RENEW_BEFORE:
                 continue
             fresh = renewed_identity(identity, now)
             new_reference = vault.put(node_id, "vless_links", fresh, ttl=None)

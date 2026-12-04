@@ -70,11 +70,15 @@ def test_renewed_certificate_keeps_authority_name_and_link_keys(setup):
     store, vault, node, identity, queued, expiry = setup
     fresh = link_certs.renewed_identity(identity, expiry - 10 * DAY)
     assert fresh["certificate"] != identity["certificate"] and fresh["key"] != identity["key"]
+    assert fresh["hy2_certificate"] != identity["hy2_certificate"] and fresh["hy2_key"] != identity["hy2_key"]
+    hy2 = x509.load_pem_x509_certificate(fresh["hy2_certificate"].encode())
+    assert hy2.public_key().curve.name == "secp256r1"
     for field in ("ca_certificate", "ca_key", "server_name", "link_a", "link_b"):
         assert fresh[field] == identity[field]
     leaf = x509.load_pem_x509_certificate(fresh["certificate"].encode())
     ca = x509.load_pem_x509_certificate(identity["ca_certificate"].encode())
     leaf.verify_directly_issued_by(ca)
+    hy2.verify_directly_issued_by(ca)
     names = leaf.extensions.get_extension_for_class(x509.SubjectAlternativeName).value.get_values_for_type(x509.DNSName)
     assert names == [identity["server_name"]]
     assert link_certs._expiry(fresh["certificate"]) <= link_certs._expiry(identity["ca_certificate"])
