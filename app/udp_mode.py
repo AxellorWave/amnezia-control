@@ -1,7 +1,10 @@
-"""UDP path of the service links: Hysteria2, UDP inside VLESS, or automatic.
+"""Preferences of the service links on the controller host, set from the bot.
 
-The choice is a preference of the controller host's executor. The routing
-watchdog applies it every minute; this job applies it at once.
+- UDP path: Hysteria2, UDP inside VLESS, or automatic;
+- balancing: connections spread over every healthy link, or one active link.
+
+They live in the controller host's executor. The routing watchdog keeps them
+applied; this job applies a change at once.
 """
 import asyncio
 import json
@@ -9,7 +12,16 @@ import uuid
 
 from .inventory import _transaction
 from .node_setup import remote_call, SetupError
-from .remote_node import HY2_CAPABILITY, SERVICE_USER, UDP_MODES, VERSION
+from .remote_node import BALANCE_CAPABILITY, HY2_CAPABILITY, SERVICE_USER, UDP_MODES, VERSION
+
+BALANCE_MODES = {"balance_on": True, "balance_off": False}
+
+
+def _operation(mode):
+    """(executor operation, payload, capability, job step) for a stored preference."""
+    if mode in BALANCE_MODES:
+        return "set_link_balance", {"enabled": BALANCE_MODES[mode]}, BALANCE_CAPABILITY, "set_link_balance"
+    return "set_udp_mode", {"mode": mode}, HY2_CAPABILITY, "set_udp_mode"
 from .server_inventory import configured_vault
 from .ssh import HostTrust, Target, connect, HostKeyChanged, SSHUnavailable
 from .vault import SecretUnavailable
@@ -24,8 +36,8 @@ def migrate(conn):
 
 
 def enqueue_udp_mode(store, node_id, mode, *, request_id):
-    if mode not in UDP_MODES:
-        raise ValueError("invalid udp mode")
+    if mode not in UDP_MODES and mode not in BALANCE_MODES:
+        raise ValueError("invalid link preference")
     migrate(store.conn)
     node_id, request_id = str(uuid.UUID(node_id)), str(uuid.UUID(request_id))
     identifier = str(uuid.uuid5(uuid.UUID(request_id), "udp-mode"))
@@ -33,7 +45,8 @@ def enqueue_udp_mode(store, node_id, mode, *, request_id):
         store.conn.execute("INSERT OR IGNORE INTO udp_mode_plans VALUES (?,?,?)", (identifier, node_id, mode))
     job_id = store.enqueue(node_id, "inventory", request_id=request_id, parameters={"plan_ref": identifier})
     with store._write():
-        store.conn.execute("UPDATE server_jobs SET step='set_udp_mode' WHERE id=? AND step='pending' AND state='queued'", (job_id,))
+        store.conn.execute("UPDATE server_jobs SET step=? WHERE id=? AND step='pending' AND state='queued'",
+                           (_operation(mode)[3], job_id))
     return job_id
 
 
@@ -45,19 +58,21 @@ async def _perform(store, job, mode, vault_factory):
         raise SetupError("service_access_unavailable")
     secret = vault.get(service[0], node_id="local", purpose="ssh_service")
 
+    operation, payload, capability, step = _operation(mode)
+
     def tick():
-        store.checkpoint(job["id"], job["lease_token"], step="set_udp_mode", progress=40)
+        store.checkpoint(job["id"], job["lease_token"], step=step, progress=40)
     async with connect(Target(host["address"], host["port"], SERVICE_USER), host["trusted_key"], secret) as connection:
         request = {"version": VERSION, "node_id": "local", "operation_id": str(uuid.uuid4()),
                    "fence": max(1, job["fence"]), "operation": "status", "payload": {}}
         status = await remote_call(connection, request, tick=tick)
-        if status.get("node_id") != "local" or HY2_CAPABILITY not in status.get("capabilities", []):
+        if status.get("node_id") != "local" or capability not in status.get("capabilities", []):
             raise SetupError("node_update_required")
-        result = await remote_call(connection, dict(request, operation="set_udp_mode", payload={"mode": mode}), tick=tick)
+        result = await remote_call(connection, dict(request, operation=operation, payload=payload), tick=tick)
     with store._write():
         store._owned(job["id"], job["lease_token"], store.clock())
         store.conn.execute("INSERT OR REPLACE INTO udp_mode_results VALUES (?,?,?)",
-                           (job["id"], result["mode"], json.dumps(result.get("paths", {}), sort_keys=True)))
+                           (job["id"], mode, json.dumps(result.get("paths", {}), sort_keys=True)))
 
 
 def inventory_dispatch(previous):

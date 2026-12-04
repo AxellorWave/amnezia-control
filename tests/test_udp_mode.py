@@ -48,3 +48,12 @@ def test_other_inventory_jobs_go_to_the_previous_handler(store, monkeypatch):
     queued = udp_mode.enqueue_udp_mode(store, node, "hysteria2", request_id=str(uuid.uuid4()))
     handler(store, store.get(queued))
     assert performed == ["hysteria2"] and seen == ["other"]
+
+
+def test_balance_preference_uses_its_own_operation(store):
+    from app.udp_mode import _operation, enqueue_udp_mode
+    store, node = store
+    job = enqueue_udp_mode(store, node, "balance_on", request_id=str(uuid.uuid4()))
+    assert store.get(job)["step"] == "set_link_balance"
+    assert _operation("balance_off")[:2] == ("set_link_balance", {"enabled": False})
+    assert _operation("auto")[:2] == ("set_udp_mode", {"mode": "auto"})

@@ -69,6 +69,18 @@ def udp_monitor(path=None):
                       if role in ("link_a", "link_b")}}
 
 
+BALANCE_FILE = "/egress/link-balance.json"
+
+
+def balance_enabled(path=None):
+    path = path or os.getenv("LINK_BALANCE_FILE", BALANCE_FILE)
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return json.load(handle).get("enabled") is True
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
 def udp_line(state):
     if not state or not state["paths"]:
         return None
@@ -139,6 +151,8 @@ def status(now=None):
         line = udp_line(udp_monitor())
         if line:
             lines.append(line)
+        if balance_enabled():
+            lines.append("  балансировка: соединения распределяются по всем рабочим каналам")
     return lines
 
 
@@ -247,6 +261,7 @@ def main(argv=None):
         state = facts()
         state["link_monitor"] = link_monitor()
         state["udp_monitor"] = udp_monitor()
+        state["link_balance"] = balance_enabled()
         print(json.dumps(state, ensure_ascii=False))
     elif args.command == "status":
         print("\n".join(status()))
