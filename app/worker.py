@@ -103,6 +103,11 @@ def main():
                     except Exception:
                         logging.getLogger(__name__).warning("Daily service list refresh was not queued")
                     schedule_rotations(store, vault)
+                    try:
+                        from .link_certs import schedule_link_renewal
+                        schedule_link_renewal(store, vault)
+                    except Exception:
+                        logging.getLogger(__name__).warning("Service link certificate renewal was not queued")
                     if os.getenv("SERVER_TLS_DIR") and os.getenv("SERVER_TLS_PASSWORD_FILE"):
                         renew_controller_if_needed(store.conn, vault, os.environ["SERVER_TLS_DIR"], os.environ["SERVER_TLS_PASSWORD_FILE"])
             except SecretUnavailable:
