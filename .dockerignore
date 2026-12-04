@@ -9,3 +9,4 @@ data
 .pytest_cache
 .venv
 venv
+desktop

@@ -1,4 +1,6 @@
+import json
 import sqlite3
+import time
 
 import pytest
 
@@ -51,6 +53,51 @@ def test_status_without_foreign_reports(database):
     database.commit()
     assert any("агент ещё не присылал" in line for line in control_cli.status())
     assert node
+
+
+def test_status_json_matches_text_facts_and_reads_link_monitor(database, tmp_path, monkeypatch, capsys):
+    conn = database
+    conn.execute("INSERT INTO users VALUES (1)")
+    conn.execute("INSERT INTO protocols VALUES ('awg','bot','amnezia-awg2')")
+    conn.execute("INSERT INTO ssh_hosts VALUES ('local','31.76.0.1',22,'root',1,NULL,NULL,NULL)")
+    node = Inventory(conn).add_foreign_node("Germany")
+    conn.executemany("INSERT INTO node_endpoints (node_id,role,address,state,updated_at) VALUES (?,?,?,'ready',1)",
+                     [(node, "exit", "150.0.0.3"), (node, "link_a", "150.0.0.1"), (node, "link_b", "150.0.0.2")])
+    conn.execute("INSERT INTO node_reports VALUES (?,1,'h','[]','{}',?)", (node, time.time() - 30))
+    conn.commit()
+    monitor = tmp_path / "link-monitor.json"
+    monitor.write_text(json.dumps({"active": "link_b", "results": {"link_a": False, "link_b": True},
+                                   "checked_at": 1700, "down": {"link_a": True, "link_b": False},
+                                   "failures": {"link_a": 3, "link_b": 0}, "successes": {}, "unavailable": False,
+                                   "last_switch": 1600}))
+    monkeypatch.setenv("LINK_MONITOR_FILE", str(monitor))
+    control_cli.main(["status", "--json"])
+    state = json.loads(capsys.readouterr().out)
+    assert state["mode"] == "active" and state["users"] == 1 and state["devices"] == 0
+    assert state["protocols"] == ["awg"] and state["controller_ip"] == "31.76.0.1"
+    [foreign] = state["foreign"]
+    assert foreign["name"] == "Germany" and foreign["reported"] is True and foreign["report_stale"] is False
+    assert foreign["endpoints"] == {"exit": "150.0.0.3", "link_a": "150.0.0.1", "link_b": "150.0.0.2"}
+    assert state["link_monitor"]["active"] == "link_b"
+    assert state["link_monitor"]["results"] == {"link_a": False, "link_b": True}
+    assert "successes" not in state["link_monitor"]
+    # Plain status keeps the text format, rendered from the same facts.
+    control_cli.main(["status"])
+    text = capsys.readouterr().out
+    assert "«Germany»: EXIT 150.0.0.3, LINK-A 150.0.0.1, LINK-B 150.0.0.2" in text
+    assert "последний отчёт агента: 30 с назад" in text and not text.startswith("{")
+
+
+def test_status_json_without_link_monitor_or_reports(database, tmp_path, monkeypatch, capsys):
+    Inventory(database).add_foreign_node("Germany")
+    database.commit()
+    monkeypatch.setenv("LINK_MONITOR_FILE", str(tmp_path / "missing.json"))
+    control_cli.main(["status", "--json"])
+    state = json.loads(capsys.readouterr().out)
+    assert state["link_monitor"] is None
+    assert state["foreign"][0]["reported"] is False and state["foreign"][0]["endpoints"] == {}
+    (tmp_path / "broken.json").write_text("{not json")
+    assert control_cli.link_monitor(str(tmp_path / "broken.json")) is None
 
 
 def test_backup_refuses_telegram_in_standby(monkeypatch):

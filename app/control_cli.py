@@ -30,43 +30,84 @@ def _ago(seconds):
     return f"{seconds / 3600:.1f} ч назад"
 
 
-def status(now=None):
-    """Lines describing the controller; no secrets."""
+LINK_MONITOR_FILE = "/egress/link-monitor.json"  # /var/lib/amnezia-control/node on the host, read-only
+FOREIGN_ROLES = {"exit": "EXIT", "link_a": "LINK-A", "link_b": "LINK-B"}
+STALE_REPORT = 120
+
+
+def link_monitor(path=None):
+    """Last round of the controller's link checks, or None when absent or unreadable."""
+    path = path or os.getenv("LINK_MONITOR_FILE", LINK_MONITOR_FILE)
+    try:
+        with open(path, encoding="utf-8") as handle:
+            saved = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(saved, dict):
+        return None
+    keys = ("active", "results", "checked_at", "down", "failures", "unavailable", "last_switch")
+    return {key: saved.get(key) for key in keys}
+
+
+def facts(now=None):
+    """Controller state as a dict; no secrets. The text status is rendered from it.
+
+    For each foreign node `reported` is None when reports are not tracked yet,
+    False before the first report, True with `report_age` in seconds otherwise.
+    """
     now = time.time() if now is None else now
     from .controller_migration import standby
-    lines = []
+    result = {"mode": "standby" if standby() else "active", "users": 0, "devices": 0,
+              "protocols": None, "controller_ip": None, "foreign": []}
     with _db() as conn:
-        users = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] if _table(conn, "users") else 0
-        devices = conn.execute("SELECT COUNT(*) FROM devices").fetchone()[0] if _table(conn, "devices") else 0
-        lines.append(f"Режим: {'ожидание (бот не отвечает в Telegram)' if standby() else 'рабочий'}")
-        lines.append(f"Пользователи: {users}, устройства: {devices}")
+        result["users"] = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] if _table(conn, "users") else 0
+        result["devices"] = conn.execute("SELECT COUNT(*) FROM devices").fetchone()[0] if _table(conn, "devices") else 0
         if _table(conn, "protocols"):
-            installed = [row[0] for row in conn.execute("SELECT id FROM protocols ORDER BY id")]
-            lines.append("Протоколы: " + (", ".join(installed) if installed else "не установлены"))
+            result["protocols"] = [row[0] for row in conn.execute("SELECT id FROM protocols ORDER BY id")]
         if _table(conn, "ssh_hosts"):
             local = conn.execute("SELECT address FROM ssh_hosts WHERE node_id='local'").fetchone()
             if local:
-                lines.append(f"IP этого сервера для управления: {local[0]}")
+                result["controller_ip"] = local[0]
         if _table(conn, "node_endpoints"):
-            roles = {"exit": "EXIT", "link_a": "LINK-A", "link_b": "LINK-B"}
             from .inventory import not_retired
+            reports = _table(conn, "node_reports")
             for node_id, name in conn.execute("SELECT id,name FROM nodes WHERE kind='foreign' AND "
                                               + not_retired(conn, "id") + " ORDER BY name"):
                 from .inventory import address_mode, node_roles
                 endpoints = node_roles(conn, node_id)
-                parts = [f"{roles[r]} {endpoints[r]}" for r in roles if r in endpoints]
-                mode = {"two": " (два адреса, без резервного канала)",
-                        "one": " (один адрес: EXIT и LINK-A совпадают, без резервного канала)"}.get(
-                    address_mode(conn, node_id), "") if parts else ""
-                lines.append(f"Зарубежный сервер «{name}»: " + (", ".join(parts) + mode if parts else "адреса не назначены"))
-                if _table(conn, "node_reports"):
+                node = {"id": node_id, "name": name, "address_mode": address_mode(conn, node_id),
+                        "endpoints": {role: endpoints[role] for role in FOREIGN_ROLES if role in endpoints},
+                        "reported": None, "report_age": None, "report_stale": None}
+                if reports:
                     seen = conn.execute("SELECT seen_at FROM node_reports WHERE node_id=?", (node_id,)).fetchone()
+                    node["reported"] = bool(seen)
                     if seen:
-                        age = now - seen[0]
-                        mark = "" if age < 120 else "  ← нет свежих отчётов, проверь связь"
-                        lines.append(f"  последний отчёт агента: {_ago(age)}{mark}")
-                    else:
-                        lines.append("  агент ещё не присылал отчётов")
+                        node["report_age"] = now - seen[0]
+                        node["report_stale"] = node["report_age"] >= STALE_REPORT
+                result["foreign"].append(node)
+    return result
+
+
+def status(now=None):
+    """Lines describing the controller; no secrets."""
+    state = facts(now)
+    lines = [f"Режим: {'ожидание (бот не отвечает в Telegram)' if state['mode'] == 'standby' else 'рабочий'}",
+             f"Пользователи: {state['users']}, устройства: {state['devices']}"]
+    if state["protocols"] is not None:
+        lines.append("Протоколы: " + (", ".join(state["protocols"]) if state["protocols"] else "не установлены"))
+    if state["controller_ip"]:
+        lines.append(f"IP этого сервера для управления: {state['controller_ip']}")
+    for node in state["foreign"]:
+        parts = [f"{FOREIGN_ROLES[role]} {address}" for role, address in node["endpoints"].items()]
+        mode = {"two": " (два адреса, без резервного канала)",
+                "one": " (один адрес: EXIT и LINK-A совпадают, без резервного канала)"}.get(
+            node.get("address_mode"), "") if parts else ""
+        lines.append(f"Зарубежный сервер «{node['name']}»: " + (", ".join(parts) + mode if parts else "адреса не назначены"))
+        if node["reported"]:
+            mark = "  ← нет свежих отчётов, проверь связь" if node["report_stale"] else ""
+            lines.append(f"  последний отчёт агента: {_ago(node['report_age'])}{mark}")
+        elif node["reported"] is False:
+            lines.append("  агент ещё не присылал отчётов")
     return lines
 
 
@@ -162,7 +203,8 @@ def restore(path, answer=input):
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="python -m app.control_cli")
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("status")
+    show = commands.add_parser("status")
+    show.add_argument("--json", action="store_true", help="print the same facts as one JSON object")
     copy = commands.add_parser("backup")
     copy.add_argument("--send", action="store_true", help="also send the archive to administrators")
     recover = commands.add_parser("restore", help="restore a full backup file interactively")
@@ -170,7 +212,11 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.command == "restore":
         return restore(args.path)
-    if args.command == "status":
+    if args.command == "status" and args.json:
+        state = facts()
+        state["link_monitor"] = link_monitor()
+        print(json.dumps(state, ensure_ascii=False))
+    elif args.command == "status":
         print("\n".join(status()))
     else:
         print(json.dumps(backup(send=args.send), ensure_ascii=False))
