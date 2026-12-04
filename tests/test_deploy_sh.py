@@ -542,3 +542,13 @@ def test_sync_foreign_alerts_skips_plain_install(tmp_path):
     (tmp_path / ".env").write_text("BOT_TOKEN=x\n")
     result = run('manage_cli() { echo called; }; sync_foreign_alerts', {"INSTALL_DIR": str(tmp_path)})
     assert result.returncode == 0 and "called" not in result.stdout
+
+
+def test_env_get_reads_values_quoted_by_controller_migration(tmp_path):
+    # Migration writes KEY="value"; "keep the current value" must offer the bare value.
+    env = tmp_path / ".env"
+    env.write_text('BOT_TOKEN="123456:ABCdefGHIjklMNOpqrSTUvwxYZ0123456789"\n'
+                   'SERVER_NAME="My \\"VPN\\""\nADMIN_IDS=1,2\nCUSTOM_EMOJI=\'0\'\n')
+    out = run(f'for k in BOT_TOKEN SERVER_NAME ADMIN_IDS CUSTOM_EMOJI; do printf "%s|" "$(env_get {env} $k)"; done; '
+              f'valid_token "$(initial_value BOT_TOKEN {env})" && echo ok', env={"BOT_TOKEN": ""})
+    assert out.stdout == '123456:ABCdefGHIjklMNOpqrSTUvwxYZ0123456789|My "VPN"|1,2|0|ok\n'
