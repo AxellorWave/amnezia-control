@@ -12,7 +12,7 @@ from .inventory import _transaction
 from .inventory import address_mode, link_roles
 from .link_setup import _desired, desired_links
 from .node_pki import _certificate, _name, _pem
-from .remote_node import (ADDRESS_MODE_CAPABILITY, VLESS_PORT, VLESS_LINK_CAPABILITY, VERSION, SERVICE_USER,
+from .remote_node import (ADDRESS_MODE_CAPABILITY, HY2_CAPABILITY, VLESS_PORT, VLESS_LINK_CAPABILITY, VERSION, SERVICE_USER,
                           canonical, vless_address)
 from .node_setup import remote_call, SetupError
 from .server_inventory import configured_vault
@@ -36,6 +36,25 @@ def migrate(conn):
             proof TEXT, created_at REAL NOT NULL)''')
 
 
+def hy2_certificate(identity, days=1825):
+    """ECDSA server certificate for Hysteria2 under the link CA: QUIC refuses Ed25519 keys."""
+    from cryptography.hazmat.primitives.asymmetric import ec
+    ca = x509.load_pem_x509_certificate(identity['ca_certificate'].encode())
+    ca_key = serialization.load_pem_private_key(identity['ca_key'].encode(), password=None)
+    key = ec.generate_private_key(ec.SECP256R1())
+    certificate = _certificate(key, _name(identity['server_name']), ca, ca_key, server=True,
+                               names=[x509.DNSName(identity['server_name'])], days=days)
+    return dict(identity, hy2_certificate=certificate.public_bytes(serialization.Encoding.PEM).decode(),
+                hy2_key=key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                          serialization.NoEncryption()).decode())
+
+
+def _days_left(pem):
+    from datetime import datetime, timezone
+    expires = x509.load_pem_x509_certificate(pem.encode()).not_valid_after_utc
+    return max(1, (expires - datetime.now(timezone.utc)).days)
+
+
 def create_identity(node_id):
     node_id = str(uuid.UUID(node_id))
     server_name = 'node-' + node_id + '.amnezia.internal'
@@ -43,17 +62,19 @@ def create_identity(node_id):
     ca = _certificate(ca_key, _name('service link authority ' + node_id), ca=True, days=3650)
     certificate = _certificate(server_key, _name(server_name), ca, ca_key, server=True,
                                names=[x509.DNSName(server_name)], days=1825)
-    return {'server_name': server_name, 'ca_certificate': ca.public_bytes(serialization.Encoding.PEM).decode(),
-            'certificate': certificate.public_bytes(serialization.Encoding.PEM).decode(), 'key': _pem(server_key),
-            'ca_key': _pem(ca_key), 'link_a': str(uuid.uuid4()), 'link_b': str(uuid.uuid4())}
+    return hy2_certificate({'server_name': server_name, 'ca_certificate': ca.public_bytes(serialization.Encoding.PEM).decode(),
+                            'certificate': certificate.public_bytes(serialization.Encoding.PEM).decode(), 'key': _pem(server_key),
+                            'ca_key': _pem(ca_key), 'link_a': str(uuid.uuid4()), 'link_b': str(uuid.uuid4())})
 
 
-def role_payload(desired, identity, role, *, local):
+def role_payload(desired, identity, role, *, local, hy2=False):
     result = {'role': role, 'endpoints': {key: value['address'] for key, value in desired['endpoints'].items()},
               'port': desired['parameters'][role]['port'], 'uuid': identity[role],
               'server_name': identity['server_name'], 'ca_certificate': identity['ca_certificate']}
     if not local:
         result.update(certificate=identity['certificate'], key=identity['key'])
+        if hy2 and identity.get('hy2_certificate'):  # only an executor that knows Hysteria2 accepts these
+            result.update(hy2_certificate=identity['hy2_certificate'], hy2_key=identity['hy2_key'])
     if desired.get('address_mode', 'three') != 'three':
         # Declared explicitly: the executor accepts one link or a shared EXIT only then.
         result['address_mode'] = desired['address_mode']
@@ -106,6 +127,14 @@ async def perform(store, job, vault_factory):
     gateway = store.conn.execute('SELECT * FROM vless_gateways WHERE node_id=?', (job['node_id'],)).fetchone()
     vault = vault_factory()
     identity = vault.get(gateway['identity_ref'], node_id=job['node_id'], purpose='vless_links')
+    if not identity.get('hy2_certificate'):
+        # Links set up before Hysteria2: add its certificate under the same CA, keep everything else.
+        identity = hy2_certificate(identity, days=min(1825, _days_left(identity['certificate'])))
+        reference = vault.put(job['node_id'], 'vless_links', identity, ttl=None)
+        with store._write():
+            store._owned(job['id'], job['lease_token'], store.clock())
+            store.conn.execute('UPDATE vless_gateways SET identity_ref=? WHERE node_id=?', (reference, job['node_id']))
+        vault.delete(gateway['identity_ref'])
     stage = ['inspect_vless_links', 10]
     def tick():
         store.checkpoint(job['id'], job['lease_token'], step=stage[0], progress=stage[1])
@@ -137,13 +166,13 @@ async def perform(store, job, vault_factory):
             return await remote_call(connection, dict(request, operation=operation, payload=payload), tick=tick)
     proof = {}
     if plan['action'] in ('prepare', 'connect'):
-        for logical in (job['node_id'], 'local'):
-            await call(logical, 'status', {})
+        statuses = {logical: await call(logical, 'status', {}) for logical in (job['node_id'], 'local')}
+        hy2 = HY2_CAPABILITY in statuses[job['node_id']].get('capabilities', [])
         roles = desired_links(desired)
         for side, logical in enumerate((job['node_id'], 'local')):
             for index, role in enumerate(roles):
                 stage[:] = ['configure_vless_links', 20 + side * 25 + index * 10]
-                await call(logical, 'configure_vless_link', role_payload(desired, identity, role, local=logical == 'local'), mutation=True, key=role)
+                await call(logical, 'configure_vless_link', role_payload(desired, identity, role, local=logical == 'local', hy2=hy2), mutation=True, key=role)
         stage[:] = ['verify_vless_links', 80]
         for role in roles:
             for attempt in range(5):

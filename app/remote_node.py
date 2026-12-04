@@ -338,6 +338,8 @@ def validate_vless_payload(payload, local):
     fields = {"role", "endpoints", "port", "uuid", "server_name", "ca_certificate"}
     if not local:
         fields |= {"certificate", "key"}
+        if isinstance(payload, dict) and "hy2_certificate" in payload:
+            fields |= {"hy2_certificate", "hy2_key"}  # ECDSA: QUIC refuses the Ed25519 service key
     if isinstance(payload, dict) and "address_mode" in payload:
         fields |= {"address_mode"}
     if not isinstance(payload, dict) or set(payload) != fields:
@@ -353,7 +355,7 @@ def validate_vless_payload(payload, local):
         raise NodeError("invalid_vless_config")
     if not re.fullmatch(r"node-[a-f0-9-]{36}\.amnezia\.internal", payload["server_name"]):
         raise NodeError("invalid_vless_config")
-    for field in ("ca_certificate",) if local else ("ca_certificate", "certificate", "key"):
+    for field in ("ca_certificate",) if local else ("ca_certificate", "certificate", "key") + (("hy2_certificate", "hy2_key") if "hy2_certificate" in payload else ()):
         if not isinstance(payload[field], str) or not 100 <= len(payload[field]) <= 16384 or "\x00" in payload[field]:
             raise NodeError("invalid_vless_identity")
     return payload
@@ -392,8 +394,9 @@ def vless_config(payload, *, local, hy2=True):
                       "server_port": payload["port"], "password": payload["uuid"], "obfs": obfs,
                       "routing_mark": VLESS_MARK, "connect_timeout": "5s",
                       "tls": dict(tls, alpn=["h3"])},
-                     {"type": "selector", "tag": "udp-path", "outbounds": ["hy2-out", "service-out"],
-                      "default": "hy2-out", "interrupt_exist_connections": False}]
+                     # Starts inside VLESS: Hysteria2 is used only after it passed checks.
+                     {"type": "selector", "tag": "udp-path", "outbounds": ["service-out", "hy2-out"],
+                      "default": "service-out", "interrupt_exist_connections": False}]
         rules = [{"inbound": ["service-probe"], "ip_version": 4, "network": ["tcp", "udp"],
                   "action": "route", "outbound": "service-out"},
                  {"inbound": ["hy2-probe"], "ip_version": 4, "network": ["udp"],
@@ -409,10 +412,11 @@ def vless_config(payload, *, local, hy2=True):
         inbounds = [{"type": "vless", "tag": "service-in", "listen": payload["endpoints"][role],
                      "listen_port": payload["port"], "users": [{"uuid": payload["uuid"]}],
                      "tls": dict(server, enabled=True, min_version="1.3")}]
-        if hy2:
+        if hy2 and "hy2_certificate" in payload:
             inbounds.append({"type": "hysteria2", "tag": "service-hy2", "listen": payload["endpoints"][role],
                              "listen_port": payload["port"], "users": [{"name": "controller", "password": payload["uuid"]}],
-                             "obfs": obfs, "tls": dict(server, enabled=True, alpn=["h3"])})
+                             "obfs": obfs, "tls": {"enabled": True, "alpn": ["h3"], "certificate_path": "/etc/sing-box/hy2.crt",
+                                                   "key_path": "/etc/sing-box/hy2.key"}})
         outbounds = [{"type": "direct", "tag": "service-out", "inet4_bind_address": payload["endpoints"]["exit"],
                       "connect_timeout": "5s"}]
         rules = [{"inbound": [item["tag"] for item in inbounds], "ip_version": 4,
@@ -1193,10 +1197,13 @@ class Node:
         files = {"config.json": canonical(config), "ca.crt": payload["ca_certificate"].encode()}
         if not local:
             files.update({"server.crt": payload["certificate"].encode(), "server.key": payload["key"].encode()})
+            if hy2 and "hy2_certificate" in payload:
+                files.update({"hy2.crt": payload["hy2_certificate"].encode(), "hy2.key": payload["hy2_key"].encode()})
         checksum = digest(canonical({key: digest(value) for key, value in files.items()}))
         metadata = {"node_id": node_id, "role": role, "endpoints": payload["endpoints"], "port": payload["port"],
                     "server_name": payload["server_name"], "digest": checksum,
-                    "uuid_hash": digest(payload["uuid"].encode()), "authority": digest(files["ca.crt"]), "hy2": hy2}
+                    "uuid_hash": digest(payload["uuid"].encode()), "authority": digest(files["ca.crt"]),
+                    "hy2": hy2 and "hy2.crt" in files}
         if "address_mode" in payload:
             metadata["address_mode"] = payload["address_mode"]
         if container and old["digest"] == checksum and container.get("State", {}).get("Running"):
@@ -1213,6 +1220,8 @@ class Node:
             else:
                 context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
                 context.load_cert_chain(str(staged / "server.crt"), str(staged / "server.key"))
+                if "hy2.crt" in files:
+                    context.load_cert_chain(str(staged / "hy2.crt"), str(staged / "hy2.key"))
             self.runner.run(["docker", "run", "--rm", "-v", str(staged) + ":/etc/sing-box:ro", VLESS_IMAGE,
                              "check", "-c", "/etc/sing-box/config.json"], timeout=60)
         if not local:
@@ -1340,9 +1349,9 @@ class Node:
     def monitor_udp(self, now, results):
         """Pick each link's UDP path from the mode and recent Hysteria2 checks; the lock is held.
 
-        In auto mode UDP leaves Hysteria2 after three failed rounds and returns
-        after two good ones. The selection is (re)applied every round, since a
-        restarted link container starts on its default, Hysteria2.
+        In auto mode UDP moves to Hysteria2 after two good rounds and back inside
+        VLESS after three failed ones. The selection is (re)applied every round,
+        since a restarted link container starts on its default, VLESS.
         """
         if not results:
             return []
@@ -1355,7 +1364,8 @@ class Node:
         paths, events = {}, []
         for role, healthy in results.items():
             entry = dict(saved.get("paths", {}).get(role) or {})
-            failures, successes, down = int(entry.get("failures", 0)), int(entry.get("successes", 0)), bool(entry.get("down", False))
+            failures, successes = int(entry.get("failures", 0)), int(entry.get("successes", 0))
+            down, seen = bool(entry.get("down", True)), bool(entry.get("seen", False))  # unproven until it passes
             if healthy is None:
                 paths[role] = {"selected": None, "healthy": None}
                 continue
@@ -1363,8 +1373,9 @@ class Node:
                 failures, successes = 0, min(2, successes + 1)
                 if down and successes >= 2:
                     down = False
-                    if mode == "auto":
+                    if mode == "auto" and seen:  # the first success after setup is not a recovery
                         events.append({"kind": "udp_restored", "role": role})
+                    seen = True
             else:
                 failures, successes = min(3, failures + 1), 0
                 if not down and failures >= 3:
@@ -1374,7 +1385,7 @@ class Node:
             selected = mode if mode != "auto" else ("vless" if down else "hysteria2")
             applied = self._select_udp(role, selected)
             paths[role] = {"selected": selected if applied else None, "healthy": healthy,
-                           "failures": failures, "successes": successes, "down": down}
+                           "failures": failures, "successes": successes, "down": down, "seen": seen}
         write_private(path, canonical({"mode": mode, "paths": paths, "checked_at": now}))
         if events:
             configuration = json.loads(self.path(STATE + "/bot-egress.json").read_text())
@@ -1420,7 +1431,7 @@ class Node:
             entry = dict(saved.get("paths", {}).get(role) or {})
             if self._udp_link(role) is None:
                 continue
-            selected = mode if mode != "auto" else ("vless" if entry.get("down") else "hysteria2")
+            selected = mode if mode != "auto" else ("vless" if entry.get("down", True) else "hysteria2")
             entry["selected"] = selected if self._select_udp(role, selected) else None
             paths[role] = entry
         write_private(path, canonical(dict(saved, mode=mode, paths=dict(saved.get("paths", {}), **paths))))

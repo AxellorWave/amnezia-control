@@ -129,7 +129,8 @@ def test_udp_goes_through_selector_and_tcp_stays_on_vless():
     assert hy2['type'] == 'hysteria2' and hy2['server'] == desired['endpoints']['link_b']['address']
     assert hy2['routing_mark'] == VLESS_MARK and hy2['tls']['insecure'] is False
     assert hy2['obfs'] == {'type': 'salamander', 'password': payload['uuid']}
-    assert outbounds['udp-path']['outbounds'] == ['hy2-out', 'service-out']
+    assert outbounds['udp-path']['outbounds'] == ['service-out', 'hy2-out']
+    assert outbounds['udp-path']['default'] == 'service-out'  # Hysteria2 only after it passed checks
     rules = {(tuple(rule['inbound']), tuple(rule['network'])): rule['outbound'] for rule in config['route']['rules'] if 'inbound' in rule}
     assert rules[(('service-tun',), ('tcp',))] == 'service-out'
     assert rules[(('service-tun',), ('udp',))] == 'udp-path'
@@ -137,11 +138,15 @@ def test_udp_goes_through_selector_and_tcp_stays_on_vless():
     assert rules[(('hy2-probe',), ('udp',))] == 'hy2-out'
     assert config['experimental']['clash_api']['external_controller'] == '127.0.0.1:' + str(udp_control_port('link_b'))
     assert {item.get('listen_port') for item in config['inbounds']} >= {hy2_probe_port('link_b')}
-    server_payload = role_payload(desired, identity, 'link_b', local=False)
+    assert 'hy2_key' not in role_payload(desired, identity, 'link_b', local=False)  # older executors refuse it
+    server_payload = role_payload(desired, identity, 'link_b', local=False, hy2=True)
     server = vless_config(server_payload, local=False)
     inbound = server['inbounds'][1]
     assert inbound['type'] == 'hysteria2' and inbound['listen'] == desired['endpoints']['link_b']['address']
-    assert inbound['listen_port'] == server_payload['port'] and inbound['tls']['key_path'] == '/etc/sing-box/server.key'
+    assert inbound['listen_port'] == server_payload['port'] and inbound['tls']['key_path'] == '/etc/sing-box/hy2.key'
+    hy2_leaf = x509.load_pem_x509_certificate(server_payload['hy2_certificate'].encode())
+    assert hy2_leaf.public_key().curve.name == 'secp256r1'
+    hy2_leaf.verify_directly_issued_by(x509.load_pem_x509_certificate(identity['ca_certificate'].encode()))
     assert server['route']['rules'][0]['inbound'] == ['service-in', 'service-hy2']
     assert [item['type'] for item in vless_config(server_payload, local=False, hy2=False)['inbounds']] == ['vless']
 
@@ -167,7 +172,7 @@ def test_foreign_udp_listener_keeps_udp_inside_vless(tmp_path, monkeypatch):
     executor.state.mkdir(parents=True)
     monkeypatch.setattr(executor, '_vless_health_service', lambda node_id: None)
     monkeypatch.setattr('app.remote_node.ssl.SSLContext.load_cert_chain', lambda *args: None)
-    payload = role_payload(desired, identity, 'link_a', local=False)
+    payload = role_payload(desired, identity, 'link_a', local=False, hy2=True)
     with pytest.raises(NodeError, match='stop_here'):
         executor.configure_vless_link(desired['node_id'], payload)
     written = json.loads((executor.state / 'vless/link_a/config.json').read_text())

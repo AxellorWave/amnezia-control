@@ -207,7 +207,8 @@ def udp_node(node, monkeypatch):
 def test_udp_falls_back_into_vless_after_three_failures_and_returns(udp_node):
     node, state, selected = udp_node
     good, bad = {"link_a": True, "link_b": True}, {"link_a": False, "link_b": True}
-    assert node.monitor_udp(0, good) == [] and selected == {"link_a": "hysteria2", "link_b": "hysteria2"}
+    assert node.monitor_udp(0, good) == [] and selected == {"link_a": "vless", "link_b": "vless"}  # not proven yet
+    assert node.monitor_udp(30, good) == [] and selected == {"link_a": "hysteria2", "link_b": "hysteria2"}
     assert node.monitor_udp(60, bad) == [] and node.monitor_udp(120, bad) == []
     assert selected["link_a"] == "hysteria2"  # two lost rounds are not enough
     assert node.monitor_udp(180, bad) == [{"kind": "udp_fallback", "role": "link_a"}]
@@ -231,7 +232,8 @@ def test_manual_udp_mode_wins_and_is_silent(udp_node):
     node.set_udp_mode("local", {"mode": "hysteria2"})
     assert selected == {"link_a": "hysteria2", "link_b": "hysteria2"}
     node.set_udp_mode("local", {"mode": "auto"})
-    assert selected["link_a"] == "vless"  # Hysteria2 of link_a is still down
+    # Checks went on in manual mode: only link_b's Hysteria2 has passed them.
+    assert selected == {"link_a": "vless", "link_b": "hysteria2"}
     for payload in ({"mode": "fast"}, {"mode": "auto", "extra": 1}, {}):
         with pytest.raises(NodeError, match="invalid_udp_mode"):
             node.set_udp_mode("local", payload)
