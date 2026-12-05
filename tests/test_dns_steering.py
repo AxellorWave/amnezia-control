@@ -160,3 +160,46 @@ def test_controller_sends_group_domains_and_public_resolvers(monkeypatch):
     payload = server_route_jobs.dns_payload(["youtube", "unknown"])
     assert payload == {"domains": ["googlevideo.com", "youtube.com"], "upstream": ["1.1.1.1"]}
     validate_dns_domains(payload["domains"])
+
+
+def test_udp_upstreams_are_raced_and_a_silent_one_is_ignored(tmp_path):
+    import threading
+    silent = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    silent.bind(("127.0.0.3", 0))
+    answering = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    answering.bind(("127.0.0.4", 0))
+    seen = []
+
+    def serve():
+        packet, client = answering.recvfrom(512)
+        seen.append(packet)
+        answering.sendto(answer("www.youtube.com", [("142.250.1.1", 60)], packet[:2]), client)
+    threading.Thread(target=serve, daemon=True).start()
+    steering = DnsSteering(tmp_path / "missing.json", Recorder())
+    steering.upstream = ["127.0.0.3", "127.0.0.4"]
+    ports = {"127.0.0.3": silent.getsockname()[1], "127.0.0.4": answering.getsockname()[1]}
+    original = socket.socket.sendto
+    sent = []
+
+    class Probe(socket.socket):
+        def setsockopt(self, level, option, value):
+            if option != socket.SO_MARK:  # needs root; the service runs as root
+                super().setsockopt(level, option, value)
+
+        def sendto(self, data, address):
+            sent.append(address[0])
+            return original(self, data, (address[0], ports[address[0]]))
+
+        def recvfrom(self, size):
+            data, (address, port) = super().recvfrom(size)
+            return data, (address, 53)
+    remote_node.socket.socket, saved = Probe, remote_node.socket.socket
+    try:
+        packet = query("www.youtube.com", b"\x55\x66")
+        result = steering._resolve_udp(packet)
+    finally:
+        remote_node.socket.socket = saved
+        silent.close()
+        answering.close()
+    assert result[:2] == b"\x55\x66" and dns_addresses(result) == [("142.250.1.1", 60)]
+    assert sorted(sent[:2]) == ["127.0.0.3", "127.0.0.4"]  # both asked in the first round
