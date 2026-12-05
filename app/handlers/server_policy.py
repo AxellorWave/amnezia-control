@@ -17,7 +17,8 @@ from ..jobs import JobStore
 from ..job_progress import watch
 from ..server_route_jobs import enqueue_policy
 from ..service_groups import requested, enqueue_change, build_candidate
-from ..ui import btn, em, esc, kb, kv, show
+from .. import route_domains
+from ..ui import btn, em, esc, kb, kv, send_view, show
 from .servers_admin import private_admin
 
 
@@ -26,6 +27,8 @@ router = Router()
 
 class EditPolicy(StatesGroup):
     entries = State()
+    domains_add = State()
+    domains_remove = State()
 
 
 def store_action(action):
@@ -73,7 +76,8 @@ def home_view(current=None):
                   "(автоматически раз в сутки или кнопкой «Обновить IP групп»).</li>"
                   "<li>IPv6 у пользователей заблокирован, поэтому учитываются только IPv4.</li></ul></details>")
         text += group_status()
-        return text, kb([btn("IP через Германию", "sp:ips:foreign", icon="globe")],
+        return text, kb([btn("Домены через Германию", "sp:domains", icon="globe")],
+                        [btn("IP через Германию", "sp:ips:foreign", icon="globe")],
                         [btn("Группы сервисов", "sp:groups", icon="group")],
                         [btn("Дополнительные настройки", "sp:advanced", icon="edit")],
                         [btn("Обновить IP групп", "sp:refresh", icon="refresh")],
@@ -98,6 +102,45 @@ def ips_view(chosen, mode):
                     [btn("Заменить ручной список", f"sp:replace:{mode}", icon="edit")],
                     [btn("Очистить ручной список", f"sp:clear:{mode}", icon="trash")],
                     [btn("Маршрутизация", "sp", icon="back")])
+
+
+DNS_JOB_TEXT = {"queued": "Отправляем список на сервер…", "running": "Отправляем список на сервер…",
+                "succeeded": "Список применён на сервере.",
+                "failed": "Не удалось отправить список на сервер. Он сохранён и уйдёт при следующем применении маршрутов."}
+
+
+def domains_view(job_id=None):
+    def view(store):
+        names = route_domains.load(store.conn)
+        groups = [key for key in requested(store.conn) if key in routes.SERVICES]
+        group_domains = len(routes.collect(groups)["domains"]) if groups else 0
+        shown = "\n".join(names[:40]) or "Свой список пуст"
+        more = f"\n… и ещё {len(names) - 40}" if len(names) > 40 else ""
+        text = (f"<h2>{em('globe')} Домены через Германию</h2><pre>{esc(shown + more)}</pre>"
+                + kv([("Своих доменов", str(len(names))), ("Доменов из выбранных групп", str(group_domains))])
+                + "<p>Пришли домен или ссылку на сайт — он и все его поддомены пойдут через Германию. "
+                  "Сервер смотрит DNS-ответы клиентов и сразу направляет адреса этих доменов через Германию, "
+                  "даже если сайт сменил IP или стоит за CDN.</p>"
+                  "<p>Не сработает в браузере с включённым DNS-over-HTTPS (безопасный DNS): там нужен IP сайта "
+                  "в «IP через Германию». Видео и картинки сайт часто грузит с других доменов — их тоже нужно добавить.</p>")
+        if job_id:
+            job = store.get(job_id)
+            if job:
+                text += f"<p><b>{DNS_JOB_TEXT.get(job['state'], DNS_JOB_TEXT['failed'])}</b></p>"
+        rows = [[btn("Добавить домены", "sp:dadd", style="primary", icon="add")]]
+        if names:
+            rows += [[btn("Убрать домены", "sp:drem", icon="edit")], [btn("Очистить свой список", "sp:dclear", icon="trash")]]
+        return text, kb(*rows, [btn("Маршрутизация", "sp", icon="back")])
+    return store_action(view)
+
+
+def apply_domains(**change):
+    """Save the change and queue sending the full list to the server; (job id, rejected)."""
+    from ..udp_mode import enqueue_dns_domains
+    def action(store):
+        route_domains.update(store.conn, clock=store.clock, **change)
+        return enqueue_dns_domains(store, request_id=str(uuid.uuid4()))
+    return store_action(action)
 
 
 def groups_view(chosen, topic=None, job_id=None):
@@ -247,7 +290,21 @@ async def callback(cb: CallbackQuery, state: FSMContext, bot: Bot):
             await state.update_data(policy_draft=chosen, policy_mode=mode, policy_replace=action == "replace")
             await state.set_state(EditPolicy.entries)
             return await show(cb, "<p>Пришли IPv4/CIDR по одному в строке или файл .txt. Пустой и повреждённый файл не изменит список.</p>", kb([btn("Отмена", "sp", icon="back")]))
-        if action == "clear":
+        elif action == "domains":
+            result = await asyncio.to_thread(domains_view)
+        elif action in ("dadd", "drem"):
+            await state.set_state(EditPolicy.domains_add if action == "dadd" else EditPolicy.domains_remove)
+            verb = "добавить" if action == "dadd" else "убрать"
+            return await show(cb, f"<p>Пришли домены или ссылки, которые нужно {verb}: по одному в строке или через пробел. "
+                                  "Например: <code>example.com</code> или <code>https://www.example.com/page</code>.</p>",
+                              kb([btn("Отмена", "sp:domains", icon="back")]))
+        elif action == "dclear":
+            if values[2:] != ["yes"]:
+                return await show(cb, "<p>Очистить свой список доменов? Домены выбранных групп останутся.</p>",
+                                  kb([btn("Очистить", "sp:dclear:yes", icon="trash")], [btn("Отмена", "sp:domains", icon="back")]))
+            identifier = await asyncio.to_thread(apply_domains, clear=True)
+            result = await asyncio.to_thread(domains_view, identifier)
+        elif action == "clear":
             chosen["manual_" + values[2]] = []
             result = ips_view(chosen, values[2])
         elif action == "ips":
@@ -292,6 +349,8 @@ async def callback(cb: CallbackQuery, state: FSMContext, bot: Bot):
         await show(cb, *result)
         if action in ("ok", "wide", "refresh", "job"):
             watch(cb.message, values[2] if action == "job" else identifier, job_view)
+        elif action == "dclear":
+            watch(cb.message, identifier, domains_view)
         elif action in ('toggle', 'all', 'none'):
             watch(cb.message, identifier, lambda job: groups_view(chosen, topic, job))
     except (ValueError, KeyError, IndexError) as error:
@@ -326,3 +385,27 @@ async def entries(message: Message, state: FSMContext, bot: Bot):
         await show(message, *ips_view(chosen, data["policy_mode"]))
     except (ValueError, KeyError):
         await show(message, "<p>Список не изменён. Нужны публичные IPv4 или CIDR, например <code>8.8.8.0/24</code>. Домены и IPv6 здесь не принимаются.</p>", kb([btn("Отмена", "sp", icon="back")]))
+
+
+@router.message(EditPolicy.domains_add)
+@router.message(EditPolicy.domains_remove)
+async def domain_entries(message: Message, state: FSMContext):
+    if not message.from_user or not is_admin(message.from_user.id) or message.chat.type != "private":
+        return
+    adding = await state.get_state() == EditPolicy.domains_add.state
+    names, rejected = route_domains.parse(message.text or "")
+    if not names:
+        return await show(message, "<p>Не нашёл ни одного домена. Пришли, например, <code>example.com</code>.</p>",
+                          kb([btn("Отмена", "sp:domains", icon="back")]))
+    await state.set_state(None)
+    try:
+        identifier = await asyncio.to_thread(apply_domains, **({"add": names} if adding else {"remove": names}))
+    except ValueError:
+        return await show(message, f"<p>Список не изменён: больше {route_domains.MAX_DOMAINS} доменов.</p>",
+                          kb([btn("Домены через Германию", "sp:domains", icon="back")]))
+    text, markup = await asyncio.to_thread(domains_view, identifier)
+    if rejected:
+        text += "<p>Пропущено (не домен): " + esc(", ".join(rejected[:10])) + "</p>"
+    sent = await send_view(message.bot, message.chat.id, text, markup)
+    if sent is not None and not isinstance(sent, bool):
+        watch(sent, identifier, domains_view)

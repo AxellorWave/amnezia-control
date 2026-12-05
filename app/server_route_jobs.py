@@ -95,11 +95,18 @@ def prepare_policy(store, identifier, confirmation, *, accept_wide=False):
     return identifier
 
 
-def dns_payload(services):
-    """Domains of the selected groups for DNS steering, with the bot's upstream resolvers."""
+def current_dns_payload(conn):
+    """DNS steering list now: every chosen group (even one without IPv4 yet) plus manual domains."""
+    from . import route_domains
+    from .service_groups import requested
+    return dns_payload(requested(conn), route_domains.load(conn))
+
+
+def dns_payload(services, manual=()):
+    """Domains of the selected groups and manual domains, with the bot's upstream resolvers."""
     from . import routes
     from .config import DNS1, DNS2
-    names = routes.collect([service for service in services if service in routes.SERVICES])["domains"]
+    names = routes.collect([service for service in services if service in routes.SERVICES])["domains"] + list(manual)
     domains = sorted({name.lower().strip(".") for name in names if DNS_NAME.fullmatch(name.lower().strip("."))})
     upstream = []
     for value in (DNS1, DNS2):
@@ -147,7 +154,7 @@ async def _perform(store, job, vault_factory):
         if DNS_CAPABILITY in status.get("capabilities", []):
             try:
                 await remote_call(connection, dict(request, operation="set_dns_domains",
-                                                   payload=dns_payload(json.loads(version["selection"])["services"])), tick=tick)
+                                                   payload=current_dns_payload(store.conn)), tick=tick)
             except (SetupError, ValueError, KeyError):
                 pass  # IP lists are applied; domains follow on the next change or daily refresh.
     with store._write():

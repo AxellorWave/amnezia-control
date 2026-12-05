@@ -580,6 +580,11 @@ class DnsSteering:
         """Upstream answer for one query (raw DNS message, no TCP length prefix), or None."""
         if dns_question(query) == DNS_HEALTH_NAME:
             return dns_health_reply(query)
+        if not tcp:
+            answer = self._resolve_udp(query)
+            if answer:
+                self.steer(dns_question(query), answer)
+            return answer
         for server in self.upstream:
             try:
                 with socket.socket(socket.AF_INET, socket.SOCK_STREAM if tcp else socket.SOCK_DGRAM) as upstream:
@@ -599,6 +604,37 @@ class DnsSteering:
                 return answer
             except OSError:
                 continue
+        return None
+
+
+    def _resolve_udp(self, query, rounds=(0.7, 1.0, 1.5)):
+        """Ask every upstream at once and resend on silence; the first matching answer wins.
+
+        Some VPS networks lose a share of datagrams to public resolvers: waiting for
+        one server and then the next made clients time out first."""
+        import select
+        if not self.upstream:
+            return None
+        servers = set(self.upstream)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as upstream:
+            upstream.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, DNS_MARK)
+            upstream.setblocking(False)
+            for wait in rounds:
+                for server in self.upstream:
+                    try:
+                        upstream.sendto(query, (server, 53))
+                    except OSError:
+                        pass
+                deadline = time.monotonic() + wait
+                while (left := deadline - time.monotonic()) > 0:
+                    if not select.select([upstream], [], [], left)[0]:
+                        break
+                    try:
+                        answer, (address, port) = upstream.recvfrom(65535)
+                    except OSError:
+                        continue
+                    if address in servers and port == 53 and answer[:2] == query[:2]:
+                        return answer
         return None
 
 
