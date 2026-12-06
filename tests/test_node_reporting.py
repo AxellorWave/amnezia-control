@@ -65,6 +65,31 @@ def test_reports_authentication_replay_and_protected_exit(reporting):
         accept_report(conn, cert, body(node, 4))
 
 
+def test_report_waits_for_another_writer_instead_of_failing(reporting, tmp_path):
+    import threading
+    import time
+    source, node, _, cert, _, _, _ = reporting
+    source.commit()
+    path = tmp_path / "shared.db"
+    with sqlite3.connect(path) as target:
+        source.backup(target)
+    conn = sqlite3.connect(path, timeout=5)
+    blocker = sqlite3.connect(path, timeout=5, check_same_thread=False)
+    blocker.execute("BEGIN IMMEDIATE")
+    blocker.execute("UPDATE node_certificates SET expires_at=expires_at")
+    def release():
+        time.sleep(0.3)
+        blocker.commit()
+    thread = threading.Thread(target=release)
+    thread.start()
+    try:
+        assert accept_report(conn, cert, body(node))["accepted"]
+    finally:
+        thread.join()
+        conn.close()
+        blocker.close()
+
+
 def test_rotated_certificate_revokes_old_after_first_valid_report(reporting):
     conn, node, _, old, _, _, vault = reporting
     accept_report(conn, old, body(node))

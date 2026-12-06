@@ -2,7 +2,9 @@
 import hashlib
 import ipaddress
 import json
+import contextlib
 import secrets
+import sqlite3
 import time
 import uuid
 
@@ -56,6 +58,31 @@ def migrate(conn):
         conn.execute("INSERT INTO node_report_migrations VALUES (2, ?)", (time.time(),))
 
 
+@contextlib.contextmanager
+def _write_lock(conn):
+    """Take the database write lock before the first read.
+
+    A deferred transaction that reads first cannot wait for another writer when
+    it upgrades to a write: SQLite answers "database is locked" at once. Taking
+    the lock up front lets the busy timeout do its work.
+    """
+    if conn.in_transaction:
+        with _transaction(conn):
+            yield
+        return
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+    except BaseException:
+        conn.rollback()
+        raise
+    conn.commit()
+
+
+def _database_busy(error):
+    return isinstance(error, sqlite3.OperationalError) and ("locked" in str(error) or "busy" in str(error))
+
+
 def accept_report(conn, certificate_der, payload, *, now=None):
     now = time.time() if now is None else now
     if (not isinstance(payload, dict) or set(payload) != {"version", "node_id", "sequence", "addresses", "source"}
@@ -83,7 +110,7 @@ def accept_report(conn, certificate_der, payload, *, now=None):
     fingerprint = hashlib.sha256(certificate_der).hexdigest()
     normalized = dict(payload, addresses=sorted(addresses))
     payload_hash = hashlib.sha256(json.dumps(normalized, sort_keys=True).encode()).hexdigest()
-    with _transaction(conn):
+    with _write_lock(conn):
         row = conn.execute("""SELECT node_id,state,expires_at FROM node_certificates WHERE fingerprint=?""", (fingerprint,)).fetchone()
         if not row or row[0] != node_id or row[1] == "revoked" or row[2] <= now:
             raise web.HTTPForbidden(text="node credential is inactive")
@@ -143,7 +170,13 @@ def create_app(conn):
             payload = await request.json()
         except (ValueError, TypeError):
             raise web.HTTPBadRequest(text="invalid JSON") from None
-        return web.json_response(accept_report(conn, peer.getpeercert(binary_form=True), payload))
+        try:
+            return web.json_response(accept_report(conn, peer.getpeercert(binary_form=True), payload))
+        except sqlite3.OperationalError as error:
+            if not _database_busy(error):
+                raise
+            # The agent sends the same frame again on its next round.
+            return web.json_response({"accepted": False, "error": "busy"}, status=503, headers={"Retry-After": "15"})
     app = web.Application(client_max_size=16384)
     app.router.add_post("/node/report", report)
     return app
