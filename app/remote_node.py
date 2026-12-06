@@ -68,7 +68,8 @@ TUNING_SETTINGS = (("net.core.default_qdisc", "fq"), ("net.ipv4.tcp_congestion_c
                    ("net.ipv4.tcp_rmem", "4096 131072 16777216"), ("net.ipv4.tcp_wmem", "4096 65536 16777216"),
                    ("net.ipv4.tcp_mtu_probing", "1"), ("net.ipv4.tcp_slow_start_after_idle", "0"))
 ALERT_CONFIG = "/etc/amnezia-control/alerts.json"
-ALERT_SILENCE = 300     # seconds without any link probe before the foreign node alerts
+ALERT_SILENCE = 240     # seconds without a passing link check before the foreign node alerts
+ALERT_PAIR_WINDOW = 10  # a check passes when its UDP answer follows its TCP request this closely
 ALERT_STARTUP_GRACE = 360
 UNBIND_MARKER = "foreign-unbound.json"
 BOT_MARK = 44050
@@ -772,10 +773,22 @@ class LinkSilenceAlert:
     def __init__(self, started, *, silence=ALERT_SILENCE, grace=ALERT_STARTUP_GRACE):
         self.started, self.silence, self.grace = started, silence, grace
         self.last_probe = None
+        self.last_tcp = None
         self.alerted = False
 
     def probe(self, now):
+        """A whole check passed: the controller would count this link as working."""
         self.last_probe = now
+
+    def tcp(self, now):
+        self.last_tcp = now
+
+    def udp(self, now):
+        # The controller counts a link as working only when both its TCP request and
+        # the UDP exchange that follows it answer. A stray packet that gets through a
+        # failing link must not hide the outage from administrators.
+        if self.last_tcp is not None and 0 <= now - self.last_tcp <= ALERT_PAIR_WINDOW:
+            self.probe(now)
 
     def due(self, now):
         """'down', 'up' or None for this moment."""
@@ -825,9 +838,14 @@ def alert_loop(state, lock, *, config_path=ALERT_CONFIG, clock=time.time, sleep=
         with lock:
             kind = state.due(now) if config else None
             quiet = now - (state.last_probe if state.last_probe is not None else state.started)
-        if kind and sender(config, alert_text(kind, config.get("name", "Зарубежный сервер"), quiet, now)):
-            with lock:
-                state.alerted = kind == "down"
+        if kind:
+            delivered = sender(config, alert_text(kind, config.get("name", "Зарубежный сервер"), quiet, now))
+            # The journal shows whether the foreign node spoke up; the token is never logged.
+            print(f"link alert {kind}: {'delivered' if delivered else 'not delivered'}, quiet {int(quiet)} s",
+                  file=sys.stderr, flush=True)
+            if delivered:
+                with lock:
+                    state.alerted = kind == "down"
         if once:
             return kind
         sleep(10)
@@ -840,15 +858,15 @@ def vless_health_server(node_id):
     silence = LinkSilenceAlert(time.time())
     lock = threading.Lock()
 
-    def seen():
+    def seen(kind):
         with lock:
-            silence.probe(time.time())
+            getattr(silence, kind)(time.time())
     threading.Thread(target=alert_loop, args=(silence, lock), daemon=True).start()
 
     class Health(http.server.BaseHTTPRequestHandler):
         timeout = 3
         def do_GET(self):
-            seen()
+            seen("tcp")
             body = canonical({"node_id": node_id, "source": self.client_address[0]})
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -864,7 +882,7 @@ def vless_health_server(node_id):
         while True:
             nonce, source = receiver.recvfrom(257)
             if len(nonce) == 16:
-                seen()
+                seen("udp")
                 receiver.sendto(canonical({"node_id": node_id, "source": source[0], "nonce": nonce.hex()}), source)
 
 

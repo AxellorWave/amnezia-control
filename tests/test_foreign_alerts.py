@@ -32,6 +32,26 @@ def test_no_alert_while_probes_arrive():
         assert state.due(now + 5) is None
 
 
+def test_stray_packets_through_a_failing_link_do_not_hide_the_outage():
+    state = LinkSilenceAlert(0, silence=240, grace=360)
+    state.tcp(400)
+    state.udp(400 + remote_node.ALERT_PAIR_WINDOW + 1)   # the UDP half of that check was lost
+    for now in range(420, 700, 30):
+        state.tcp(now)                                   # TCP alone gets through now and then
+    state.udp(650 - 30)                                  # UDP from an earlier, unrelated moment
+    assert state.due(700) == "down"
+
+
+def test_check_with_both_halves_counts_as_working():
+    state = LinkSilenceAlert(0, silence=240, grace=360)
+    state.tcp(400)
+    state.udp(403)
+    assert state.last_probe == 403
+    assert state.due(600) is None
+    state.udp(700)                                       # UDP without a fresh TCP request
+    assert state.last_probe == 403
+
+
 def test_loop_sends_once_and_retries_failed_delivery(tmp_path):
     config = tmp_path / "alerts.json"
     config.write_text(json.dumps({"token": TOKEN, "chat_ids": [1], "name": "Германия"}))

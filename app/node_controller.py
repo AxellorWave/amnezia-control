@@ -13,7 +13,7 @@ def main():
     path = os.getenv("DB_PATH", "bot.db")
     if not os.path.isfile(path):
         raise SystemExit("initialize the database before starting node reporting")
-    conn = sqlite3.connect(path, timeout=5)
+    conn = sqlite3.connect(path, timeout=15)
     conn.execute("PRAGMA foreign_keys=ON")
     context = server_context(os.environ["SERVER_TLS_DIR"], os.environ["SERVER_TLS_PASSWORD_FILE"])
     app = create_app(conn)
