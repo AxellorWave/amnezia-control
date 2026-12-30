@@ -160,6 +160,8 @@ async def create(bot: Bot, chat_id: int, amount: int, *, now: float | None = Non
     db.commit()
     me = await bot.me()
     body = {"amount": {"value": f"{amount}.00", "currency": "RUB"}, "capture": True,
+            # One-off payment: without this the checkout page offers to allow automatic charges.
+            "save_payment_method": False,
             "confirmation": {"type": "redirect", "return_url": f"https://t.me/{me.username}"},
             "description": DESCRIPTION, "metadata": {"donation_id": donation_id}}
     # The outcome of a timeout or a 5xx is unknown: the same key returns the same payment.
@@ -227,7 +229,9 @@ async def thank(bot: Bot, donation_id: str) -> None:
     for admin in ADMIN_IDS:
         if admin != row["chat_id"]:
             await notify(bot, admin, f"<h3>{em('donate')} Донат {row['amount']} ₽{note}</h3>"
-                         + (user_table(u) if u else ""))
+                         + (user_table(u) if u else ""),
+                         kb([btn("Написать", f"msg:{row['chat_id']}", style="primary", icon="message")] if u else [],
+                            [btn("Меню", "menu", icon="back")]))
 
 
 async def poll(bot: Bot, *, now: float | None = None) -> None:

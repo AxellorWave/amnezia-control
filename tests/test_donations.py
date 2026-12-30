@@ -19,6 +19,7 @@ class Bot:
 
     async def send_rich_message(self, chat_id, rich_message, reply_markup=None):
         self.sent.append((chat_id, rich_message.html))
+        self.markup = reply_markup
         return SimpleNamespace(message_id=1)
 
 
@@ -62,6 +63,7 @@ def test_payment_request_has_no_personal_data_and_is_reused(api):
     method, url, body, key = api.calls[0]
     assert (method, url, key) == ("POST", D.API, row["id"])
     assert body["amount"] == {"value": "300.00", "currency": "RUB"} and body["capture"] is True
+    assert body["save_payment_method"] is False
     assert "700" not in str(body).replace(row["id"], "") and "Донор" not in str(body)
     assert asyncio.run(D.create(Bot(), 700, 300))["id"] == row["id"] and len(api.calls) == 1
 
@@ -99,6 +101,7 @@ def test_paid_donation_thanks_once(api):
     assert D.get(row["id"])["status"] == "succeeded"
     assert [chat for chat, _ in bot.sent] == [700, *D.ADMIN_IDS]
     assert "300 ₽" in bot.sent[0][1] and "тестовый" in bot.sent[0][1]
+    assert _buttons(bot.markup) == ["msg:700", "menu"]      # the last message went to an admin
 
 
 def test_wrong_amount_canceled_and_network_error(api):
