@@ -160,6 +160,8 @@ async def create(bot: Bot, chat_id: int, amount: int, *, now: float | None = Non
     db.commit()
     me = await bot.me()
     body = {"amount": {"value": f"{amount}.00", "currency": "RUB"}, "capture": True,
+            # One-off payment: without this the checkout page offers to allow automatic charges.
+            "save_payment_method": False,
             "confirmation": {"type": "redirect", "return_url": f"https://t.me/{me.username}"},
             "description": DESCRIPTION, "metadata": {"donation_id": donation_id}}
     # The outcome of a timeout or a 5xx is unknown: the same key returns the same payment.

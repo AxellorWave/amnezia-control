@@ -62,6 +62,7 @@ def test_payment_request_has_no_personal_data_and_is_reused(api):
     method, url, body, key = api.calls[0]
     assert (method, url, key) == ("POST", D.API, row["id"])
     assert body["amount"] == {"value": "300.00", "currency": "RUB"} and body["capture"] is True
+    assert body["save_payment_method"] is False
     assert "700" not in str(body).replace(row["id"], "") and "Донор" not in str(body)
     assert asyncio.run(D.create(Bot(), 700, 300))["id"] == row["id"] and len(api.calls) == 1
 
