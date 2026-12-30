@@ -49,9 +49,10 @@ async def announce(bot: Bot, chat_id: int) -> None:
 
 def mark_opened(admin_id: int, message_id: int) -> None:
     """The admin turned the notice into another screen: it must not be overwritten later."""
-    if db.execute("UPDATE access_notices SET opened=1 WHERE admin_id=? AND message_id=? AND opened=0",
-                  (admin_id, message_id)).rowcount:
-        db.commit()
+    db.execute("UPDATE access_notices SET opened=1 WHERE admin_id=? AND message_id=? AND opened=0",
+               (admin_id, message_id))
+    # An UPDATE that matches nothing still locks the database for other connections until the commit.
+    db.commit()
 
 
 async def navigation_middleware(handler, event, data):
