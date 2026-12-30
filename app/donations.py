@@ -23,6 +23,8 @@ log = logging.getLogger("amnezia-bot")
 API = "https://api.yookassa.ru/v3/payments"
 AMOUNTS = (100, 300, 500, 1000)
 MIN_AMOUNT, MAX_AMOUNT = 10, 100_000
+DEFAULT_GOAL, MAX_GOAL = 1300, 1_000_000
+BAR_CELLS = 10
 DESCRIPTION = "Добровольный донат на оплату серверов"
 REUSE_SEC = 45 * 60             # YooKassa closes most unpaid payments after an hour
 FRESH_SEC = 15 * 60             # check often right after creation, then once a minute
@@ -42,7 +44,7 @@ def enabled() -> bool:
 
 def available(uid: int) -> bool:
     """A test shop takes no real money, so only the admins see it."""
-    return enabled() and (uid in ADMIN_IDS or not config.YOOKASSA_SECRET_KEY.startswith("test_"))
+    return enabled() and (uid in ADMIN_IDS or not is_test_shop())
 
 
 def get(donation_id: str):
@@ -55,13 +57,57 @@ def _update(donation_id: str, **fields) -> None:
     db.commit()
 
 
-def parse_amount(text: str) -> int:
+def parse_amount(text: str, maximum: int = MAX_AMOUNT) -> int:
     """Whole roubles from what the user typed."""
     value = "".join((text or "").lower().split()).removesuffix("₽").removesuffix("рублей").removesuffix("руб.")
     value = value.removesuffix("руб").removesuffix("р")
-    if not (value.isascii() and value.isdigit() and len(value) <= 9) or not MIN_AMOUNT <= int(value) <= MAX_AMOUNT:
-        raise DonationError(f"Нужна сумма целым числом от {MIN_AMOUNT} до {MAX_AMOUNT} ₽.")
+    if not (value.isascii() and value.isdigit() and len(value) <= 9) or not MIN_AMOUNT <= int(value) <= maximum:
+        raise DonationError(f"Нужна сумма целым числом от {MIN_AMOUNT} до {maximum} ₽.")
     return int(value)
+
+
+def is_test_shop() -> bool:
+    return config.YOOKASSA_SECRET_KEY.startswith("test_")
+
+
+def goal() -> tuple[int, float]:
+    """(sum to collect, start of the current count)."""
+    row = db.execute("SELECT amount, since FROM donation_goal WHERE id=1").fetchone()
+    return (row["amount"], row["since"]) if row else (DEFAULT_GOAL, 0.0)
+
+
+def _save_goal(amount: int, since: float) -> None:
+    db.execute("INSERT OR REPLACE INTO donation_goal (id, amount, since) VALUES (1, ?, ?)", (amount, since))
+    db.commit()
+
+
+def set_goal(amount: int) -> None:
+    _save_goal(amount, goal()[1])
+
+
+def reset_counter(now: float | None = None) -> None:
+    """Start counting from zero; the donations themselves stay in the database."""
+    _save_goal(goal()[0], time.time() if now is None else now)
+
+
+def collected() -> int:
+    """Paid since the last reset. Test payments count only while the test shop is on."""
+    return db.execute("SELECT COALESCE(SUM(amount), 0) FROM donations WHERE status='succeeded' "
+                      "AND paid_at>? AND test=?", (goal()[1], int(is_test_shop()))).fetchone()[0]
+
+
+def money(amount: int) -> str:
+    return f"{amount:,}".replace(",", " ") + " ₽"
+
+
+def progress_text() -> str:
+    target, got = goal()[0], collected()
+    # A started bar is never empty and an unfinished one never looks full.
+    cells = BAR_CELLS if got >= target else min(BAR_CELLS - 1, max(got * BAR_CELLS // target, int(got > 0)))
+    left = (f"Осталось собрать на оплату серверов: <b>{money(target - got)}</b>" if got < target
+            else "<b>На оплату серверов собрано, спасибо!</b>")
+    return (f"<blockquote>{left}<br>{'▰' * cells}{'▱' * (BAR_CELLS - cells)} {got * 100 // target}%<br>"
+            f"Собрано {money(got)} из {money(target)}</blockquote>")
 
 
 async def _call(method: str, url: str, *, body: dict | None = None, key: str | None = None):
