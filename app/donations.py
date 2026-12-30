@@ -229,7 +229,9 @@ async def thank(bot: Bot, donation_id: str) -> None:
     for admin in ADMIN_IDS:
         if admin != row["chat_id"]:
             await notify(bot, admin, f"<h3>{em('donate')} Донат {row['amount']} ₽{note}</h3>"
-                         + (user_table(u) if u else ""))
+                         + (user_table(u) if u else ""),
+                         kb([btn("Написать", f"msg:{row['chat_id']}", style="primary", icon="message")] if u else [],
+                            [btn("Меню", "menu", icon="back")]))
 
 
 async def poll(bot: Bot, *, now: float | None = None) -> None:

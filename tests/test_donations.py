@@ -19,6 +19,7 @@ class Bot:
 
     async def send_rich_message(self, chat_id, rich_message, reply_markup=None):
         self.sent.append((chat_id, rich_message.html))
+        self.markup = reply_markup
         return SimpleNamespace(message_id=1)
 
 
@@ -100,6 +101,7 @@ def test_paid_donation_thanks_once(api):
     assert D.get(row["id"])["status"] == "succeeded"
     assert [chat for chat, _ in bot.sent] == [700, *D.ADMIN_IDS]
     assert "300 ₽" in bot.sent[0][1] and "тестовый" in bot.sent[0][1]
+    assert _buttons(bot.markup) == ["msg:700", "menu"]      # the last message went to an admin
 
 
 def test_wrong_amount_canceled_and_network_error(api):
