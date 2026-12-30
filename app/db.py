@@ -47,6 +47,19 @@ LEGACY_SCHEMAS = (
 )
 
 
+BOT_SCHEMAS = (
+    # request messages sent to the admins, to replace them once somebody decides
+    """CREATE TABLE IF NOT EXISTS access_notices (
+        chat_id INTEGER NOT NULL, admin_id INTEGER NOT NULL, message_id INTEGER NOT NULL,
+        opened INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(chat_id, admin_id))""",
+    """CREATE TABLE IF NOT EXISTS donations (
+        id TEXT PRIMARY KEY, chat_id INTEGER NOT NULL, amount INTEGER NOT NULL,
+        status TEXT NOT NULL, payment_id TEXT UNIQUE, url TEXT, test INTEGER NOT NULL DEFAULT 0,
+        created_at REAL NOT NULL, checked_at REAL NOT NULL DEFAULT 0, paid_at REAL,
+        notified INTEGER NOT NULL DEFAULT 0)""",
+)
+
+
 def init_db(connection=None):
     """Initialize a supplied staging connection without touching the live DB."""
     _initialize(db if connection is None else connection)
@@ -108,7 +121,7 @@ def _initialize(db):
     # last_seen — когда человек последний раз был в сети именно в этом протоколе
     if "last_seen" not in [r[1] for r in db.execute("PRAGMA table_info(traffic)")]:
         db.execute("ALTER TABLE traffic ADD COLUMN last_seen TEXT")
-    for sql in (*ROUTE_SCHEMAS, *LEGACY_SCHEMAS):
+    for sql in (*ROUTE_SCHEMAS, *LEGACY_SCHEMAS, *BOT_SCHEMAS):
         db.execute(sql)
     if "bc_id" not in [row[1] for row in db.execute("PRAGMA table_info(conversations)")]:
         db.execute("ALTER TABLE conversations ADD COLUMN bc_id INTEGER")

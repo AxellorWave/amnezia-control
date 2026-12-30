@@ -9,7 +9,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardMarkup, Message
 
-from .. import detect
+from .. import access_requests, detect, donations
 from ..access import device_limit, has_access, is_admin, own_device
 from ..config import (ADMIN_IDS, ANDROID_URL, DESKTOP_SITE_URL, DESKTOP_URL, IOS_URL)
 from ..db import (db, devices_count, get_device, get_user, now, set_user, sub_devices,
@@ -95,6 +95,8 @@ def main_menu(uid: int) -> tuple[str, InlineKeyboardMarkup]:
                  btn("Написать админу", "umsg", icon="message")])
     rows.append([btn("Не работает сайт", "sr:new", icon="globe"),
                  btn("Мои заявки", "sr:mine:0", icon="message")])
+    if donations.available(uid):
+        rows.append([btn("Поддержать проект", "donate", icon="donate")])
     if is_admin(uid):
         rows.append([btn("Админка", "adm", icon="admin")])
     return text, kb(*rows)
@@ -546,13 +548,8 @@ async def send_request(cb: CallbackQuery, bot: Bot):
     set_user(uid, username=cb.from_user.username, name=cb.from_user.full_name, status="pending")
     await show(cb, f"<h3>{em('send')} Заявка отправлена!</h3>"
                    f"<p>Как только администратор её одобрит — я напишу.</p>")
-    u = get_user(uid)
-    for admin in ADMIN_IDS:
-        await notify(bot, admin, f"<h3>{em('bell')} Новая заявка на VPN</h3>" + user_table(u),
-                     kb([btn("Одобрить", f"ok:{uid}", style="success", icon="ok"),
-                         btn("Отклонить", f"no:{uid}", style="danger", icon="no")],
-                        [btn("Карточка", f"u:{uid}", icon="user")]))
     await cb.answer()
+    await access_requests.announce(bot, uid)
 
 
 @router.callback_query(F.data == "menu")

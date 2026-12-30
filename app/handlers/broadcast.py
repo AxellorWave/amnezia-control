@@ -8,7 +8,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Message
 
-from .. import broadcast as B
+from .. import broadcast as B, donations
 from ..access import has_access, is_admin
 from ..config import ADMIN_IDS
 from ..db import db, get_user
@@ -47,7 +47,8 @@ def section_view() -> tuple[str, object]:
             f"<p>Собери черновик из любых сообщений (текст с премиум-эмодзи, фото, альбомы, "
             f"видео, стикеры, опросы…), посмотри предпросмотр, выбери получателей и отправь.</p>")
     rows = [[btn("Новая рассылка", "bc:new", style="primary", icon="draft")],
-            [btn("Обновите подписку", "bc:tpl:sub", icon="subscription")]]
+            [btn("Обновите подписку", "bc:tpl:sub", icon="subscription")],
+            [btn("Попросить о донате", "bc:tpl:donate", icon="donate")]]
     if active:
         text += table([[f"#{b['id']}", status_name(b), progress_line(b["id"])] for b in active],
                       head=["", "Состояние", "Прогресс"], caption="Сейчас")
@@ -399,7 +400,8 @@ async def cb_options(cb: CallbackQuery, state: FSMContext):
         await show(cb, *(await asyncio.to_thread(recipients_view, bc["id"])))
         return await cb.answer()
     elif act == "link":
-        rows = [[btn(name, f"bco:ls:{sec}")] for sec, name in B.SECTIONS.items()]
+        rows = [[btn(name, f"bco:ls:{sec}")] for sec, name in B.SECTIONS.items()
+                if sec != "donate" or donations.enabled()]
         rows.append([btn("Своя ссылка (URL)", "bco:lurl", icon="link")])
         rows.append([btn("Без кнопки", "bco:lnone", icon="no"), btn("Назад", "bco", icon="back")])
         await show(cb, f"<h3>{em('link')} Кнопка под последним сообщением</h3>"
@@ -699,21 +701,35 @@ UPDATE_SUB_TEXT = (
     "Если VPN не подключается — открой бота и нажми «Не работает VPN».")
 
 
+DONATE_TEXT = (
+    "{icon} <b>Поддержи проект</b>\n\n"
+    "Этот VPN бесплатный, но серверы стоят денег, и мы платим за них сами. Если сервис тебе "
+    "полезен, можешь помочь с оплатой любой суммой.\n\n"
+    "Это добровольно: доступ останется у всех, независимо от доната. Спасибо!")
+
+
 async def start_update_sub(target, bot: Bot, state: FSMContext | None = None) -> int:
     """Готовый черновик «Обновите подписку» → экран выбора получателей (группа «С подпиской»)."""
+    return await start_template(target, bot, state, UPDATE_SUB_TEXT.format(icon=em("broadcast")),
+                                "sub", "sub")
+
+
+async def start_template(target, bot: Bot, state: FSMContext | None, text: str, group: str,
+                         section: str) -> int:
+    """Черновик с готовым текстом и кнопкой раздела → экран выбора получателей."""
     admin_id = target.from_user.id
     chat_id = target.message.chat.id if isinstance(target, CallbackQuery) else target.chat.id
     m = await with_emoji_fallback(lambda t, mk: bot.send_message(chat_id, t, reply_markup=mk),
-                                  UPDATE_SUB_TEXT.format(icon=em("broadcast")), None)
-    bc_id = B.create("mass", admin_id, options={"group": "sub",
-                                                 "link": {"text": B.SECTIONS["sub"],
-                                                          "section": "sub"}})
+                                  text, None)
+    bc_id = B.create("mass", admin_id, options={"group": group,
+                                                 "link": {"text": B.SECTIONS[section],
+                                                          "section": section}})
     B.add_item(bc_id, m)
     if state is not None:
         await state.clear()
         await state.update_data(bc_id=bc_id)
     await send_view(bot, chat_id, f"<p>{em('draft')} Черновик готов — выше то, что получат "
-                                  f"пользователи (с кнопкой «Моя подписка»).</p>")
+                                  f"пользователи (с кнопкой «{B.SECTIONS[section]}»).</p>")
     await send_view(bot, chat_id, *(await asyncio.to_thread(recipients_view, bc_id)))
     return bc_id
 
@@ -723,6 +739,16 @@ async def start_update_sub(target, bot: Bot, state: FSMContext | None = None) ->
 async def cb_tpl_sub(cb: CallbackQuery, state: FSMContext, bot: Bot):
     await cb.answer()
     await start_update_sub(cb, bot, state)
+
+
+@router.callback_query(F.data == "bc:tpl:donate")
+@admin_only
+async def cb_tpl_donate(cb: CallbackQuery, state: FSMContext, bot: Bot):
+    if not donations.enabled():
+        return await cb.answer("Сначала добавь YOOKASSA_SHOP_ID и YOOKASSA_SECRET_KEY в .env "
+                               "и перезапусти бота.", show_alert=True)
+    await cb.answer()
+    await start_template(cb, bot, state, DONATE_TEXT.format(icon=em("donate")), "all", "donate")
 
 
 # ============================================== переписка с пользователем ===

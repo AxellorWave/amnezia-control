@@ -9,7 +9,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 
-from .. import detect
+from .. import access_requests, detect
 from ..access import is_admin
 from ..config import MAX_DEVICES, VPN_HOST
 from ..db import bot_pubs, db, devices_count, get_user, set_user, sub_devices, user_devices
@@ -243,6 +243,14 @@ async def cb_dash(cb: CallbackQuery):
     await cb.answer()
 
 
+async def already_decided(cb: CallbackQuery, chat_id: int):
+    """Заявку уже закрыл другой админ: решение не меняем, показываем актуальную карточку."""
+    u = get_user(chat_id)
+    state = STATUS_NAME.get(u["status"], u["status"]) if u else "заявки больше нет"
+    await cb.answer(f"Заявка уже рассмотрена: {state}. Ничего не изменено.", show_alert=True)
+    await show(cb, *(await asyncio.to_thread(user_card, chat_id)))
+
+
 @router.callback_query(F.data.startswith("ok:"))
 @admin_only
 async def approve(cb: CallbackQuery, bot: Bot):
@@ -250,11 +258,13 @@ async def approve(cb: CallbackQuery, bot: Bot):
     u = get_user(chat_id)
     if not u:
         return await cb.answer("Пользователь не найден", show_alert=True)
-    set_user(chat_id, status="approved")
+    if not access_requests.decide(chat_id, "approved"):
+        return await already_decided(cb, chat_id)
     await access_changed(chat_id, True)
     await show(cb, f"<h3>{em('ok')} Заявка одобрена</h3>" + user_table(u),
                kb([btn("Открыть карточку", f"u:{chat_id}", icon="user")]))
     sent = await notify_approved(bot, chat_id)
+    await access_requests.close(bot, chat_id, cb.from_user)
     await cb.answer("Одобрено" if sent else "Одобрено, но написать ему не вышло",
                     show_alert=not sent)
 
@@ -298,11 +308,13 @@ async def restore(cb: CallbackQuery, bot: Bot):
 @admin_only
 async def deny(cb: CallbackQuery, bot: Bot):
     chat_id = int(cb.data[3:])
-    set_user(chat_id, status="denied")
+    if not access_requests.decide(chat_id, "denied"):
+        return await already_decided(cb, chat_id)
     u = get_user(chat_id)
     await show(cb, f"<h3>{em('no')} Заявка отклонена</h3>" + user_table(u),
                kb([btn("Открыть карточку", f"u:{chat_id}", icon="user")]))
     await notify(bot, chat_id, f"<p>{em('sad')} К сожалению, заявка отклонена.</p>")
+    await access_requests.close(bot, chat_id, cb.from_user)
     await cb.answer("Отклонено")
 
 
@@ -323,6 +335,10 @@ async def ask_revoke(cb: CallbackQuery):
 @admin_only
 async def do_revoke(cb: CallbackQuery, bot: Bot):
     chat_id = int(cb.data[5:])
+    u = get_user(chat_id)
+    if not u or u["status"] != "approved":
+        await cb.answer("Доступ уже закрыт", show_alert=True)
+        return await show(cb, *(await asyncio.to_thread(user_card, chat_id)))
     for d in user_devices(chat_id):
         await delete_device(d)
     set_user(chat_id, status="revoked")
@@ -336,6 +352,10 @@ async def do_revoke(cb: CallbackQuery, bot: Bot):
 @admin_only
 async def allow_again(cb: CallbackQuery):
     chat_id = int(cb.data[3:])
+    u = get_user(chat_id)
+    if not u or u["status"] not in ("denied", "revoked"):
+        await cb.answer("Доступ этого человека уже изменён", show_alert=True)
+        return await show(cb, *(await asyncio.to_thread(user_card, chat_id)))
     db.execute("DELETE FROM users WHERE chat_id=?", (chat_id,))
     db.execute("DELETE FROM sub_devices WHERE chat_id=?", (chat_id,))
     db.commit()

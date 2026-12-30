@@ -6,7 +6,7 @@ from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.types import BotCommand
 
-from . import (backup, broadcast as bcast, detect, geo, health, routes, sub_server,
+from . import (access_requests, backup, broadcast as bcast, detect, donations, geo, health, routes, sub_server,
                subsync)
 from .config import ADMIN_IDS, BOT_TOKEN
 from .db import touch_bot
@@ -20,7 +20,7 @@ from .ui import btn, em, kb, notify
 from .node_reports import notifications_loop as node_notifications_loop
 from .bot_transport import create_session as create_bot_session
 from .site_requests import notifications_loop as site_notifications_loop
-from .handlers import site_requests as site_requests_handler
+from .handlers import site_requests as site_requests_handler, donations as donations_handler
 
 log = logging.getLogger("amnezia-bot")
 _bg: list[asyncio.Task] = []      # держим ссылки на фоновые задачи
@@ -76,12 +76,14 @@ async def main():
     dp.update.outer_middleware(migration_guard)
     from .job_progress import navigation_middleware
     dp.callback_query.outer_middleware(navigation_middleware)
+    dp.callback_query.outer_middleware(access_requests.navigation_middleware)
     dp.update.outer_middleware(touch_middleware)
     dp.update.outer_middleware(health.incident_middleware)
     dp.include_router(servers_admin.router)
     dp.include_router(server_policy.router)
     dp.include_router(site_requests_handler.router)
     dp.include_router(user.router)
+    dp.include_router(donations_handler.router)
     dp.include_router(subscription.router)
     dp.include_router(admin.router)
     dp.include_router(protocols_admin.router)
@@ -116,6 +118,7 @@ async def main():
                 asyncio.create_task(backup.backup_loop(bot)),
                 asyncio.create_task(bcast.broadcast_loop(bot)),
                 asyncio.create_task(health.health_loop(bot)),
+                asyncio.create_task(donations.payments_loop(bot)),
                 asyncio.create_task(health.incident_watch_loop(bot)),
                 asyncio.create_task(routes.routes_loop())])
     await dp.start_polling(bot)

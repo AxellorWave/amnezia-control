@@ -23,7 +23,7 @@ from . import backup
 
 DATA_TABLES = ("users", "devices", "protocols", "sub_devices", "limit_notices", "traffic",
                "route_overrides", "route_prefs", "broadcasts", "bc_items", "bc_queue", "conversations",
-               "incidents", "incident_notified", "block_checks")
+               "incidents", "incident_notified", "block_checks", "access_notices", "donations")
 MACHINE_FIELDS = {"PreUp", "PostUp", "PreDown", "PostDown", "DNS", "Table", "SaveConfig", "FwMark"}
 AWG_FIELDS = {"PrivateKey", "Address", "ListenPort", "MTU", "Jc", "Jmin", "Jmax", "S1", "S2", "S3", "S4",
               "H1", "H2", "H3", "H4", "HeaderProtectionKey", "ContentPaddingAddition", "RekeyAfterTime",

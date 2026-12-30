@@ -1,6 +1,7 @@
 """Low-overhead host sampling through the existing restricted SSH executor."""
 import asyncio
 import json
+import logging
 import math
 import sqlite3
 import threading
@@ -13,6 +14,7 @@ from .remote_node import VERSION, SERVICE_USER
 from .server_inventory import configured_vault
 from .ssh import HostTrust, Target, connect
 
+log = logging.getLogger(__name__)
 INTERVAL = 30
 STALE_AFTER = 90
 
@@ -119,10 +121,20 @@ async def collect(conn, node_id, vault):
 
 
 def sampler(path, stop):
-    conn = sqlite3.connect(path, timeout=5)
+    """Sample until stopped: a locked database must not end the thread for good."""
+    while not stop.is_set():
+        try:
+            _sample(path, stop)
+        except Exception as error:
+            log.warning('Resource sampling interrupted (%s); retrying', type(error).__name__)
+            stop.wait(INTERVAL)
+
+
+def _sample(path, stop):
+    conn = sqlite3.connect(path, timeout=30)
     conn.row_factory = sqlite3.Row
-    migrate(conn)
     try:
+        migrate(conn)
         while not stop.is_set():
             nodes = conn.execute("SELECT node_id FROM node_services WHERE state='ready' AND "
                                  + not_retired(conn, "node_id")).fetchall()

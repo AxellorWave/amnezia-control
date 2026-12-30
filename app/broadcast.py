@@ -27,7 +27,8 @@ log = logging.getLogger("amnezia-bot")
 MSK = timezone(timedelta(hours=3))
 RATE = 25                      # сообщений в секунду (лимит Bot API ~30/с на бота)
 DELETE_WINDOW = 48 * 3600      # Bot API: удалить сообщение можно в течение 48 часов
-SECTIONS = {"menu": "Меню", "sub": "Моя подписка", "devs": "Устройства AmneziaWG", "help": "Как подключиться"}
+SECTIONS = {"menu": "Меню", "sub": "Моя подписка", "devs": "Устройства AmneziaWG", "help": "Как подключиться",
+            "donate": "Поддержать проект"}
 
 
 def init_tables() -> None:

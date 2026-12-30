@@ -42,3 +42,6 @@ HWID_REQUIRED = _flag("HWID_REQUIRED", "0")
 # резервные копии: полная копия админам раз в N дней (0 — выключено), хранить последние N
 BACKUP_EVERY_DAYS = float(os.getenv("BACKUP_EVERY_DAYS", "0") or 0)
 BACKUP_KEEP = int(os.getenv("BACKUP_KEEP", "7"))
+# добровольные донаты через ЮKassa; без обоих значений кнопки доната скрыты
+YOOKASSA_SHOP_ID = os.getenv("YOOKASSA_SHOP_ID", "").strip()
+YOOKASSA_SECRET_KEY = os.getenv("YOOKASSA_SECRET_KEY", "").strip()
