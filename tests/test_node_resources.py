@@ -67,3 +67,24 @@ def test_admin_view_marks_stale_data_and_first_measurement(monkeypatch, tmp_path
     assert 'Свежий замер недоступен' in text and 'ожидаем второй замер' in text
     assert 'память' in text.lower() and 'Мбит/с' not in text
     assert keyboard.inline_keyboard[0][0].callback_data == 'srv:load'
+
+
+def test_sampler_survives_a_locked_database(monkeypatch, tmp_path):
+    import threading
+    from app import node_resources
+    stop, calls = threading.Event(), []
+
+    def locked_once(conn, column):
+        calls.append(column)
+        if len(calls) == 1:
+            raise sqlite3.OperationalError('database is locked')
+        stop.set()
+        return '1'
+    path = tmp_path / 'bot.db'
+    with sqlite3.connect(path) as conn:
+        init_db(conn)
+    monkeypatch.setattr(node_resources, 'INTERVAL', 0.01)
+    monkeypatch.setattr(node_resources, 'not_retired', locked_once)
+    thread = node_resources.start_sampler(str(path), stop)
+    thread.join(5)
+    assert not thread.is_alive() and len(calls) == 2

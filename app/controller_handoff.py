@@ -24,7 +24,10 @@ from .vault import _read_private
 
 BUSINESS = ('users', 'devices', 'sub_devices', 'limit_notices', 'traffic', 'route_prefs',
             'broadcasts', 'bc_items', 'bc_queue', 'conversations', 'incidents', 'incident_notified',
-            'block_checks', 'site_requests', 'site_request_events', 'site_request_outbox')
+            'block_checks', 'site_requests', 'site_request_events', 'site_request_outbox',
+            'access_notices', 'donations')
+# Packages made by earlier releases do not have these tables.
+OPTIONAL_BUSINESS = ('access_notices', 'donations')
 CONFIGURATION = ('controller_identity', 'node_endpoints', 'route_overrides', 'server_route_settings',
                  'node_certificates', 'node_agent_deployments')
 # Activation switches one Compose file into the working mode through .env.
@@ -388,7 +391,8 @@ def apply_final(path, password, confirmation, *, rollback=False):
                     state['finalizing'] = {'sha256': sha, 'backup': backup_dir.name, 'revoked': revoked}
                     # Preserve a retry journal before any file/runtime/DB mutation.
                     write_private(marker_path(), canonical(state))
-                records = {table: _rows(source, table) for table in BUSINESS}
+                records = {table: (_optional_rows if table in OPTIONAL_BUSINESS else _rows)(source, table)
+                           for table in BUSINESS}
                 _apply_awg(awg_update)
                 baseline = _counter_baseline(protocols)
                 with conn:

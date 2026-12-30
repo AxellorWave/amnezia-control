@@ -50,7 +50,7 @@ ENV_KEYS = ("BOT_TOKEN", "ADMIN_IDS", "VPN_HOST", "SERVER_NAME", "CONTAINER", "C
             "WG_BIN", "WG_QUICK_BIN", "DNS1", "DNS2", "MTU", "KEEPALIVE", "MAX_DEVICES",
             "CUSTOM_EMOJI", "GEOIP_DB", "HOST_DATA_DIR", "SUB_HOST", "SUB_PORT", "SUB_LISTEN",
             "HY2_AUTH_PORT", "HWID_REQUIRED", "BACKUP_EVERY_DAYS", "BACKUP_KEEP", "XRAY_API_PORT",
-            "AWG_PROTOCOL_VERSION")
+            "AWG_PROTOCOL_VERSION", "YOOKASSA_SHOP_ID", "YOOKASSA_SECRET_KEY")
 
 
 class BackupError(Exception):
@@ -406,6 +406,9 @@ def env_text(include_token: bool) -> str:
         if re.match(r"^\s*(?:export\s+)?BOT_TOKEN\s*=", line) and not include_token:
             out.append("# BOT_TOKEN не сохранён в копии — впиши токен от @BotFather")
             out.append("BOT_TOKEN=")
+        elif re.match(r"^\s*(?:export\s+)?YOOKASSA_SECRET_KEY\s*=\s*[^\s]", line) and not include_token:
+            out.append("# YOOKASSA_SECRET_KEY не сохранён в копии — возьми ключ в кабинете ЮKassa")
+            out.append("YOOKASSA_SECRET_KEY=")
         else:
             out.append(line)
     return "\n".join(out) + "\n"

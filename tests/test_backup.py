@@ -130,6 +130,14 @@ def test_env_without_token(monkeypatch, tmp_path):
     assert "123:abc" in backup.env_text(include_token=True)
 
 
+def test_payment_key_stays_out_of_telegram_backups(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text("YOOKASSA_SHOP_ID=100500\nYOOKASSA_SECRET_KEY=live_private\n")
+    text = backup.env_text(include_token=False)
+    assert "live_private" not in text and "YOOKASSA_SHOP_ID=100500" in text
+    assert "live_private" in backup.env_text(include_token=True)
+
+
 def test_exported_token_is_removed_without_touching_other_keys(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     (tmp_path / ".env").write_text(" export BOT_TOKEN = '123:private'\nBOT_TOKEN_NOTE=preserve\n")

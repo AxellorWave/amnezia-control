@@ -115,6 +115,7 @@ sudo bash deploy.sh                       # меню; «Настройки» —
 | `SERVER_NAME`, `MAX_DEVICES`, `CUSTOM_EMOJI`, `HWID_REQUIRED` | Имя сервера в приложениях, лимит устройств, эмодзи, требование HWID |
 | `SUB_PORT` | Порт сервера подписок (2096) |
 | `BACKUP_EVERY_DAYS`, `BACKUP_KEEP` | Автоматические полные копии админам (0 — выключено) |
+| `YOOKASSA_SHOP_ID`, `YOOKASSA_SECRET_KEY` | Донаты через ЮKassa: shopId и секретный ключ магазина. Пусто — кнопок доната нет, с тестовым ключом (`test_…`) кнопку видят только админы |
 | `DATA_DIR` | Каталог данных на хосте; по умолчанию `./data` |
 | `SERVER_VAULT_HOST_DIR`, `SERVER_VAULT_HOST_KEY_DIR` | Хранилище секретов и его ключ |
 | `NODE_TLS_BUNDLE_DIR`, `NODE_TLS_PASSWORD_DIR` | TLS контроллера и пароль его ключа |
