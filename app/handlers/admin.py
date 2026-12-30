@@ -76,7 +76,8 @@ def admin_menu() -> tuple[str, InlineKeyboardMarkup]:
             [btn("Из приложения", "adm:app", icon="app"), btn("Дашборд", "adm:dash", icon="status")],
             [btn("Серверы", "srv", icon="server"), btn("Маршрутизация", "sp", icon="globe")],
             [btn(f"Заявки по сайтам ({site_pending})", "sr:queue:open:0", icon="message")],
-            [btn(f"Отклонённые ({denied})", "adm:denied", icon="denied")],
+            [btn(f"Отклонённые ({denied})", "adm:denied", icon="denied"),
+             btn("Донаты", "adm:donate", icon="donate")],
             [btn("Меню", "menu", icon="back")]]
     return text, kb(*rows)
 

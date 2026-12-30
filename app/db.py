@@ -57,6 +57,9 @@ BOT_SCHEMAS = (
         status TEXT NOT NULL, payment_id TEXT UNIQUE, url TEXT, test INTEGER NOT NULL DEFAULT 0,
         created_at REAL NOT NULL, checked_at REAL NOT NULL DEFAULT 0, paid_at REAL,
         notified INTEGER NOT NULL DEFAULT 0)""",
+    # the sum to collect; only donations paid after `since` count towards it
+    """CREATE TABLE IF NOT EXISTS donation_goal (id INTEGER PRIMARY KEY CHECK(id=1),
+        amount INTEGER NOT NULL, since REAL NOT NULL)""",
 )
 
 

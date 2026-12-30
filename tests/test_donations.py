@@ -38,9 +38,11 @@ def api(monkeypatch):
     monkeypatch.setattr(D, "asyncio", SimpleNamespace(sleep=no_sleep))
     D._reported.clear()
     db.execute("DELETE FROM donations")
+    db.execute("DELETE FROM donation_goal")
     set_user(700, name="Донор", status="approved")
     yield SimpleNamespace(calls=calls, replies=replies)
     db.execute("DELETE FROM donations")
+    db.execute("DELETE FROM donation_goal")
     db.execute("DELETE FROM users WHERE chat_id=700")
     db.commit()
 
@@ -173,3 +175,58 @@ def test_broadcast_template_is_a_draft_with_the_donate_button(api):
     bc = asyncio.run(BH.start_template(target, Drafts(), None, BH.DONATE_TEXT.format(icon="x"), "all", "donate"))
     assert BH.B.get(bc)["status"] == "draft"
     assert _buttons(BH.B.link_markup(BH.B.options(bc))) == ["donate"]
+
+
+def _paid(key, amount, paid_at, test=0):
+    db.execute("INSERT INTO donations (id,chat_id,amount,status,payment_id,test,created_at,paid_at) "
+               "VALUES (?,700,?,'succeeded',?,?,?,?)", (key, amount, key, test, paid_at, paid_at))
+    db.commit()
+
+
+def test_progress_counts_real_money_since_the_last_reset(api, monkeypatch):
+    assert D.goal()[0] == 1300 and "1 300 ₽" in D.progress_text() and "▰" not in D.progress_text()
+    _paid("a", 500, 100)
+    _paid("t", 700, 100, test=1)
+    db.execute("INSERT INTO donations (id,chat_id,amount,status,created_at) VALUES ('open',700,900,'pending',100)")
+    assert D.collected() == 500 and "<b>800 ₽</b>" in D.progress_text() and "38%" in D.progress_text()
+    D.set_goal(2000)
+    assert D.collected() == 500 and "<b>1 500 ₽</b>" in D.progress_text()
+    D.reset_counter(now=200)
+    assert D.collected() == 0 and D.goal() == (2000, 200)
+    _paid("b", 2500, 300)
+    assert "собрано, спасибо" in D.progress_text() and "▱" not in D.progress_text() and "125%" in D.progress_text()
+    assert db.execute("SELECT COUNT(*) FROM donations WHERE status='succeeded'").fetchone()[0] == 3
+    monkeypatch.setattr(config, "YOOKASSA_SECRET_KEY", "test_x")
+    assert D.collected() == 0
+
+
+@pytest.mark.parametrize("got,cells", [(1, 1), (650, 5), (1299, 9), (1300, 10)])
+def test_bar_is_neither_empty_after_a_donation_nor_full_too_early(api, got, cells):
+    _paid("a", got, 100)
+    assert D.progress_text().count("▰") == cells
+
+
+def test_only_admins_change_the_goal_and_reset(api, monkeypatch):
+    screens = []
+
+    async def show(target, text, markup=None):
+        screens.append(text)
+
+    async def answer(text="", show_alert=False):
+        pass
+
+    async def clear():
+        pass
+    monkeypatch.setattr(H, "show", show)
+    _paid("a", 500, 100)
+    state = SimpleNamespace(clear=clear)
+    message = lambda uid, text: SimpleNamespace(from_user=SimpleNamespace(id=uid), text=text)
+    press = lambda uid: SimpleNamespace(from_user=SimpleNamespace(id=uid), answer=answer)
+    asyncio.run(H.goal_input(message(700, "5000"), state))
+    asyncio.run(H.cb_reset(press(700)))
+    assert D.goal() == (1300, 0) and D.collected() == 500 and screens == []
+    asyncio.run(H.goal_input(message(1, "много"), state))
+    assert D.goal()[0] == 1300
+    asyncio.run(H.goal_input(message(1, "150 000"), state))
+    asyncio.run(H.cb_reset(press(1)))
+    assert D.goal()[0] == 150_000 and D.collected() == 0 and "150 000 ₽" in screens[-1]

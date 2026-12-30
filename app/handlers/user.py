@@ -96,6 +96,7 @@ def main_menu(uid: int) -> tuple[str, InlineKeyboardMarkup]:
     rows.append([btn("Не работает сайт", "sr:new", icon="globe"),
                  btn("Мои заявки", "sr:mine:0", icon="message")])
     if donations.available(uid):
+        text += donations.progress_text()
         rows.append([btn("Поддержать проект", "donate", icon="donate")])
     if is_admin(uid):
         rows.append([btn("Админка", "adm", icon="admin")])
