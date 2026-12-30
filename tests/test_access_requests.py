@@ -1,10 +1,12 @@
 """Заявку решает один админ, остальные видят итог, повторное нажатие ничего не меняет."""
 import asyncio
+import sqlite3
 from types import SimpleNamespace
 
 import pytest
 
 from app import access_requests as A
+from app.config import DB_PATH
 from app.db import db, get_user, set_user
 from app.handlers import admin
 
@@ -112,3 +114,17 @@ def test_stale_reset_and_revoke_buttons_keep_the_current_state(world):
     set_user(900, status="revoked")
     asyncio.run(admin.do_revoke(Callback(2, "rvok:900"), bot))
     assert to_user(bot) == []
+
+
+def test_admin_click_outside_a_notice_leaves_the_database_unlocked(world):
+    async def handler(event, data):
+        # The routing menu and the worker write through their own connections.
+        other = sqlite3.connect(DB_PATH, timeout=0)
+        try:
+            other.execute("BEGIN IMMEDIATE")
+            other.rollback()
+        finally:
+            other.close()
+        return "handled"
+    click = SimpleNamespace(message=SimpleNamespace(message_id=777), from_user=SimpleNamespace(id=1))
+    assert asyncio.run(A.navigation_middleware(handler, click, {})) == "handled"
