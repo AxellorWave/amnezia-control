@@ -42,6 +42,7 @@ VLESS_HEALTH_PORT = 19090
 HY2_CAPABILITY = "hy2-udp-v1"
 BALANCE_CAPABILITY = "link-balance-v1"  # connections spread over every healthy link
 DNS_CAPABILITY = "dns-domains-v1"  # domains of the selected groups go abroad by their DNS answers
+DNS_DIRECT_CAPABILITY = "dns-direct-v1"  # chosen domains leave through the controller host itself
 DNS_PROXY_PORT = 10953
 DNS_MARK = 44062      # the proxy's own upstream queries; never redirected back to it
 DNS_HEALTH_NAME = "health.amnezia.internal"
@@ -74,6 +75,7 @@ ALERT_STARTUP_GRACE = 360
 UNBIND_MARKER = "foreign-unbound.json"
 BOT_MARK = 44050
 USER_MARK = 44051
+DIRECT_MARK = 44052  # conntrack only: this connection was sent out locally and stays there
 IMAGE = "amneziavpn/amneziawg-go@sha256:e6ac67745f024e3e41a4897b8e72f090cd15c375e42c7e3e6f9c981e057edafd"
 SERVICE_USER = "amnezia-control"
 HELPER = "/opt/amnezia-control/node/helper.py"
@@ -505,8 +507,13 @@ def dns_addresses(packet):
 
 
 def dns_matches(name, domains):
+    return dns_match_length(name, domains) > 0
+
+
+def dns_match_length(name, domains):
+    """Labels in the longest listed domain covering the name; 0 when none does."""
     labels = (name or "").split(".")
-    return any(".".join(labels[index:]) in domains for index in range(len(labels) - 1))
+    return next((len(labels) - index for index in range(len(labels) - 1) if ".".join(labels[index:]) in domains), 0)
 
 
 def dns_health_reply(query):
@@ -534,8 +541,8 @@ class DnsSteering:
 
     def __init__(self, config_path, runner=None):
         self.config_path, self.runner = Path(config_path), runner or Runner()
-        self.domains, self.upstream, self.loaded = frozenset(), [], None
-        self.added = {}  # ip -> (expires monotonic, timeout)
+        self.domains, self.direct, self.upstream, self.loaded = frozenset(), frozenset(), [], None
+        self.added = {}  # (nft set, ip) -> (expires monotonic, timeout)
         self.lock = threading.Lock()
 
     def reload(self):
@@ -544,37 +551,42 @@ class DnsSteering:
             if stamp != self.loaded:
                 config = json.loads(self.config_path.read_text())
                 self.domains, self.upstream, self.loaded = frozenset(config["domains"]), list(config["upstream"]), stamp
+                self.direct = frozenset(config.get("direct", []))
         except (OSError, ValueError, KeyError):
             pass
 
     def steer(self, name, answer):
-        if not dns_matches(name, self.domains):
+        foreign, direct = dns_match_length(name, self.domains), dns_match_length(name, self.direct)
+        if not foreign and not direct:
             return
+        target = "direct_dns4" if direct > foreign else "foreign_dns4"  # the more specific domain decides
         now, elements = time.monotonic(), []
         with self.lock:
             for address, ttl in dns_addresses(answer):
                 timeout = min(self.MAX_TIMEOUT, max(self.MIN_TIMEOUT, ttl * 2))
-                expires = self.added.get(address, (0, 0))[0]
+                expires = self.added.get((target, address), (0, 0))[0]
                 if expires - now > timeout / 2:
                     continue  # recently added; the set keeps it
-                self.added[address] = (now + timeout, timeout)
+                self.added[target, address] = (now + timeout, timeout)
                 elements.append(address + " timeout " + str(timeout) + "s")
-        self._add(elements)
+        self._add(target, elements)
 
     def refresh(self):
         """Re-add live entries: a policy change recreates the set empty."""
         now = time.monotonic()
         with self.lock:
-            for address in [key for key, value in self.added.items() if value[0] <= now]:
-                del self.added[address]
-            elements = [address + " timeout " + str(max(60, int(expires - now))) + "s"
-                        for address, (expires, _) in self.added.items()]
-        for start in range(0, len(elements), 500):
-            self._add(elements[start:start + 500])
+            for key in [key for key, value in self.added.items() if value[0] <= now]:
+                del self.added[key]
+            pending = {"foreign_dns4": [], "direct_dns4": []}
+            for (target, address), (expires, _) in self.added.items():
+                pending[target].append(address + " timeout " + str(max(60, int(expires - now))) + "s")
+        for target, elements in pending.items():
+            for start in range(0, len(elements), 500):
+                self._add(target, elements[start:start + 500])
 
-    def _add(self, elements):
+    def _add(self, target, elements):
         if elements:
-            script = "add element inet ac_user_routes foreign_dns4 { " + ", ".join(elements) + " }\n"
+            script = "add element inet ac_user_routes " + target + " { " + ", ".join(elements) + " }\n"
             self.runner.run(["nft", "-f", "-"], data=script.encode(), optional=True, timeout=5)
 
     def resolve(self, query, *, tcp=False):
@@ -1112,7 +1124,7 @@ class Node:
                     raise NodeError("invalid_request")
                 return {"version": VERSION, "node_id": node_id, "fence": owner[1],
                         "capabilities": [REPORT_SOURCE_CAPABILITY, LINK_SETUP_CAPABILITY, BOT_EGRESS_CAPABILITY, USER_POLICY_CAPABILITY, VLESS_LINK_CAPABILITY, RESOURCE_CAPABILITY, PURGE_CAPABILITY,
-                                         UNBIND_CAPABILITY, ALERT_CAPABILITY, ADDRESS_MODE_CAPABILITY, TUNING_CAPABILITY, HY2_CAPABILITY, BALANCE_CAPABILITY, DNS_CAPABILITY]}
+                                         UNBIND_CAPABILITY, ALERT_CAPABILITY, ADDRESS_MODE_CAPABILITY, TUNING_CAPABILITY, HY2_CAPABILITY, BALANCE_CAPABILITY, DNS_CAPABILITY, DNS_DIRECT_CAPABILITY]}
             if request["operation"] == "release":
                 return self.release(db, node_id, request)
             if request["operation"] == "purge_preview":
@@ -2142,10 +2154,14 @@ class Node:
             os.close(fd)
 
     def set_dns_domains(self, node_id, payload):
-        """Domains whose DNS answers send their addresses abroad; an empty list turns it off."""
-        if node_id != "local" or set(payload) != {"domains", "upstream"}:
+        """Domains whose DNS answers send their addresses abroad, or (`direct`) keep them local.
+
+        Two empty lists turn it off.
+        """
+        if node_id != "local" or set(payload) - {"direct"} != {"domains", "upstream"}:
             raise NodeError("invalid_dns_domains")
         domains, upstream = validate_dns_domains(payload["domains"]), payload["upstream"]
+        direct = validate_dns_domains(payload.get("direct", []))
         if (not isinstance(upstream, list) or not 1 <= len(upstream) <= 2
                 or not all(isinstance(value, str) for value in upstream)):
             raise NodeError("invalid_dns_domains")
@@ -2158,11 +2174,18 @@ class Node:
         unit = self.path("/etc/systemd/system/" + DNS_UNIT + ".service")
         if unit.exists() and not unit.read_text().startswith(DNS_UNIT_MARKER):
             raise NodeError("foreign_dns_service")
-        write_private(self.path(STATE + "/dns-domains.json"), canonical({"domains": domains, "upstream": upstream}))
-        if not domains:
+        path = self.path(STATE + "/dns-domains.json")
+        try:
+            previous = json.loads(path.read_text()).get("direct", [])
+        except (OSError, ValueError):
+            previous = []
+        write_private(path, canonical(dict({"domains": domains, "upstream": upstream}, **({"direct": direct} if direct else {}))))
+        if not domains and not direct:
             self._dns_redirect(False)
             if unit.exists():
                 self.runner.run(["systemctl", "disable", "--now", DNS_UNIT + ".service"], optional=True)
+            if direct != previous:
+                self._reset_dns_sets()
             return {"domains": 0, "active": False}
         body = (DNS_UNIT_MARKER + "[Unit]\nDescription=DNS answers of selected domains go abroad\n"
                 "After=network-online.target\nWants=network-online.target\n"
@@ -2174,6 +2197,8 @@ class Node:
             self.runner.run(["systemctl", "daemon-reload"])
         self.runner.run(["systemctl", "enable", DNS_UNIT + ".service"])
         self.runner.run(["systemctl", "restart", DNS_UNIT + ".service"])  # reads the new list
+        if direct != previous:
+            self._reset_dns_sets()  # After the restart: the old process could add its addresses back.
         for _ in range(20):
             if dns_proxy_healthy():
                 self._dns_redirect(True)
@@ -2181,6 +2206,16 @@ class Node:
             time.sleep(0.25)
         self._dns_redirect(False)  # Fail open: client DNS keeps working, IP lists still apply.
         return {"domains": len(domains), "active": False}
+
+    def _reset_dns_sets(self):
+        """Forget addresses learned for the old direct list, or they would keep the old exit for hours."""
+        if not self.path(STATE + "/user-policy.json").exists():
+            return
+        if self.runner.run(["nft", "list", "set", "inet", "ac_user_routes", "direct_dns4"], optional=True) is None:
+            self.restore_user_policy()  # Table of an older helper: rebuild it with the new set.
+            return
+        self.runner.run(["nft", "-f", "-"], data=b"flush set inet ac_user_routes foreign_dns4\n"
+                                                 b"flush set inet ac_user_routes direct_dns4\n")
 
     def _dns_redirect(self, enabled):
         """Send client DNS through the proxy (AWG bridge and host-network protocols)."""
@@ -2215,7 +2250,8 @@ class Node:
         """Keep the redirect only while the proxy answers; never leave clients without DNS."""
         path = self.path(STATE + "/dns-domains.json")
         try:
-            wanted = path.exists() and bool(json.loads(path.read_text()).get("domains"))
+            config = json.loads(path.read_text()) if path.exists() else {}
+            wanted = bool(config.get("domains") or config.get("direct"))
         except ValueError:
             wanted = False
         self._dns_redirect(wanted and dns_proxy_healthy())
@@ -2411,14 +2447,17 @@ class Node:
  set direct4 { type ipv4_addr; flags interval; auto-merge; ''' + direct + ''' }
  set local4 { type ipv4_addr; elements = { ''' + local + ''' }; }
  set foreign_dns4 { type ipv4_addr; flags timeout; }
+ set direct_dns4 { type ipv4_addr; flags timeout; }
  chain classify {
   ct direction reply return
   ip daddr @local4 return
   meta mark { 44001, 44002, 44050, 44060, 44061 } return
   ip daddr @direct4 ct mark set 0 meta mark set 0 return
   ct mark 44051 meta mark set 44051 return
+  ct mark 44052 return
+  ip daddr @foreign_dns4 ct mark set 44051 meta mark set 44051 return
+  ip daddr @direct_dns4 ct mark set 44052 return
   ip daddr @foreign4 ct mark set 44051 meta mark set 44051
-  ip daddr @foreign_dns4 ct mark set 44051 meta mark set 44051
  }
  chain prerouting { type filter hook prerouting priority -150; policy accept; jump classify; }
  chain outmark { type route hook output priority -150; policy accept; jump classify; }
@@ -2428,6 +2467,7 @@ class Node:
   meta mark { 44001, 44002, 44060, 44061 } return
   meta nfproto ipv6 drop
   ip daddr @direct4 return
+  meta mark != { 44050, 44051 } ct mark 44052 return
   meta mark { 44050, 44051 } oifname != { "ac-link-a", "ac-link-b", "ac-vless-a", "ac-vless-b" } drop
   ip daddr @foreign4 oifname != { "ac-link-a", "ac-link-b", "ac-vless-a", "ac-vless-b" } drop
   ip daddr @foreign_dns4 oifname != { "ac-link-a", "ac-link-b", "ac-vless-a", "ac-vless-b" } drop
