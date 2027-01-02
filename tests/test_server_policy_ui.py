@@ -143,3 +143,32 @@ def test_domain_parsing_and_dns_payload_include_manual_domains(monkeypatch, tmp_
         assert payload['domains'] == ['group.com', 'site-one.com']
     finally:
         store.close()
+
+
+def test_youtube_switch_is_saved_and_sent(monkeypatch, tmp_path):
+    from app import route_domains, routes
+    store = _policy_store(monkeypatch, tmp_path)
+    monkeypatch.setattr(routes, 'SERVICES', {'youtube': {'title': 'YouTube'}})
+    show, watched = AsyncMock(), []
+    monkeypatch.setattr(ui, 'show', show)
+    monkeypatch.setattr(ui, 'watch', lambda *args: watched.append(args))
+    async def press(data):
+        state = AsyncMock()
+        state.get_data.return_value = {}
+        await ui.callback(SimpleNamespace(from_user=SimpleNamespace(id=1), answer=AsyncMock(), data=data,
+                                          message=SimpleNamespace(chat=SimpleNamespace(id=1, type='private'))), state, AsyncMock())
+        return show.call_args.args[1]
+    async def scenario():
+        await press('sp:youtube')
+        assert not watched and route_domains.direct_services(store.conn) == []
+        assert 'через Россию' in await press('sp:youtube:direct')
+        assert route_domains.direct_services(store.conn) == ['youtube'] and len(watched) == 1
+        assert store.conn.execute("SELECT step FROM server_jobs").fetchone()[0] == 'set_dns_domains'
+        await press('sp:youtube:foreign')
+        assert route_domains.direct_services(store.conn) == [] and len(watched) == 2
+        await press('sp:youtube:bad')
+        assert len(watched) == 2
+    try:
+        asyncio.run(scenario())
+    finally:
+        store.close()

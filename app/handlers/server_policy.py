@@ -76,7 +76,8 @@ def home_view(current=None):
                   "(автоматически раз в сутки или кнопкой «Обновить IP групп»).</li>"
                   "<li>IPv6 у пользователей заблокирован, поэтому учитываются только IPv4.</li></ul></details>")
         text += group_status()
-        return text, kb([btn("Домены через Германию", "sp:domains", icon="globe")],
+        return text, kb([btn("YouTube: Россия / Германия", "sp:youtube", icon="globe")],
+                        [btn("Домены через Германию", "sp:domains", icon="globe")],
                         [btn("IP через Германию", "sp:ips:foreign", icon="globe")],
                         [btn("Группы сервисов", "sp:groups", icon="group")],
                         [btn("Дополнительные настройки", "sp:advanced", icon="edit")],
@@ -132,6 +133,40 @@ def domains_view(job_id=None):
             rows += [[btn("Убрать домены", "sp:drem", icon="edit")], [btn("Очистить свой список", "sp:dclear", icon="trash")]]
         return text, kb(*rows, [btn("Маршрутизация", "sp", icon="back")])
     return store_action(view)
+
+
+def youtube_view(job_id=None):
+    def view(store):
+        direct = "youtube" in route_domains.direct_services(store.conn)
+        grouped = "youtube" in requested(store.conn)
+        state = "через Россию" if direct else "через Германию" if grouped else "по общим правилам: группа YouTube выключена"
+        text = (f"<h2>{em('globe')} YouTube</h2>" + kv([("Сейчас выбрано", state)])
+                + "<p><b>Через Россию</b> — YouTube видит российский IP, и рекламы быть не должно. Работает, пока "
+                  "провайдер сервера не блокирует YouTube.</p>"
+                  "<p><b>Через Германию</b> — как раньше: с рекламой, но без зависимости от блокировок в России.</p>"
+                  "<p>Переключение действует на новые соединения: закрой и снова открой YouTube. Если в браузере включён "
+                  "безопасный DNS (DNS-over-HTTPS) или на телефоне — частный DNS, сервер не видит домены, и YouTube "
+                  "останется на германском маршруте.</p>"
+                  "<p>Часть адресов у YouTube общая с Gemini и AI Studio. Если ими недавно пользовались, такой адрес "
+                  "временно идёт через Германию.</p>")
+        job = store.get(job_id) if job_id else None
+        if job:
+            text += ("<p><b>Сначала обнови исполнитель на российском сервере: deploy.sh --update-executor.</b></p>"
+                     if job["error_code"] == "node_update_required"
+                     else f"<p><b>{DNS_JOB_TEXT.get(job['state'], DNS_JOB_TEXT['failed'])}</b></p>")
+        switch = (btn("Пустить через Германию", "sp:youtube:foreign", icon="globe") if direct
+                  else btn("Пустить через Россию", "sp:youtube:direct", style="primary", icon="ok"))
+        return text, kb([switch], [btn("Маршрутизация", "sp", icon="back")])
+    return store_action(view)
+
+
+def switch_youtube(direct):
+    """Save the exit for YouTube and queue sending it to the server; job id."""
+    from ..udp_mode import enqueue_dns_domains
+    def action(store):
+        route_domains.set_direct(store.conn, "youtube", direct)
+        return enqueue_dns_domains(store, request_id=str(uuid.uuid4()))
+    return store_action(action)
 
 
 def apply_domains(**change):
@@ -290,6 +325,13 @@ async def callback(cb: CallbackQuery, state: FSMContext, bot: Bot):
             await state.update_data(policy_draft=chosen, policy_mode=mode, policy_replace=action == "replace")
             await state.set_state(EditPolicy.entries)
             return await show(cb, "<p>Пришли IPv4/CIDR по одному в строке или файл .txt. Пустой и повреждённый файл не изменит список.</p>", kb([btn("Отмена", "sp", icon="back")]))
+        elif action == "youtube":
+            identifier = None
+            if values[2:]:
+                if values[2] not in ("direct", "foreign"):
+                    raise ValueError("unknown exit")
+                identifier = await asyncio.to_thread(switch_youtube, values[2] == "direct")
+            result = await asyncio.to_thread(youtube_view, identifier)
         elif action == "domains":
             result = await asyncio.to_thread(domains_view)
         elif action in ("dadd", "drem"):
@@ -349,6 +391,8 @@ async def callback(cb: CallbackQuery, state: FSMContext, bot: Bot):
         await show(cb, *result)
         if action in ("ok", "wide", "refresh", "job"):
             watch(cb.message, values[2] if action == "job" else identifier, job_view)
+        elif action == "youtube" and identifier:
+            watch(cb.message, identifier, youtube_view)
         elif action == "dclear":
             watch(cb.message, identifier, domains_view)
         elif action in ('toggle', 'all', 'none'):

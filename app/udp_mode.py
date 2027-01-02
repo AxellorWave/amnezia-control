@@ -12,7 +12,7 @@ import uuid
 
 from .inventory import _transaction
 from .node_setup import remote_call, SetupError
-from .remote_node import BALANCE_CAPABILITY, DNS_CAPABILITY, HY2_CAPABILITY, SERVICE_USER, UDP_MODES, VERSION
+from .remote_node import BALANCE_CAPABILITY, DNS_CAPABILITY, DNS_DIRECT_CAPABILITY, HY2_CAPABILITY, SERVICE_USER, UDP_MODES, VERSION
 from .server_inventory import configured_vault
 from .ssh import HostTrust, Target, connect, HostKeyChanged, SSHUnavailable
 from .vault import SecretUnavailable
@@ -72,6 +72,8 @@ async def _perform(store, job, mode, vault_factory):
     if mode == DNS_MODE:
         from .server_route_jobs import current_dns_payload
         payload = current_dns_payload(store.conn)
+        if "direct" in payload:
+            capability = DNS_DIRECT_CAPABILITY
 
     def tick():
         store.checkpoint(job["id"], job["lease_token"], step=step, progress=40)

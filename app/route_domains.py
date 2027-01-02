@@ -1,4 +1,4 @@
-"""Domains the administrator sends abroad by hand, next to the service groups.
+"""Domains the administrator sends abroad by hand, and groups kept in Russia.
 
 They reach the controller host's DNS steering (`set_dns_domains`) together
 with the selected groups' domains: a change is applied at once by a small
@@ -16,6 +16,22 @@ MAX_DOMAINS = 2000
 def migrate(conn):
     with _transaction(conn):
         conn.execute("CREATE TABLE IF NOT EXISTS server_route_domains (domain TEXT PRIMARY KEY, added_at REAL NOT NULL)")
+        conn.execute("CREATE TABLE IF NOT EXISTS server_route_direct (service TEXT PRIMARY KEY)")
+
+
+def direct_services(conn):
+    """Service groups whose domains leave through Russia, whatever the IP lists say."""
+    migrate(conn)
+    return [row[0] for row in conn.execute("SELECT service FROM server_route_direct ORDER BY service")]
+
+
+def set_direct(conn, service, enabled):
+    migrate(conn)
+    with _transaction(conn):
+        if enabled:
+            conn.execute("INSERT OR IGNORE INTO server_route_direct VALUES (?)", (service,))
+        else:
+            conn.execute("DELETE FROM server_route_direct WHERE service=?", (service,))
 
 
 def load(conn):

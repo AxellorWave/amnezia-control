@@ -203,3 +203,72 @@ def test_udp_upstreams_are_raced_and_a_silent_one_is_ignored(tmp_path):
         answering.close()
     assert result[:2] == b"\x55\x66" and dns_addresses(result) == [("142.250.1.1", 60)]
     assert sorted(sent[:2]) == ["127.0.0.3", "127.0.0.4"]  # both asked in the first round
+
+
+def test_direct_domains_fill_their_own_set_and_the_specific_name_wins(tmp_path):
+    config = tmp_path / "dns-domains.json"
+    config.write_text(json.dumps({"domains": ["googleapis.com", "ai.youtube.com"], "upstream": ["1.1.1.1"],
+                                  "direct": ["youtube.com", "youtubei.googleapis.com"]}))
+    runner = Recorder()
+    steering = DnsSteering(config, runner)
+    steering.reload()
+    for host, target in (("www.youtube.com", "direct_dns4"), ("youtubei.googleapis.com", "direct_dns4"),
+                         ("generativelanguage.googleapis.com", "foreign_dns4"), ("ai.youtube.com", "foreign_dns4")):
+        steering.steer(host, answer(host, [("142.250.1.1", 60)]))
+        if host in ("www.youtube.com", "generativelanguage.googleapis.com"):
+            assert runner.scripts[-1] == "add element inet ac_user_routes " + target + " { 142.250.1.1 timeout 3600s }\n"
+    assert len(runner.scripts) == 2  # each set gets a shared address once
+    runner.scripts.clear()
+    steering.refresh()
+    assert sorted(script.split()[4] for script in runner.scripts) == ["direct_dns4", "foreign_dns4"]
+
+
+def test_changed_direct_list_forgets_learned_addresses(executor, monkeypatch):
+    node, runner = executor
+    monkeypatch.setattr(remote_node, "dns_proxy_healthy", lambda timeout=0.5: True)
+    write_private(node.path(STATE + "/user-policy.json"), b"{}")
+    def flushes():
+        return [data for argv, data in runner.calls if data and b"flush set" in data]
+    payload = {"domains": ["gemini.google.com"], "upstream": ["1.1.1.1"]}
+    node.set_dns_domains("local", payload)
+    assert not flushes()
+    node.set_dns_domains("local", dict(payload, direct=["youtube.com"]))
+    assert len(flushes()) == 1
+    restart = next(i for i, call in reversed(list(enumerate(runner.calls))) if call[0][:2] == ["systemctl", "restart"])
+    assert restart < next(i for i, call in enumerate(runner.calls) if call[1] and b"flush set" in call[1])
+    node.set_dns_domains("local", dict(payload, direct=["youtube.com"]))
+    assert len(flushes()) == 1
+    node.set_dns_domains("local", payload)
+    assert len(flushes()) == 2
+    # Only direct domains still need the proxy.
+    node.set_dns_domains("local", dict(payload, domains=[], direct=["youtube.com"]))
+    node.reconcile_dns()
+    assert runner.table
+    with pytest.raises(NodeError, match="invalid_dns_domains"):
+        node.set_dns_domains("local", dict(payload, direct=["com"]))
+
+
+def test_table_of_an_older_helper_is_rebuilt_for_direct_domains(executor, monkeypatch):
+    node, runner = executor
+    monkeypatch.setattr(remote_node, "dns_proxy_healthy", lambda timeout=0.5: True)
+    write_private(node.path(STATE + "/user-policy.json"), b"{}")
+    original, rebuilt = runner.run, []
+    runner.run = lambda argv, **kwargs: None if argv[:3] == ["nft", "list", "set"] else original(argv, **kwargs)
+    monkeypatch.setattr(node, "restore_user_policy", lambda: rebuilt.append(1))
+    node.set_dns_domains("local", {"domains": [], "upstream": ["1.1.1.1"], "direct": ["youtube.com"]})
+    assert rebuilt == [1]
+
+
+def test_payload_moves_direct_groups_out_of_the_foreign_list(monkeypatch):
+    from app import routes, server_route_jobs as jobs
+    groups = {"youtube": ["youtube.com", "www.youtube.com", "youtubei.googleapis.com"], "ai": ["gemini.google.com", "youtube.com"]}
+    monkeypatch.setattr(routes, "SERVICES", dict.fromkeys(groups, {}))
+    monkeypatch.setattr(routes, "collect", lambda keys: {"domains": [name for key in keys for name in groups[key]]})
+    monkeypatch.setattr("app.config.DNS1", "1.1.1.1")
+    monkeypatch.setattr("app.config.DNS2", "")
+    payload = jobs.dns_payload(["youtube", "ai"], ["site.com"], direct=["youtube"])
+    assert payload == {"domains": ["gemini.google.com", "site.com"], "upstream": ["1.1.1.1"],
+                       "direct": ["youtube.com", "youtubei.googleapis.com"]}
+    assert "direct" not in jobs.supported_dns_payload(payload, [remote_node.DNS_CAPABILITY])
+    assert jobs.supported_dns_payload(payload, [remote_node.DNS_DIRECT_CAPABILITY]) == payload
+    assert "direct" not in jobs.dns_payload(["youtube", "ai"])

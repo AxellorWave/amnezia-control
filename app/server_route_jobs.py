@@ -7,7 +7,7 @@ import uuid
 from . import server_routes
 from .bot_egress import egress_handler
 from .node_setup import remote_call, SetupError
-from .remote_node import DNS_CAPABILITY, DNS_NAME, VERSION, SERVICE_USER, USER_POLICY_CAPABILITY
+from .remote_node import DNS_CAPABILITY, DNS_DIRECT_CAPABILITY, DNS_NAME, VERSION, SERVICE_USER, USER_POLICY_CAPABILITY
 from .server_inventory import configured_vault
 from .ssh import HostTrust, Target, connect, HostKeyChanged, SSHUnavailable
 from .vault import SecretUnavailable
@@ -99,15 +99,29 @@ def current_dns_payload(conn):
     """DNS steering list now: every chosen group (even one without IPv4 yet) plus manual domains."""
     from . import route_domains
     from .service_groups import requested
-    return dns_payload(requested(conn), route_domains.load(conn))
+    return dns_payload(requested(conn), route_domains.load(conn), direct=route_domains.direct_services(conn))
 
 
-def dns_payload(services, manual=()):
-    """Domains of the selected groups and manual domains, with the bot's upstream resolvers."""
+def supported_dns_payload(payload, capabilities):
+    """The payload as an older executor accepts it: without `direct` the IP lists decide for those domains."""
+    if DNS_DIRECT_CAPABILITY in capabilities:
+        return payload
+    return {key: value for key, value in payload.items() if key != "direct"}
+
+
+def dns_payload(services, manual=(), direct=()):
+    """Domains of the selected groups and manual domains, with the bot's upstream resolvers.
+
+    Domains of the `direct` groups leave through Russia, even when another list has them too.
+    """
     from . import routes
     from .config import DNS1, DNS2
-    names = routes.collect([service for service in services if service in routes.SERVICES])["domains"] + list(manual)
-    domains = sorted({name.lower().strip(".") for name in names if DNS_NAME.fullmatch(name.lower().strip("."))})
+    def clean(names):
+        return {name.lower().strip(".") for name in names if DNS_NAME.fullmatch(name.lower().strip("."))}
+    direct = [service for service in direct if service in routes.SERVICES]
+    local = clean(routes.collect(direct)["domains"]) if direct else set()
+    names = routes.collect([service for service in services if service in routes.SERVICES and service not in direct])["domains"]
+    domains = sorted(clean(names + list(manual)) - local)
     upstream = []
     for value in (DNS1, DNS2):
         try:
@@ -116,7 +130,10 @@ def dns_payload(services, manual=()):
             continue
         if address.is_global and str(address) not in upstream:
             upstream.append(str(address))
-    return {"domains": routes.compact_domains(domains) if upstream else [], "upstream": upstream or ["1.1.1.1"]}
+    payload = {"domains": routes.compact_domains(domains) if upstream else [], "upstream": upstream or ["1.1.1.1"]}
+    if local and upstream:
+        payload["direct"] = routes.compact_domains(sorted(local))
+    return payload
 
 
 async def _perform(store, job, vault_factory):
@@ -154,7 +171,7 @@ async def _perform(store, job, vault_factory):
         if DNS_CAPABILITY in status.get("capabilities", []):
             try:
                 await remote_call(connection, dict(request, operation="set_dns_domains",
-                                                   payload=current_dns_payload(store.conn)), tick=tick)
+                                                   payload=supported_dns_payload(current_dns_payload(store.conn), status["capabilities"])), tick=tick)
             except (SetupError, ValueError, KeyError):
                 pass  # IP lists are applied; domains follow on the next change or daily refresh.
     with store._write():
